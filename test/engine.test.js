@@ -129,7 +129,7 @@ test("level cap: term at maxLevels + 1 produces no result", () => {
   assert.deepEqual(uncapped.results[0].marks, [0, 5]);
 });
 
-test("dominance: ancestors of a full hit are removed, meeting points and parents holding a term stay", () => {
+test("hidden parents: ancestors of a full hit are removed and meeting points without a better descendant stay", () => {
   // Page 1 -> 2 -> 3 -> 4 (has both terms)
   const parentOfChain = makeTree([
     [2, 1],
@@ -143,7 +143,7 @@ test("dominance: ancestors of a full hit are removed, meeting points and parents
   });
   assert.deepEqual(chainOut.results.map((r) => r.id), [4]);
 
-  // Page 1 -> 2 -> (3 has term A, 4 has term B); 1 is dominated by 2, 2 stays
+  // Page 1 -> 2 -> (3 has term A, 4 has term B); 1 is hidden by 2 (200 > 20), 2 stays
   const parentOfFork = makeTree([
     [2, 1],
     [3, 2],
@@ -156,19 +156,56 @@ test("dominance: ancestors of a full hit are removed, meeting points and parents
   });
   assert.deepEqual(forkOut.results.map((r) => r.id), [2]);
 
-  // Page 1 -> 2 (has term A) -> 3 (has term A and term B); 2 holds term A itself so 2 stays
-  const parentOfOwn = makeTree([
+  // Page 1 -> 2 (has term A) -> 3 (has term B); 3 is not a result, so meeting point 2 stays
+  const parentOfSplit = makeTree([
     [2, 1],
     [3, 2],
   ]);
-  const ownOut = rank({
-    includeHits: [[2, 3], [3]],
-    parentOf: parentOfOwn,
+  const splitOut = rank({
+    includeHits: [[2], [3]],
+    parentOf: parentOfSplit,
     maxLevels: 4,
   });
-  assert.deepEqual(ownOut.results.map((r) => r.id), [3, 2]);
-  assert.deepEqual(ownOut.results[0].marks, [0, 0]);
-  assert.deepEqual(ownOut.results[1].marks, [0, 1]);
+  assert.deepEqual(splitOut.results.map((r) => r.id), [2]);
+  assert.deepEqual(splitOut.results[0].marks, [0, 1]);
+});
+
+test("hidden parents live case: The Power of Pepper page is hidden by a full hit two levels down", () => {
+  const nodes = new Map([
+    [1, "The Power of Pepper"],
+    [2, "Dinner notes"],
+    [3, "Season the steak with salt and pepper"],
+  ]);
+  const parentOf = makeTree([
+    [2, 1],
+    [3, 2],
+  ]);
+  const terms = ["salt", "pepper", "steak"];
+
+  const out = rank({
+    includeHits: terms.map((t) => hitsFor(nodes, t)),
+    parentOf,
+    maxLevels: 4,
+  });
+
+  assert.equal(out.total, 1);
+  assert.deepEqual(out.results.map((r) => r.id), [3]);
+  assert.equal(out.results[0].points, 3000);
+});
+
+test("hidden parents: equal units do not hide (block and child both holding the term both stay)", () => {
+  const parentOf = makeTree([
+    [2, 1],
+    [3, 2],
+  ]);
+  const out = rank({
+    includeHits: [[2, 3]],
+    parentOf,
+    maxLevels: 4,
+  });
+
+  assert.deepEqual(out.results.map((r) => r.id), [3, 2]);
+  assert.deepEqual(out.results.map((r) => r.points), [1000, 1000]);
 });
 
 test("page title counts as a hit at mark 0", () => {
@@ -324,22 +361,26 @@ function bruteForceRank({ nodes, childrenOf, parentOf, includeHits, excludeHits,
     });
   }
 
-  const dominated = new Set();
+  const hidden = new Set();
   for (const [id, result] of candidates) {
-    const kids = childrenOf.get(id) || [];
-    for (const kid of kids) {
-      const kidRes = candidates.get(kid);
-      if (!kidRes) continue;
-      if (result.marks.every((m, idx) => m === kidRes.marks[idx] + 1)) {
-        dominated.add(id);
+    const stack = [...(childrenOf.get(id) || [])];
+    while (stack.length > 0) {
+      const desc = stack.pop();
+      const descRes = candidates.get(desc);
+      if (descRes && descRes.units > result.units) {
+        hidden.add(id);
         break;
+      }
+      const kids = childrenOf.get(desc);
+      if (kids) {
+        for (const kid of kids) stack.push(kid);
       }
     }
   }
 
   const results = [];
   for (const [id, res] of candidates) {
-    if (!dominated.has(id)) results.push(res);
+    if (!hidden.has(id)) results.push(res);
   }
   results.sort((a, b) => (b.units - a.units) || (b.id - a.id));
   return { results, total: results.length, missing: [] };

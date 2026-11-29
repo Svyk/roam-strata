@@ -6,6 +6,7 @@ import {
   highlightSegments,
   mergeEvidence,
   snippetWindow,
+  stripEmphasis,
   truncatePath,
 } from "../src/view.js";
 
@@ -59,6 +60,45 @@ test("snippetWindow leaves short lines intact and centers long lines around the 
   assert.ok(early.length <= 40);
   assert.ok(early.startsWith("pepper "));
   assert.ok(early.endsWith("…"));
+});
+
+test("snippetWindow shows windows around each distant term in text order, merging overlaps and joining with ' … '", () => {
+  // Live case: 300-char block starting with "Steak:" and "salt and pepper" ~200 chars later
+  const filler = "seared over charcoal with fresh herbs and garlic butter ".repeat(4);
+  const block = `Steak: ${filler}finish with salt and pepper right before resting on a warm plate.`;
+  assert.ok(block.length >= 280);
+
+  const snippet = snippetWindow(block, ["pepper", "salt", "steak"], 78);
+  assert.ok(snippet.length <= 78, `expected <= 78, got ${snippet.length}: "${snippet}"`);
+  assert.ok(snippet.includes("Steak"), `expected Steak in "${snippet}"`);
+  assert.ok(snippet.includes("salt"), `expected salt in "${snippet}"`);
+  assert.ok(snippet.includes("pepper"), `expected pepper in "${snippet}"`);
+  assert.ok(snippet.includes(" … "), `expected ' … ' joiner in "${snippet}"`);
+  // "salt" and "pepper" are close so their windows merge into one window, leaving a single ' … '
+  assert.equal(snippet.split(" … ").length, 2, `expected merged salt/pepper window in "${snippet}"`);
+  assert.ok(snippet.indexOf("Steak") < snippet.indexOf("salt"));
+  assert.ok(snippet.indexOf("salt") < snippet.indexOf("pepper"));
+});
+
+test("stripEmphasis removes **, __, ^^, ~~ and leaves all other markup intact", () => {
+  assert.equal(
+    stripEmphasis("**Steak** with __salt__, ^^pepper^^, and ~~old~~ [[Recipes]] ((uid1)) #tag *one* _two_"),
+    "Steak with salt, pepper, and old [[Recipes]] ((uid1)) #tag *one* _two_",
+  );
+
+  // Path, result line, and evidence line all strip emphasis before highlighting
+  assert.equal(
+    truncatePath([{ text: "**Recipes**" }, { text: "__Dinner__ ^^Hot^^" }, { text: "~~Old~~ Grill" }]),
+    "Recipes › Dinner Hot › Old Grill",
+  );
+
+  const cleanedLine = snippetWindow("**Steak**: add __salt__ and ^^pepper^^", ["steak", "salt", "pepper"], 80);
+  assert.equal(cleanedLine, "Steak: add salt and pepper");
+  const marked = highlightSegments(cleanedLine, ["steak", "salt", "pepper"]);
+  assert.deepEqual(
+    marked.filter((s) => s.match).map((s) => s.text),
+    ["Steak", "salt", "pepper"],
+  );
 });
 
 test("truncatePath keeps short paths intact and middle-truncates deep or long paths", () => {

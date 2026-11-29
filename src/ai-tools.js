@@ -152,6 +152,7 @@ function createSearchTool(runtime) {
           },
           levels,
           total: response.total,
+          missing: [...(response.missingTerms || [])],
           results: response.results.map(formatResult),
         };
       } catch (error) {

@@ -56,49 +56,130 @@ export function highlightSegments(text, terms) {
   return segments;
 }
 
+const SNIPPET_SEP = " … ";
+
+export function stripEmphasis(text) {
+  return String(text ?? "").replace(/\*\*|__|\^\^|~~/g, "");
+}
+
 export function normalizeLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
 
+function findFirstMatchRanges(text, terms) {
+  const seen = new Set();
+  const matches = [];
+  const lower = text.toLowerCase();
+  for (const raw of terms || []) {
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const idx = lower.indexOf(key);
+    if (idx !== -1) {
+      matches.push({ start: idx, end: idx + key.length });
+    }
+  }
+  matches.sort((a, b) => (a.start - b.start) || (b.end - a.end));
+  return matches;
+}
+
+function buildMergedWindows(flat, matches, pad) {
+  const raw = matches.map((m) => ({
+    start: Math.max(0, m.start - pad),
+    end: Math.min(flat.length, m.end + pad),
+    minStart: m.start,
+    maxEnd: m.end,
+  }));
+
+  const merged = [raw[0]];
+  for (let i = 1; i < raw.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const curr = raw[i];
+    if (curr.start <= prev.end + SNIPPET_SEP.length) {
+      if (curr.end > prev.end) prev.end = curr.end;
+      if (curr.maxEnd > prev.maxEnd) prev.maxEnd = curr.maxEnd;
+    } else {
+      merged.push(curr);
+    }
+  }
+
+  if (merged[0].start === 1) merged[0].start = 0;
+  const last = merged[merged.length - 1];
+  if (last.end === flat.length - 1) last.end = flat.length;
+
+  return merged;
+}
+
+function renderMergedWindows(flat, windows) {
+  const parts = windows.map((w, i) => {
+    let s = w.start;
+    let e = w.end;
+    if (i > 0 || s > 0) {
+      while (s < w.minStart && flat[s] === " ") s += 1;
+    }
+    if (i < windows.length - 1 || e < flat.length) {
+      while (e > w.maxEnd && flat[e - 1] === " ") e -= 1;
+    }
+    return flat.slice(s, e);
+  });
+  const prefix = windows[0].start > 0 ? "…" : "";
+  const suffix = windows[windows.length - 1].end < flat.length ? "…" : "";
+  return `${prefix}${parts.join(SNIPPET_SEP)}${suffix}`;
+}
+
 export function snippetWindow(text, terms, maxLen = 140) {
-  const flat = normalizeLine(text);
+  const flat = normalizeLine(stripEmphasis(text));
   if (maxLen <= 0) return "";
   if (flat.length <= maxLen) return flat;
   if (maxLen === 1) return "…";
 
-  const lower = flat.toLowerCase();
-  let firstMatch = -1;
-  let firstMatchLen = 0;
-  for (const raw of terms || []) {
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const idx = lower.indexOf(raw.toLowerCase());
-    if (idx !== -1 && (firstMatch === -1 || idx < firstMatch)) {
-      firstMatch = idx;
-      firstMatchLen = raw.length;
-    }
-  }
-
-  if (firstMatch === -1 || firstMatch + firstMatchLen <= maxLen - 1) {
+  const matches = findFirstMatchRanges(flat, terms);
+  if (matches.length === 0) {
     return `${flat.slice(0, maxLen - 1).trimEnd()}…`;
   }
 
-  const leadContext = Math.floor((maxLen - 2) * 0.3);
-  let start = Math.max(0, firstMatch - leadContext);
-  let budget = maxLen - (start > 0 ? 1 : 0);
-  let end = start + budget;
-
-  if (end < flat.length) {
-    budget -= 1;
-    end = start + budget;
-  } else {
-    end = flat.length;
-    start = Math.max(0, end - (maxLen - 1));
+  const zeroWindows = buildMergedWindows(flat, matches, 0);
+  const zeroRendered = renderMergedWindows(flat, zeroWindows);
+  if (zeroRendered.length > maxLen) {
+    let out = zeroWindows[0].start > 0 ? "…" : "";
+    for (let i = 0; i < zeroWindows.length; i += 1) {
+      const w = zeroWindows[i];
+      const sep = i === 0 ? "" : SNIPPET_SEP;
+      const part = flat.slice(w.start, w.end);
+      const needsTrail = i < zeroWindows.length - 1 || w.end < flat.length;
+      const reserve = needsTrail ? 1 : 0;
+      if (out.length + sep.length + part.length + reserve <= maxLen) {
+        out += sep + part;
+      } else {
+        const remaining = maxLen - out.length - sep.length - 1;
+        if (i === 0 && remaining > 0) {
+          out += sep + part.slice(0, remaining).trimEnd();
+        }
+        if (!out.endsWith("…") && out.length < maxLen) out += "…";
+        return out.slice(0, maxLen);
+      }
+    }
+    if (zeroWindows[zeroWindows.length - 1].end < flat.length && out.length < maxLen) {
+      out += "…";
+    }
+    return out;
   }
 
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < flat.length ? "…" : "";
-  const slice = flat.slice(start, end);
-  return `${prefix}${slice}${suffix}`;
+  let lo = 0;
+  let hi = maxLen;
+  let best = zeroRendered;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = renderMergedWindows(flat, buildMergedWindows(flat, matches, mid));
+    if (candidate.length <= maxLen) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
 }
 
 export function buildPath(id, parentOf, nodeById) {
@@ -129,7 +210,7 @@ function clipSegment(text, maxChars) {
 export function truncatePath(path, maxChars = 76) {
   if (!path || path.length === 0) return "";
   const sep = " › ";
-  const rawParts = path.map((item) => normalizeLine(typeof item === "string" ? item : item?.text));
+  const rawParts = path.map((item) => normalizeLine(stripEmphasis(typeof item === "string" ? item : item?.text)));
 
   if (rawParts.length === 1) {
     return clipSegment(rawParts[0], maxChars);

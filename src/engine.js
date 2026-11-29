@@ -191,25 +191,23 @@ export function rank({
     });
   }
 
-  const dominated = new Set();
-  for (const [childId, childResult] of candidates) {
-    const parentId = parentOf(childId);
-    if (parentId === undefined) continue;
-    const parentResult = candidates.get(parentId);
-    if (!parentResult) continue;
-    let isDominated = true;
-    for (let i = 0; i < termCount; i += 1) {
-      if (parentResult.marks[i] !== childResult.marks[i] + 1) {
-        isDominated = false;
-        break;
+  const hidden = new Set();
+  for (const [nodeId, result] of candidates) {
+    const seen = new Set([nodeId]);
+    let ancestor = parentOf(nodeId);
+    while (ancestor !== undefined && !seen.has(ancestor)) {
+      seen.add(ancestor);
+      const ancestorResult = candidates.get(ancestor);
+      if (ancestorResult && ancestorResult.units < result.units) {
+        hidden.add(ancestor);
       }
+      ancestor = parentOf(ancestor);
     }
-    if (isDominated) dominated.add(parentId);
   }
 
   const results = [];
   for (const [nodeId, result] of candidates) {
-    if (!dominated.has(nodeId)) results.push(result);
+    if (!hidden.has(nodeId)) results.push(result);
   }
 
   results.sort((a, b) => (b.units - a.units) || (b.id - a.id));

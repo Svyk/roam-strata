@@ -159,6 +159,7 @@ test("strata_search returns exact output shape, enforces default/custom limit, a
   assert.deepEqual(out.query, { include: ["pepper", "salt"], exclude: [], ignored: ["the"] });
   assert.equal(out.levels, 3);
   assert.equal(out.total, 1);
+  assert.deepEqual(out.missing, []);
   assert.equal(out.results.length, 1);
 
   const [hit] = out.results;
@@ -195,6 +196,28 @@ test("strata_search defaults to limit 10 and reports page hits with type page", 
   assert.ok(pageHit);
   assert.equal(pageHit.type, "page");
   assert.deepEqual(pageHit.path, []);
+});
+
+test("strata_search reports missing terms with zero hits and leaves missing empty when terms exist on separate pages", async () => {
+  const runtime = makeRuntime([
+    { id: 1, uid: "pg1", text: "Page A", isPage: true },
+    { id: 2, uid: "b2", text: "pepper note", parentId: 1 },
+    { id: 3, uid: "pg2", text: "Page B", isPage: true },
+    { id: 4, uid: "b4", text: "salt note", parentId: 3 },
+  ]);
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.1.0" }).tools;
+
+  const missingOut = await tool.execute({ query: "pepper tri-o unicorn" });
+  assert.equal(missingOut.ok, true);
+  assert.equal(missingOut.total, 0);
+  assert.deepEqual(missingOut.missing, ["tri-o", "unicorn"]);
+  assert.deepEqual(missingOut.results, []);
+
+  const separatePages = await tool.execute({ query: "pepper salt" });
+  assert.equal(separatePages.ok, true);
+  assert.equal(separatePages.total, 0);
+  assert.deepEqual(separatePages.missing, []);
+  assert.deepEqual(separatePages.results, []);
 });
 
 test("installStrataExtensionTools removes only its own registration on uninstall", () => {

@@ -246,9 +246,12 @@ export function createSearchWindow({
       row.append(pathEl);
     }
 
+    const lineMaxLen = settings.preview ? 78 : 140;
+    const evMaxLen = settings.preview ? 72 : 120;
+
     const lineEl = doc.createElement("div");
     lineEl.className = "strata-line";
-    const snippet = snippetWindow(result.text, activeTerms, 140);
+    const snippet = snippetWindow(result.text, activeTerms, lineMaxLen);
     appendHighlighted(doc, lineEl, snippet, activeTerms);
     row.append(lineEl);
 
@@ -265,7 +268,7 @@ export function createSearchWindow({
 
         const evText = doc.createElement("span");
         evText.className = "strata-evidence-text";
-        const evSnippet = snippetWindow(ev.text, ev.terms, 120);
+        const evSnippet = snippetWindow(ev.text, ev.terms, evMaxLen);
         appendHighlighted(doc, evText, evSnippet, ev.terms);
 
         evEl.append(arrow, evText);
