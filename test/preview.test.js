@@ -512,3 +512,208 @@ test("extra evidence mounts render up to 2 missing terms with correct labels, jo
   assert.equal(env.highlights.has("strata-t0"), false);
   assert.equal(env.highlights.has("user-other"), true);
 });
+
+test("extra evidence mount is unmounted and dropped when main preview renders the term one frame late", async () => {
+  const env = createHighlightTestEnv();
+  const unmountedHosts = [];
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ uid, el }) {
+          if (uid === "main-b1") {
+            // Initially only the parent text is present; child/inline ref text arrives a frame later.
+            el.append(createTextNode("Block with alpha", 100));
+          } else if (uid === "ev-beta") {
+            el.append(createTextNode("Late child with beta", 300));
+          }
+          return Promise.resolve();
+        },
+        unmountNode({ el }) {
+          unmountedHosts.push(el);
+        },
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  controller.show(
+    {
+      uid: "main-b1",
+      isPage: false,
+      evidence: [
+        { uid: "ev-beta", text: "Late child with beta", mark: 1, terms: ["beta"], viaRef: false },
+      ],
+    },
+    ["alpha", "beta"],
+  );
+  await wait(25);
+
+  // Extra mount was created initially while beta was missing from main host
+  assert.equal(env.mountEl.children.length, 2);
+  const mainHost = env.mountEl.children[0];
+  const extraWrapper = env.mountEl.children[1];
+  const extraHost = extraWrapper.children[1];
+  assert.equal(env.counterEl.textContent, "1 / 2");
+
+  // One frame later, Roam populates the missing child/ref text inside mainHost
+  mainHost.append(createTextNode("Late child with beta", 200));
+  env.observers[0].trigger();
+  env.flushRaf();
+
+  // Extra mount must be unmounted and removed so beta is not counted twice (1 / 2, not 1 / 3)
+  assert.equal(env.mountEl.children.length, 1);
+  assert.ok(unmountedHosts.includes(extraHost));
+  assert.equal(env.counterEl.textContent, "1 / 2");
+  assert.equal(env.highlights.get("strata-t0").ranges.length, 1);
+  assert.equal(env.highlights.get("strata-t1").ranges.length, 1);
+
+  controller.destroy();
+});
+
+test("unmounting current preview resets scrollTop to 0 so a preview with no findings starts at top", async () => {
+  const env = createHighlightTestEnv();
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ uid, el }) {
+          if (uid === "with-hit") {
+            el.append(createTextNode("Salted Pepper Steak", 280));
+          } else {
+            el.append(createTextNode("Unrelated block content", 280));
+          }
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  controller.show({ uid: "with-hit", isPage: false, evidence: [] }, ["pepper"]);
+  await wait(20);
+  assert.equal(env.scrollEl.scrollTop, 180);
+  assert.equal(env.counterEl.textContent, "1 / 1");
+
+  // Switching to a row with no findings must reset scrollTop to 0
+  controller.show({ uid: "no-hit", isPage: false, evidence: [] }, ["pepper"]);
+  await wait(20);
+  assert.equal(env.scrollEl.scrollTop, 0);
+  assert.equal(env.counterEl.textContent, "");
+  assert.ok(env.counterEl.className.includes("strata-preview-counter-hidden"));
+
+  // Scrolling and clearing must also reset scrollTop to 0
+  env.scrollEl.scrollTop = 240;
+  controller.clear();
+  assert.equal(env.scrollEl.scrollTop, 0);
+
+  controller.destroy();
+});
+
+test("mounted preview when CSS.highlights is absent does not throw, hides counter, and next/prev are no-ops", async () => {
+  const env = createHighlightTestEnv();
+  const winWithoutHighlights = {
+    MutationObserver: env.win.MutationObserver,
+    requestAnimationFrame: env.win.requestAnimationFrame,
+    cancelAnimationFrame: env.win.cancelAnimationFrame,
+  };
+  const unmountedHosts = [];
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ el }) {
+          el.append(createTextNode("Salted Pepper Steak", 250));
+          return Promise.resolve();
+        },
+        unmountNode({ el }) {
+          unmountedHosts.push(el);
+        },
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: winWithoutHighlights,
+  });
+
+  controller.show({ uid: "b1", isPage: false, evidence: [] }, ["pepper", "salt"]);
+  await wait(20);
+
+  assert.equal(env.mountEl.children.length, 1);
+  assert.equal(env.counterEl.textContent, "");
+  assert.ok(env.counterEl.className.includes("strata-preview-counter-hidden"));
+  assert.equal(controller.nextFinding(), false);
+  assert.equal(controller.prevFinding(), false);
+  assert.equal(env.counterEl.textContent, "");
+
+  controller.destroy();
+  assert.equal(unmountedHosts.length, 1);
+  assert.equal(env.mountEl.children.length, 0);
+});
+
+test("mounted preview with zero findings leaves counter strip empty and registers no strata highlights", async () => {
+  const env = createHighlightTestEnv();
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ el }) {
+          el.append(createTextNode("Completely different words here", 100));
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  controller.show({ uid: "b1", isPage: false, evidence: [] }, ["pepper", "salt"]);
+  await wait(20);
+
+  assert.equal(env.mountEl.children.length, 1);
+  assert.equal(env.counterEl.textContent, "");
+  assert.ok(env.counterEl.className.includes("strata-preview-counter-hidden"));
+  assert.equal(env.highlights.has("user-other"), true);
+  assert.equal(env.highlights.has("strata-t0"), false);
+  assert.equal(env.highlights.has("strata-t1"), false);
+  assert.equal(env.highlights.has("strata-current"), false);
+  assert.equal(controller.nextFinding(), false);
+  assert.equal(controller.prevFinding(), false);
+
+  controller.destroy();
+});

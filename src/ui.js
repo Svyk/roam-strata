@@ -141,11 +141,15 @@ export function createSearchWindow({
   const previewCounter = doc.createElement("div");
   previewCounter.className = "strata-preview-counter strata-preview-counter-hidden";
 
+  const previewScroll = doc.createElement("div");
+  previewScroll.className = "strata-preview-scroll";
+
   const previewMount = doc.createElement("div");
   previewMount.className = "strata-preview-mount";
   previewMount.inert = true;
   previewMount.setAttribute("inert", "");
-  previewWrap.append(previewCounter, previewMount);
+  previewScroll.append(previewMount);
+  previewWrap.append(previewCounter, previewScroll);
 
   body.append(listEl, previewWrap);
   shell.append(header, body);
@@ -155,8 +159,9 @@ export function createSearchWindow({
     ? createPreviewController({
       roamApi,
       mountEl: previewMount,
-      scrollEl: previewWrap,
+      scrollEl: previewScroll,
       counterEl: previewCounter,
+      previewEl: previewWrap,
       doc,
       win,
     })
@@ -223,14 +228,7 @@ export function createSearchWindow({
     statusEl.append(doc.createTextNode(countText));
 
     if (exclude.length > 0) {
-      statusEl.append(doc.createTextNode(" · "));
-      for (let i = 0; i < exclude.length; i += 1) {
-        if (i > 0) statusEl.append(doc.createTextNode(" "));
-        const ex = doc.createElement("span");
-        ex.className = "strata-legend-exclude";
-        ex.textContent = `-${exclude[i]}`;
-        statusEl.append(ex);
-      }
+      statusEl.append(doc.createTextNode(` · ${exclude.map((word) => `-${word}`).join(" ")}`));
     }
 
     if (ignored.length > 0) {

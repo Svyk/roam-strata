@@ -98,6 +98,30 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     selectors.includes(".strata-preview::highlight(strata-current)"),
     "expected .strata-preview::highlight(strata-current)",
   );
+  assert.ok(
+    selectors.includes(".strata-preview-scroll"),
+    "expected .strata-preview-scroll",
+  );
+  assert.ok(
+    !selectors.includes(".strata-legend-exclude"),
+    "redundant .strata-legend-exclude rule should be removed",
+  );
+
+  assert.match(
+    clean,
+    /\.strata-preview::highlight\(strata-current\)\s*\{[^}]*color:\s*#10161a\s*;/,
+    ".strata-preview::highlight(strata-current) must set color: #10161a",
+  );
+  assert.match(
+    clean,
+    /\.strata-mark\s*\{[^}]*color:\s*var\(--strata-fg\b/,
+    ".strata-mark must set color using var(--strata-fg)",
+  );
+  assert.doesNotMatch(
+    clean,
+    /\.strata-preview-counter\s*\{[^}]*(position:\s*sticky|float:\s*right)/,
+    ".strata-preview-counter must sit in its own strip, not float or stick over content",
+  );
 
   const moreIdx = selectors.indexOf(".strata-more-row");
   const selectedIdx = selectors.indexOf(".strata-row-selected");

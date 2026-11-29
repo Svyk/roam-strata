@@ -388,8 +388,7 @@ test("rows use span marks with per-word colors, render status legend, and mark r
       ["span", "strata-mark strata-t2", "clinic"],
     ],
   );
-  const excludes = findByClass(statusEl, "strata-legend-exclude");
-  assert.deepEqual(excludes.map((el) => el.textContent), ["-canceled"]);
+  assert.equal(findByClass(statusEl, "strata-legend-exclude").length, 0);
 
   // Row result line marks "Friday" as term 1 (strata-t1)
   const lineEl = findByClass(handle.dialog, "strata-line")[0];
@@ -560,8 +559,14 @@ test("empty-input hint includes ⌥↓ next match and Alt+ArrowDown/Up jump prev
   handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
   await new Promise((resolve) => setTimeout(resolve, 180));
 
+  const previewEl = findByClass(handle.dialog, "strata-preview")[0];
   const counterEl = findByClass(handle.dialog, "strata-preview-counter")[0];
+  const previewScrollEl = findByClass(handle.dialog, "strata-preview-scroll")[0];
+  const previewMountEl = findByClass(handle.dialog, "strata-preview-mount")[0];
+  assert.deepEqual(previewEl.children, [counterEl, previewScrollEl]);
+  assert.deepEqual(previewScrollEl.children, [previewMountEl]);
   assert.equal(counterEl.textContent, "1 / 3");
+  assert.equal(previewEl.style.props.get("--strata-current-bg"), "var(--strata-cur-0)");
 
   let preventedDown = false;
   handle.dialog.dispatchEvent({
@@ -594,4 +599,59 @@ test("empty-input hint includes ⌥↓ next match and Alt+ArrowDown/Up jump prev
 
   handle.close();
   assert.equal(highlights.size, 0);
+});
+
+test("result line uses the doubled budget (>78 chars) when preview is on and keeps strata-mark spans intact", async () => {
+  const { doc, win } = createStubDom();
+  const longBlock = "Freshly cracked pepper goes onto the cast iron skillet right before searing the thick ribeye steak with butter and thyme for dinner";
+  assert.ok(longBlock.length > 78 && longBlock.length <= 156);
+
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: { include: ["pepper", "steak"], exclude: [], ignored: [] },
+        levels: 4,
+        total: 1,
+        closest: false,
+        missing: [],
+        missingTerms: [],
+        results: [makeItem("b1", longBlock)],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 1 }),
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: {},
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: true, followRefs: true }),
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = "pepper steak";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  const lineEl = findByClass(handle.dialog, "strata-line")[0];
+  const renderedText = textOf(lineEl);
+  assert.ok(renderedText.length > 78, `expected >78 chars with doubled budget, got ${renderedText.length}`);
+  assert.equal(renderedText, longBlock);
+  assert.equal(findByTag(lineEl, "mark").length, 0);
+  const marks = findByClass(lineEl, "strata-mark");
+  assert.deepEqual(
+    marks.map((el) => [el.tag, el.className, el.textContent]),
+    [
+      ["span", "strata-mark strata-t0", "pepper"],
+      ["span", "strata-mark strata-t1", "steak"],
+    ],
+  );
+
+  handle.close();
 });

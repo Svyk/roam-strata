@@ -235,9 +235,8 @@ test("block references: cycles and self-references terminate cleanly", () => {
   assert.deepEqual(threeCycle.results[0].viaRef, [true, false]);
 });
 
-test("viaRef is false for mark-0 and real-subtree evidence, true when evidence is outside real subtree", () => {
-  // Page 1 -> 2 -> 3 -> 4 (real chain); 2 also directly references 4 (shortcut)
-  // Page 10 -> 11 -> 12 (other page); 2 references 11
+test("viaRef is false only when evidence sits at exact real depth marks[i], true when a reference made the path", () => {
+  // Page 1 -> 2 -> 3 -> 4 (real chain); Page 10 -> 11 -> 12 (other page); 2 references 11
   const { parentOf, parentsOf } = makeGraph(
     [
       [2, 1],
@@ -246,15 +245,12 @@ test("viaRef is false for mark-0 and real-subtree evidence, true when evidence i
       [11, 10],
       [12, 11],
     ],
-    [
-      [2, 4],
-      [2, 11],
-    ],
+    [[2, 11]],
   );
 
-  // Terms: A on 2 (mark 0), B on 4 (mark 1 via shortcut, but 4 IS in 2's real subtree), C on 12 (mark 2 via 11, NOT in 2's real subtree)
+  // Terms: A on 2 (mark 0), B on 3 (mark 1 real child), C on 4 (mark 2 real grandchild), D on 12 (mark 2 via 11)
   const out = rank({
-    includeHits: [[2], [4], [12]],
+    includeHits: [[2], [3], [4], [12]],
     parentsOf,
     parentOf,
     maxLevels: 4,
@@ -262,9 +258,68 @@ test("viaRef is false for mark-0 and real-subtree evidence, true when evidence i
 
   assert.equal(out.total, 1);
   assert.equal(out.results[0].id, 2);
-  assert.deepEqual(out.results[0].marks, [0, 1, 2]);
-  assert.deepEqual(out.results[0].evidence, [2, 4, 12]);
-  assert.deepEqual(out.results[0].viaRef, [false, false, true]);
+  assert.deepEqual(out.results[0].marks, [0, 1, 2, 2]);
+  assert.deepEqual(out.results[0].evidence, [2, 3, 4, 12]);
+  assert.deepEqual(out.results[0].viaRef, [false, false, false, true]);
+});
+
+test("viaRef is true when a reference shortcuts to a real descendant three levels down (mark 1)", () => {
+  // Page 1 -> 2 -> 3 -> 4 -> 5 (5 is 3 real levels under 2); 2 also references 5 directly
+  const { parentOf, parentsOf } = makeGraph(
+    [
+      [2, 1],
+      [3, 2],
+      [4, 3],
+      [5, 4],
+    ],
+    [[2, 5]],
+  );
+
+  const out = rank({
+    includeHits: [[2], [5]],
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+
+  assert.equal(out.total, 1);
+  assert.equal(out.results[0].id, 2);
+  assert.deepEqual(out.results[0].marks, [0, 1]);
+  assert.deepEqual(out.results[0].evidence, [2, 5]);
+  assert.deepEqual(out.results[0].viaRef, [false, true]);
+});
+
+test("viaRef is true for a real descendant deeper than maxLevels reached only through a reference", () => {
+  // Page 1 -> 2 -> 3 -> 4 -> 5 -> 6 (6 is 4 real levels under 2); maxLevels is 2; 2 references 6
+  const parentEdges = [
+    [2, 1],
+    [3, 2],
+    [4, 3],
+    [5, 4],
+    [6, 5],
+  ];
+  const treeOnly = makeGraph(parentEdges, []);
+  const withoutRef = rank({
+    includeHits: [[2], [6]],
+    parentsOf: treeOnly.parentsOf,
+    parentOf: treeOnly.parentOf,
+    maxLevels: 2,
+  });
+  assert.equal(withoutRef.total, 0);
+
+  const withRef = makeGraph(parentEdges, [[2, 6]]);
+  const out = rank({
+    includeHits: [[2], [6]],
+    parentsOf: withRef.parentsOf,
+    parentOf: withRef.parentOf,
+    maxLevels: 2,
+  });
+
+  assert.equal(out.total, 1);
+  assert.equal(out.results[0].id, 2);
+  assert.deepEqual(out.results[0].marks, [0, 1]);
+  assert.deepEqual(out.results[0].evidence, [2, 6]);
+  assert.deepEqual(out.results[0].viaRef, [false, true]);
 });
 
 test("follow-refs off (no referrers in parentsOf) matches tree-only result", () => {
@@ -507,14 +562,23 @@ function mulberry32(seed) {
   };
 }
 
-function refInRealSubtree(rootId, targetId, parentOf) {
-  if (targetId === rootId) return true;
-  let cur = parentOf(targetId);
-  while (cur !== undefined) {
-    if (cur === rootId) return true;
-    cur = parentOf(cur);
+function buildRealDepths(rootId, realChildrenOf, maxLevels) {
+  const depths = new Map([[rootId, 0]]);
+  const queue = [[rootId, 0]];
+  let head = 0;
+  while (head < queue.length) {
+    const [curr, depth] = queue[head++];
+    if (depth >= maxLevels) continue;
+    const kids = realChildrenOf.get(curr);
+    if (!kids) continue;
+    for (const child of kids) {
+      if (!depths.has(child)) {
+        depths.set(child, depth + 1);
+        queue.push([child, depth + 1]);
+      }
+    }
   }
-  return false;
+  return depths;
 }
 
 function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits, maxLevels, skip }) {
@@ -528,6 +592,15 @@ function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits
     if (incSets[i].size === 0) missing.push(i);
   }
   if (missing.length > 0) return { results: [], total: 0, missing };
+
+  const realChildrenOf = new Map();
+  for (const id of nodes) {
+    const parent = parentOf(id);
+    if (parent !== undefined) {
+      if (!realChildrenOf.has(parent)) realChildrenOf.set(parent, []);
+      realChildrenOf.get(parent).push(id);
+    }
+  }
 
   const candidates = new Map();
   for (const rootId of nodes) {
@@ -570,7 +643,8 @@ function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits
 
     let units = 0;
     for (const m of bestMarks) units += 10 ** (8 - m);
-    const viaRef = bestEvidence.map((evId) => !refInRealSubtree(rootId, evId, parentOf));
+    const realDepths = buildRealDepths(rootId, realChildrenOf, maxLevels);
+    const viaRef = bestEvidence.map((evId, i) => realDepths.get(evId) !== bestMarks[i]);
     candidates.set(rootId, {
       id: rootId,
       units,

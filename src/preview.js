@@ -39,6 +39,21 @@ function getNodeText(node) {
   return typeof node.data === "string" ? node.data : String(node.textContent ?? "");
 }
 
+function buildMatchedTermKeys(matches, terms) {
+  const keys = new Set();
+  for (let i = 0; i < matches.length; i += 1) {
+    const raw = terms[matches[i].term];
+    if (typeof raw === "string" && raw.length > 0) keys.add(raw.toLowerCase());
+  }
+  return keys;
+}
+
+function isTermPresentIn(term, texts, matchedKeys) {
+  if (typeof term !== "string" || term.length === 0) return true;
+  if (matchedKeys.has(term.toLowerCase())) return true;
+  return findTextMatches(texts, [term], 1).length > 0;
+}
+
 function scrollRangeIntoView(scrollEl, range) {
   if (!scrollEl || !range) return;
   if (typeof range.getBoundingClientRect !== "function") return;
@@ -57,6 +72,7 @@ export function createPreviewController({
   mountEl,
   scrollEl = null,
   counterEl = null,
+  previewEl = null,
   delayMs = PREVIEW_DELAY_MS,
   doc = null,
   win = null,
@@ -205,6 +221,7 @@ export function createPreviewController({
 
     if (host) unmountHost(host);
     for (const entry of extras) {
+      entry.dropped = true;
       unmountHost(entry.host);
       try {
         entry.wrapper?.remove?.();
@@ -213,6 +230,9 @@ export function createPreviewController({
       }
     }
     clearChildren(mountEl);
+    if (scrollEl) {
+      scrollEl.scrollTop = 0;
+    }
   }
 
   function cancelTimer() {
@@ -241,10 +261,24 @@ export function createPreviewController({
       // Stub Highlight may not support priority assignment.
     }
     highlights.set("strata-current", currentHl);
-    scrollEl?.style?.setProperty?.("--strata-current-bg", `var(--strata-cur-${active.term % 8})`);
+    const highlightTarget = previewEl || scrollEl;
+    highlightTarget?.style?.setProperty?.("--strata-current-bg", `var(--strata-cur-${active.term % 8})`);
     updateCounter();
     if (scroll) {
       scrollRangeIntoView(scrollEl, active.range);
+    }
+  }
+
+  function dropExtraEntry(entry) {
+    entry.dropped = true;
+    const idx = extraHosts.indexOf(entry);
+    if (idx !== -1) extraHosts.splice(idx, 1);
+    mountedExtraUids.delete(entry.uid);
+    unmountHost(entry.host);
+    try {
+      entry.wrapper?.remove?.();
+    } catch {
+      // Ignore detach errors during teardown.
     }
   }
 
@@ -265,7 +299,13 @@ export function createPreviewController({
     appendChild(wrapper, extraHost);
     appendChild(mountEl, wrapper);
 
-    const entry = { uid: ev.uid, host: extraHost, wrapper };
+    const entry = {
+      uid: ev.uid,
+      host: extraHost,
+      wrapper,
+      terms: Array.isArray(ev.terms) ? [...ev.terms] : [],
+      dropped: false,
+    };
     mountedExtraUids.add(ev.uid);
     extraHosts.push(entry);
 
@@ -279,26 +319,20 @@ export function createPreviewController({
       });
       if (renderPromise && typeof renderPromise.then === "function") {
         renderPromise.then(() => {
-          if (destroyed || myGen !== generation) {
+          if (destroyed || myGen !== generation || entry.dropped) {
             unmountHost(extraHost);
             wrapper.remove?.();
             return;
           }
           refreshHighlights(myGen, { checkExtras: false });
         }, () => {
-          const idx = extraHosts.indexOf(entry);
-          if (idx !== -1) extraHosts.splice(idx, 1);
-          unmountHost(extraHost);
-          wrapper.remove?.();
+          if (!entry.dropped) dropExtraEntry(entry);
         }).catch(() => {});
       } else {
         syncSettled = true;
       }
     } catch {
-      const idx = extraHosts.indexOf(entry);
-      if (idx !== -1) extraHosts.splice(idx, 1);
-      unmountHost(extraHost);
-      wrapper.remove?.();
+      if (!entry.dropped) dropExtraEntry(entry);
     }
     return syncSettled;
   }
@@ -342,9 +376,29 @@ export function createPreviewController({
   function refreshHighlights(myGen, { checkExtras = false } = {}) {
     if (destroyed || myGen !== generation || !mountedHost) return;
 
+    const mainNodes = [];
+    collectTextNodes(mountedHost, mainNodes);
+    const mainTexts = mainNodes.map(getNodeText);
+    const mainMatches = findTextMatches(mainTexts, mountedTerms);
+
+    if (extraHosts.length > 0) {
+      const mainMatchedKeys = buildMatchedTermKeys(mainMatches, mountedTerms);
+      for (let i = extraHosts.length - 1; i >= 0; i -= 1) {
+        const entry = extraHosts[i];
+        if (
+          entry.terms.length > 0
+          && entry.terms.every((term) => isTermPresentIn(term, mainTexts, mainMatchedKeys))
+        ) {
+          dropExtraEntry(entry);
+        }
+      }
+    }
+
     const collectAll = () => {
-      const nodes = [];
-      collectTextNodes(mountedHost, nodes);
+      if (extraHosts.length === 0) {
+        return { nodes: mainNodes, texts: mainTexts, matches: mainMatches };
+      }
+      const nodes = [...mainNodes];
       for (let i = 0; i < extraHosts.length; i += 1) {
         collectTextNodes(extraHosts[i].host, nodes);
       }

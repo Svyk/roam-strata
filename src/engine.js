@@ -58,16 +58,13 @@ function buildBucket(hits, parentsOf, maxLevels) {
   return { best, source };
 }
 
-function isViaRef(resultId, evidenceId, parentOf) {
-  if (evidenceId === resultId) return false;
-  const seen = new Set([evidenceId]);
-  let current = parentOf(evidenceId);
-  while (current !== undefined && !seen.has(current)) {
-    if (current === resultId) return false;
-    seen.add(current);
+function isViaRef(resultId, evidenceId, mark, parentOf) {
+  let current = evidenceId;
+  for (let step = 0; step < mark; step += 1) {
     current = parentOf(current);
+    if (current === undefined) return true;
   }
-  return true;
+  return current !== resultId;
 }
 
 export function rank({
@@ -199,7 +196,7 @@ export function rank({
     if (bestBelow !== undefined && bestBelow > candidate.units) continue;
     const viaRef = new Array(termCount);
     for (let t = 0; t < termCount; t += 1) {
-      viaRef[t] = isViaRef(candidate.id, candidate.evidence[t], realParentOf);
+      viaRef[t] = isViaRef(candidate.id, candidate.evidence[t], candidate.marks[t], realParentOf);
     }
     results.push({
       ...candidate,
