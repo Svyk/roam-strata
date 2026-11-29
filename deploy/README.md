@@ -1,15 +1,82 @@
 # Strata
 
-Finds where the words of a search meet in the outline, when no single block has them all.
+Strata is a Roam Research extension. It finds where the words of a search meet in the outline, when no single block holds them all.
 
-## Commands
+## How it works
+
+Roam's built-in search matches each block on its own. Strata walks up from each matching block or page title and finds nodes that have every search term inside themselves or within `Levels` steps below them.
+
+Each term scores `1000 / 10^mark`, where `mark` is how many levels below the result the nearest hit sits (`0` in the node itself, `1` in a child, `2` in a grandchild). Results are sorted by total points, newest node first on ties. Ancestors that only repeat a child result one level further away are dropped.
+
+Example for the search `pepper salt steak`:
+
+1. One block `Salted pepper Steak` — marks `0, 0, 0` → **3000** points.
+2. Block `Pepper Steak` with child `Add Salt to it.` — marks `0, 1, 0` → **2100** points.
+3. Block `Chili and Lime salad` with children `Salt and pepper the dressing` and `Tastes good with:` (child `Steak`) — marks `1, 1, 2` → **210** points.
+
+## Query syntax
+
+- Words split on whitespace. Matching ignores case and matches substrings (`salt` hits `Salted`).
+- `"black pepper"` is one term, matched as written.
+- `-word` or `-"two words"` drops results that contain the term within the level cap.
+- Unquoted terms shorter than 2 characters are ignored.
+- Stop words (`a an and are as at be by for from in is it of on or that the this to was with`) are ignored unless quoted, or unless nothing else would be left.
+- At most 8 included terms and 4 excluded terms; extra terms are ignored and listed in the status line.
+
+## Usage and keys
+
+Run **Strata: Search across blocks** from the Command Palette. There is no default hotkey; bind one in Roam's **Edit Hotkey** menu. Running the command while the window is open focuses the search input.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Move selection |
+| `PageUp` / `PageDown` | Move by 8 rows |
+| `Enter` | Run search immediately while pending, or open selected result in the main window |
+| `Shift+Enter` | Open selected result in the right sidebar |
+| `Alt+Enter` | Copy `((uid))` (or `[[Title]]` for a page) and keep the window open |
+| `Esc` | Close the window |
+
+Click a row to open it, or click an evidence line to open that evidence block. Click the backdrop to close.
+
+## Settings
+
+Open **Settings → Strata**:
+
+| Setting | Default | Description |
+|---|---|---|
+| Levels | `4` | Depth below a result where terms can meet (`2` to `8`). |
+| Search code blocks | Off | Include fenced code blocks (` ``` `) in searches. |
+| Preview | On | Show a read-only preview of the selected result on the right (hidden below 760 px). |
+
+## AI tool
+
+Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]` (group `Search`) for Tool Hub (Roam chat and local MCP):
+
+- `strata_search`
+  - `query` (string, required): search terms, `"exact phrases"`, `-exclude`
+  - `levels` (integer `2`–`8`, optional): overrides the Levels setting
+  - `limit` (integer `1`–`25`, optional, default `10`): maximum results returned
+- Returns `{ ok, query, levels, total, results }`, where each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`). Texts are cut at 300 characters.
+
+## Not in v0.1
+
+- Partial matches (when one or more terms are missing)
+- Resolving `((block refs))` and embeds
+- Sibling distance
+- Typo tolerance
+- Saved searches or an inline `{{strata}}` block
+- Highlighting inside the preview pane
+- Mobile layout work
+- Roam Depot submission
+
+## Install
+
+- GitHub Pages URL: not published yet.
+
+To build and verify locally (Node.js 20+):
 
 ```bash
-npm run dev
-npm run build
-npm test
-npm run scan:secrets
-npm run verify:generated
+npm ci --ignore-scripts --no-audit --no-fund
 npm run check
 ```
 
