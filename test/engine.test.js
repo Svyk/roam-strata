@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { rank, unitsForMark } from "../src/engine.js";
+import { rank } from "../src/engine.js";
 
 function makeTree(edges) {
   const parentMap = new Map(edges);
@@ -351,7 +351,7 @@ function bruteForceRank({ nodes, childrenOf, parentOf, includeHits, excludeHits,
     if (bestMarks.some((m) => m === Infinity)) continue;
 
     let units = 0;
-    for (const m of bestMarks) units += unitsForMark(m);
+    for (const m of bestMarks) units += 10 ** (8 - m);
     candidates.set(rootId, {
       id: rootId,
       units,
@@ -418,7 +418,7 @@ test("correctness gate: matches brute-force reference on 250 seeded random fores
 
     const parentOf = (id) => parentMap.get(id);
     const termCount = 1 + Math.floor(rand() * 4); // 1..4
-    const maxLevels = 1 + Math.floor(rand() * 5); // 1..5
+    const maxLevels = 1 + Math.floor(rand() * 8); // 1..8
     const excludeCount = Math.floor(rand() * 3); // 0..2
 
     const includeHits = Array.from({ length: termCount }, () => {

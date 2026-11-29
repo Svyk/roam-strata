@@ -47,6 +47,36 @@ test("build emits deterministic, matching browser ESM artifacts with a default e
   const loaded = await import(`${pathToFileURL(resolve(rootPath, "extension.js")).href}?test=${Date.now()}`);
   assert.equal(typeof loaded.default.onload, "function");
   assert.equal(typeof loaded.default.onunload, "function");
+
+  // Built bundle carries package.json version in __ROAM_STRATA_VERSION even when extension.version is absent.
+  const pkg = JSON.parse(await readFile(resolve(rootPath, "package.json"), "utf8"));
+  const previousWindow = globalThis.window;
+  const fakeWindow = {};
+  globalThis.window = fakeWindow;
+  try {
+    const fakeApi = {
+      settings: {
+        canSet: true,
+        get: () => null,
+        set: async () => null,
+        panel: { create: async () => null },
+      },
+      ui: {
+        commandPalette: {
+          addCommand: async () => null,
+          removeCommand: async () => null,
+        },
+      },
+    };
+    const cleanup = await loaded.default.onload({ extensionAPI: fakeApi, extension: {} });
+    assert.equal(fakeWindow.__ROAM_STRATA_VERSION, pkg.version);
+    await cleanup();
+    await loaded.default.onunload();
+    assert.equal("__ROAM_STRATA_VERSION" in fakeWindow, false);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
 });
 
 test("esbuild bundles legitimate relative source modules", async () => {

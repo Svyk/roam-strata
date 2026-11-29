@@ -1,3 +1,7 @@
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function highlightSegments(text, terms) {
   const source = String(text ?? "");
   if (!source) return [];
@@ -5,24 +9,26 @@ export function highlightSegments(text, terms) {
   const needles = [];
   const seen = new Set();
   for (const raw of terms || []) {
-    if (typeof raw !== "string") continue;
-    const lower = raw.toLowerCase();
-    if (!lower || seen.has(lower)) continue;
-    seen.add(lower);
-    needles.push(lower);
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    needles.push(raw);
   }
 
   if (needles.length === 0) return [{ text: source, match: false }];
 
-  const lowerSource = source.toLowerCase();
   const ranges = [];
   for (const needle of needles) {
-    let from = 0;
-    while (from <= lowerSource.length - needle.length) {
-      const idx = lowerSource.indexOf(needle, from);
-      if (idx === -1) break;
-      ranges.push([idx, idx + needle.length]);
-      from = idx + 1;
+    const re = new RegExp(escapeRegExp(needle), "gi");
+    let match;
+    while ((match = re.exec(source)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex += 1;
+        continue;
+      }
+      ranges.push([match.index, match.index + match[0].length]);
+      re.lastIndex = match.index + 1;
     }
   }
 
@@ -69,15 +75,15 @@ export function normalizeLine(text) {
 function findFirstMatchRanges(text, terms) {
   const seen = new Set();
   const matches = [];
-  const lower = text.toLowerCase();
   for (const raw of terms || []) {
     if (typeof raw !== "string" || raw.length === 0) continue;
     const key = raw.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    const idx = lower.indexOf(key);
-    if (idx !== -1) {
-      matches.push({ start: idx, end: idx + key.length });
+    const re = new RegExp(escapeRegExp(raw), "i");
+    const match = re.exec(text);
+    if (match && match[0].length > 0) {
+      matches.push({ start: match.index, end: match.index + match[0].length });
     }
   }
   matches.sort((a, b) => (a.start - b.start) || (b.end - a.end));
@@ -190,7 +196,7 @@ export function buildPath(id, parentOf, nodeById) {
   while (current !== undefined && !seen.has(current)) {
     seen.add(current);
     const node = nodeById.get(current);
-    if (node) {
+    if (node && node.uid) {
       chain.push({ uid: node.uid, text: node.text });
     }
     current = parentOf(current);
@@ -255,7 +261,7 @@ export function mergeEvidence(rankedResult, terms, nodeById) {
       if (mark < existing.mark) existing.mark = mark;
     } else {
       const node = nodeById.get(hitId);
-      if (!node) continue;
+      if (!node || !node.uid) continue;
       byHitId.set(hitId, {
         uid: node.uid,
         text: node.text,

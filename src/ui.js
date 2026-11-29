@@ -44,7 +44,7 @@ function appendHighlighted(doc, container, text, terms) {
   }
 }
 
-async function copyText(doc, win, text) {
+async function copyText(doc, win, text, isClosed) {
   if (win?.navigator?.clipboard?.writeText) {
     try {
       await win.navigator.clipboard.writeText(text);
@@ -53,17 +53,19 @@ async function copyText(doc, win, text) {
       // Fall through to legacy execCommand copy.
     }
   }
+  if (isClosed?.()) return false;
+  let area = null;
   try {
-    const area = doc.createElement("textarea");
+    area = doc.createElement("textarea");
     area.value = text;
     area.className = "strata-clipboard";
     doc.body.append(area);
     area.select();
-    const ok = typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
-    area.remove();
-    return ok;
+    return typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
   } catch {
     return false;
+  } finally {
+    area?.remove();
   }
 }
 
@@ -147,16 +149,19 @@ export function createSearchWindow({
   dialog.append(shell);
 
   const preview = settings.preview
-    ? createPreviewController({ roamApi, mountEl: previewMount })
+    ? createPreviewController({ roamApi, mountEl: previewMount, doc })
     : null;
 
   let closed = false;
   let debounceTimer = null;
   let copyTimer = null;
   let inFlight = false;
+  let searchRunId = 0;
+  let loadingMore = false;
   let results = [];
   let rowElements = [];
   let activeTerms = [];
+  let activeIgnoredSuffix = "";
   let hasMore = false;
   let loadMoreFn = null;
   let moreRowEl = null;
@@ -274,6 +279,7 @@ export function createSearchWindow({
         evEl.append(arrow, evText);
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
+          if (!ev?.uid) return;
           openTarget(roamApi, { uid: ev.uid, isPage: false }, event.shiftKey);
           close();
         });
@@ -293,6 +299,7 @@ export function createSearchWindow({
     });
 
     row.addEventListener("click", (event) => {
+      if (!result?.uid) return;
       openTarget(roamApi, result, event.shiftKey);
       close();
     });
@@ -322,32 +329,52 @@ export function createSearchWindow({
   }
 
   async function handleLoadMore() {
-    if (!loadMoreFn || !hasMore || closed) return;
+    if (!loadMoreFn || !hasMore || closed || loadingMore) return;
+    loadingMore = true;
+    const myRunId = searchRunId;
     const prevCount = results.length;
     const wasOnMore = selectedIndex === prevCount;
-    const next = await loadMoreFn();
-    if (closed || next.cancelled) return;
+    try {
+      const next = await loadMoreFn();
+      if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
 
-    if (moreRowEl) {
-      moreRowEl.remove();
-      moreRowEl = null;
-    }
+      if (moreRowEl) {
+        moreRowEl.remove();
+        moreRowEl = null;
+      }
 
-    const fragment = doc.createDocumentFragment();
-    for (const item of next.results) {
-      const idx = results.length;
-      results.push(item);
-      const rowEl = createRowElement(item, idx);
-      rowElements.push(rowEl);
-      fragment.append(rowEl);
-    }
-    listEl.append(fragment);
-    hasMore = next.hasMore;
-    renderMoreRow();
+      const fragment = doc.createDocumentFragment();
+      for (const item of next.results) {
+        const idx = results.length;
+        results.push(item);
+        const rowEl = createRowElement(item, idx);
+        rowElements.push(rowEl);
+        fragment.append(rowEl);
+      }
+      listEl.append(fragment);
+      hasMore = next.hasMore;
+      if (typeof next.total === "number") {
+        const countText = `${next.total} ${next.total === 1 ? "result" : "results"}`;
+        setStatus(activeIgnoredSuffix ? `${countText} · ${activeIgnoredSuffix}` : countText);
+      }
+      renderMoreRow();
 
-    if (wasOnMore && next.results.length > 0) {
-      selectedIndex = -1;
-      updateSelection(prevCount, { scroll: true });
+      if (wasOnMore && next.results.length > 0) {
+        selectedIndex = -1;
+        updateSelection(prevCount, { scroll: true });
+      } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {
+        selectedIndex = -1;
+        updateSelection(results.length - 1, { scroll: true });
+      }
+    } catch (error) {
+      if (!closed && myRunId === searchRunId) {
+        setStatus(`Load failed: ${String(error?.message || error)}`);
+      }
+    } finally {
+      if (myRunId === searchRunId) {
+        loadingMore = false;
+      }
+      if (!closed) input.focus();
     }
   }
 
@@ -374,9 +401,14 @@ export function createSearchWindow({
     const ignoredSuffix = response.query.ignored.length > 0
       ? `ignored: ${response.query.ignored.join(", ")}`
       : "";
+    activeIgnoredSuffix = ignoredSuffix;
 
     if (response.query.include.length === 0) {
-      setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
+      if (response.query.exclude.length > 0) {
+        setStatus(ignoredSuffix ? `0 results · ${ignoredSuffix}` : "0 results");
+      } else {
+        setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
+      }
       renderEmptyMessage("");
       return;
     }
@@ -411,6 +443,8 @@ export function createSearchWindow({
 
   async function runSearch(queryText) {
     clearDebounce();
+    const myRunId = ++searchRunId;
+    loadingMore = false;
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
@@ -418,6 +452,7 @@ export function createSearchWindow({
       results = [];
       hasMore = false;
       loadMoreFn = null;
+      activeIgnoredSuffix = "";
       setStatus(HINT_TEXT, true);
       renderEmptyMessage("");
       return;
@@ -430,11 +465,11 @@ export function createSearchWindow({
         maxLevels: currentSettings.levels,
         searchCode: currentSettings.searchCode,
       });
-      if (closed || response.cancelled) return;
+      if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;
       renderResults(response);
     } catch (error) {
-      if (closed) return;
+      if (closed || myRunId !== searchRunId) return;
       inFlight = false;
       setStatus("Search failed");
       renderEmptyMessage(String(error?.message || error));
@@ -455,6 +490,8 @@ export function createSearchWindow({
   }
 
   function handleKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
+
     if (event.key === "Escape") {
       event.preventDefault();
       close();
@@ -499,11 +536,11 @@ export function createSearchWindow({
       }
 
       const selected = results[selectedIndex];
-      if (!selected) return;
+      if (!selected || !selected.uid) return;
 
       if (event.altKey) {
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
-        void copyText(doc, win, ref).then((ok) => {
+        void copyText(doc, win, ref, () => closed).then((ok) => {
           if (ok && !closed) flashCopied();
         });
         return;
@@ -517,10 +554,10 @@ export function createSearchWindow({
   function cleanupAfterClose() {
     if (closed) return;
     closed = true;
+    searchRunId += 1;
     clearDebounce();
     clearCopyTimer();
-    searchSession.cancel();
-    searchSession.clearTermCache();
+    searchSession.clearAllCaches();
     preview?.destroy();
     dialog.remove();
     onClose?.();

@@ -138,8 +138,9 @@ Rules:
   is not used (4.9 s, and not available on encrypted graphs).
 - `fast.q` rows are read-only proxies. Index them like arrays and copy numbers out at once.
 - Outline index = the edge map (`Map<child id, parent id>`) plus the code-block id set.
-  Built on the first search after the window opens. Reused for 60 s. Rebuilt once, and the
-  search retried, when a block hit has no parent in the map (the map is stale).
+  Built on the first search after the window opens. Reused for 60 s within one open
+  window, and cleared when the window closes. Rebuilt once, and the search retried, when a
+  block hit has no parent in the map (the map is stale).
 - Term cache: `term → { blocks, pages }` ids, kept 30 s, cleared when the window closes.
   Typing a new word then costs one scan, not one per word.
 - Only the results on screen are pulled (50 per page). Pull the result, its evidence nodes

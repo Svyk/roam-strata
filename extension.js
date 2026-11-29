@@ -304,18 +304,23 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
       for (let i = 0; i < pulled.length; i += 1) {
         const raw = pulled[i];
         if (!raw) continue;
-        const id = raw[":db/id"] ?? unique[i];
+        const rawUid = raw[":block/uid"];
+        if (typeof rawUid !== "string" || rawUid.trim().length === 0) continue;
         const title = raw[":node/title"];
-        const isPage = title !== void 0 && title !== null;
-        const uid = String(raw[":block/uid"] ?? "");
+        const str = raw[":block/string"];
+        const hasTitle = typeof title === "string";
+        const hasString = typeof str === "string";
+        if (!hasTitle && !hasString) continue;
+        const id = raw[":db/id"] ?? unique[i];
+        const isPage = hasTitle;
         const pageObj = raw[":block/page"];
         map.set(id, {
           id,
-          uid,
+          uid: rawUid,
           isPage,
-          text: isPage ? String(title) : String(raw[":block/string"] ?? ""),
-          pageTitle: isPage ? String(title) : String(pageObj?.[":node/title"] ?? ""),
-          pageUid: isPage ? uid : String(pageObj?.[":block/uid"] ?? "")
+          text: isPage ? title : str,
+          pageTitle: isPage ? title : String(pageObj?.[":node/title"] ?? ""),
+          pageUid: isPage ? rawUid : String(pageObj?.[":block/uid"] ?? "")
         });
       }
       return map;
@@ -637,28 +642,33 @@ function parseQuery(text) {
 }
 
 // src/view.js
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 function highlightSegments(text, terms) {
   const source = String(text ?? "");
   if (!source) return [];
   const needles = [];
   const seen = /* @__PURE__ */ new Set();
   for (const raw of terms || []) {
-    if (typeof raw !== "string") continue;
-    const lower = raw.toLowerCase();
-    if (!lower || seen.has(lower)) continue;
-    seen.add(lower);
-    needles.push(lower);
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    needles.push(raw);
   }
   if (needles.length === 0) return [{ text: source, match: false }];
-  const lowerSource = source.toLowerCase();
   const ranges = [];
   for (const needle of needles) {
-    let from = 0;
-    while (from <= lowerSource.length - needle.length) {
-      const idx = lowerSource.indexOf(needle, from);
-      if (idx === -1) break;
-      ranges.push([idx, idx + needle.length]);
-      from = idx + 1;
+    const re = new RegExp(escapeRegExp(needle), "gi");
+    let match;
+    while ((match = re.exec(source)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex += 1;
+        continue;
+      }
+      ranges.push([match.index, match.index + match[0].length]);
+      re.lastIndex = match.index + 1;
     }
   }
   if (ranges.length === 0) return [{ text: source, match: false }];
@@ -697,15 +707,15 @@ function normalizeLine(text) {
 function findFirstMatchRanges(text, terms) {
   const seen = /* @__PURE__ */ new Set();
   const matches = [];
-  const lower = text.toLowerCase();
   for (const raw of terms || []) {
     if (typeof raw !== "string" || raw.length === 0) continue;
     const key = raw.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    const idx = lower.indexOf(key);
-    if (idx !== -1) {
-      matches.push({ start: idx, end: idx + key.length });
+    const re = new RegExp(escapeRegExp(raw), "i");
+    const match = re.exec(text);
+    if (match && match[0].length > 0) {
+      matches.push({ start: match.index, end: match.index + match[0].length });
     }
   }
   matches.sort((a, b) => a.start - b.start || b.end - a.end);
@@ -807,7 +817,7 @@ function buildPath(id, parentOf, nodeById) {
   while (current !== void 0 && !seen.has(current)) {
     seen.add(current);
     const node = nodeById.get(current);
-    if (node) {
+    if (node && node.uid) {
       chain.push({ uid: node.uid, text: node.text });
     }
     current = parentOf(current);
@@ -861,7 +871,7 @@ function mergeEvidence(rankedResult, terms, nodeById) {
       if (mark < existing.mark) existing.mark = mark;
     } else {
       const node = nodeById.get(hitId);
-      if (!node) continue;
+      if (!node || !node.uid) continue;
       byHitId.set(hitId, {
         uid: node.uid,
         text: node.text,
@@ -912,7 +922,7 @@ function buildViewModels(slice, terms, parents, nodeById) {
   const models = [];
   for (const item of slice) {
     const node = nodeById.get(item.id);
-    if (!node) continue;
+    if (!node || !node.uid) continue;
     const path = buildPath(item.id, parentOf, nodeById);
     const evidence = mergeEvidence(item, terms, nodeById);
     models.push({
@@ -935,29 +945,38 @@ function createSearchSession({
   yieldTurn = defaultYield,
   indexTtlMs = DEFAULT_INDEX_TTL_MS,
   termTtlMs = DEFAULT_TERM_TTL_MS,
-  pageSize = DEFAULT_PAGE_SIZE
+  pageSize = DEFAULT_PAGE_SIZE,
+  isWindowOpen = () => false
 }) {
   if (!adapter) throw new TypeError("A search data adapter is required");
   let indexCache = null;
   const termCache = /* @__PURE__ */ new Map();
   let activeRunId = 0;
+  let cacheEpoch = 0;
+  let activeStandalone = 0;
   async function loadIndex(forceRebuild) {
     if (!forceRebuild && indexCache && now() - indexCache.builtAt < indexTtlMs) {
       return { index: indexCache, rebuilt: false };
     }
+    const buildEpoch = cacheEpoch;
     const built = await adapter.buildIndex();
-    indexCache = {
+    const builtIndex = {
       parents: built.parents,
       codeBlocks: built.codeBlocks,
+      knownRoots: /* @__PURE__ */ new Set(),
       builtAt: now()
     };
-    return { index: indexCache, rebuilt: true };
+    if (buildEpoch === cacheEpoch) {
+      indexCache = builtIndex;
+    }
+    return { index: builtIndex, rebuilt: true };
   }
   async function scanWithCache(term, isCancelled) {
     const cached = termCache.get(term);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       return cached;
     }
+    const scanEpoch = cacheEpoch;
     const scanned = await adapter.scanTerm(term);
     if (isCancelled()) return null;
     const entry = {
@@ -965,17 +984,23 @@ function createSearchSession({
       pages: scanned.pages || [],
       fetchedAt: now()
     };
-    termCache.set(term, entry);
+    if (scanEpoch === cacheEpoch) {
+      termCache.set(term, entry);
+    }
     await yieldTurn();
     return entry;
   }
-  function hasMissingParent(scans, parents) {
+  function findUnknownMissingParents(scans, index) {
+    const missing = [];
     for (const scan of scans) {
       for (let i = 0; i < scan.blocks.length; i += 1) {
-        if (!parents.has(scan.blocks[i])) return true;
+        const id = scan.blocks[i];
+        if (!index.parents.has(id) && !index.knownRoots.has(id)) {
+          missing.push(id);
+        }
       }
     }
-    return false;
+    return missing;
   }
   return {
     cancel() {
@@ -986,6 +1011,7 @@ function createSearchSession({
     },
     clearAllCaches() {
       activeRunId += 1;
+      cacheEpoch += 1;
       termCache.clear();
       indexCache = null;
     },
@@ -1003,104 +1029,149 @@ function createSearchSession({
         myRunId = activeRunId;
       }
       const isCancelled = () => myRunId !== null && myRunId !== activeRunId || typeof externalCancelled === "function" && Boolean(externalCancelled());
-      const parsed = parseQuery(queryText);
-      if (parsed.include.length === 0) {
+      if (standalone) activeStandalone += 1;
+      try {
+        const parsed = parseQuery(queryText);
+        if (parsed.include.length === 0) {
+          return {
+            cancelled: false,
+            query: parsed,
+            levels: maxLevels,
+            total: 0,
+            missing: [],
+            missingTerms: [],
+            results: [],
+            hasMore: false,
+            loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 0 })
+          };
+        }
+        let rebuiltInCall = false;
+        let index;
+        let includeScans;
+        let excludeScans;
+        while (true) {
+          const loaded = await loadIndex(rebuiltInCall);
+          index = loaded.index;
+          if (loaded.rebuilt) rebuiltInCall = true;
+          if (isCancelled()) return { cancelled: true };
+          if (loaded.rebuilt) {
+            await yieldTurn();
+            if (isCancelled()) return { cancelled: true };
+          }
+          includeScans = [];
+          for (const term of parsed.include) {
+            const scan = await scanWithCache(term, isCancelled);
+            if (isCancelled() || !scan) return { cancelled: true };
+            includeScans.push(scan);
+          }
+          excludeScans = [];
+          for (const term of parsed.exclude) {
+            const scan = await scanWithCache(term, isCancelled);
+            if (isCancelled() || !scan) return { cancelled: true };
+            excludeScans.push(scan);
+          }
+          const allScans = [...includeScans, ...excludeScans];
+          const unknownMissing = findUnknownMissingParents(allScans, index);
+          if (unknownMissing.length > 0) {
+            if (!rebuiltInCall) {
+              rebuiltInCall = true;
+              termCache.clear();
+              await yieldTurn();
+              if (isCancelled()) return { cancelled: true };
+              continue;
+            }
+            for (const id of unknownMissing) {
+              index.knownRoots.add(id);
+            }
+          }
+          break;
+        }
+        const parentOf = (id) => index.parents.get(id);
+        const includeHits = includeScans.map((s) => [...s.blocks, ...s.pages]);
+        const excludeHits = excludeScans.map((s) => [...s.blocks, ...s.pages]);
+        const skip = searchCode ? null : index.codeBlocks;
+        const ranked = rank({
+          includeHits,
+          excludeHits,
+          parentOf,
+          maxLevels,
+          skip
+        });
+        let cursor = 0;
+        let dropped = 0;
+        let loadingMore = false;
+        const parentsSnapshot = index.parents;
+        async function pullBatch(targetCount) {
+          const collected = [];
+          while (collected.length < targetCount && cursor < ranked.results.length) {
+            const needed = targetCount - collected.length;
+            const nextEnd = Math.min(ranked.results.length, cursor + needed);
+            const slice = ranked.results.slice(cursor, nextEnd);
+            const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
+            const nodeById = await adapter.pullNodes(idsToPull);
+            if (isCancelled()) return { cancelled: true, results: [] };
+            const models = buildViewModels(slice, parsed.include, parentsSnapshot, nodeById);
+            dropped += slice.length - models.length;
+            cursor = nextEnd;
+            for (const m of models) collected.push(m);
+          }
+          return { cancelled: false, results: collected };
+        }
+        const firstBatch = await pullBatch(limit);
+        if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        const loadMore = async (count = pageSize) => {
+          if (isCancelled()) {
+            return { cancelled: true, results: [], hasMore: false, total: ranked.total - dropped };
+          }
+          if (loadingMore) {
+            return {
+              cancelled: false,
+              busy: true,
+              results: [],
+              hasMore: cursor < ranked.results.length,
+              total: ranked.total - dropped
+            };
+          }
+          if (cursor >= ranked.results.length) {
+            return { cancelled: false, results: [], hasMore: false, total: ranked.total - dropped };
+          }
+          loadingMore = true;
+          try {
+            const batch = await pullBatch(count);
+            if (batch.cancelled || isCancelled()) {
+              return { cancelled: true, results: [], hasMore: false, total: ranked.total - dropped };
+            }
+            return {
+              cancelled: false,
+              results: batch.results,
+              hasMore: cursor < ranked.results.length,
+              total: ranked.total - dropped
+            };
+          } finally {
+            loadingMore = false;
+          }
+        };
         return {
           cancelled: false,
           query: parsed,
           levels: maxLevels,
-          total: 0,
-          missing: [],
-          missingTerms: [],
-          results: [],
-          hasMore: false,
-          loadMore: async () => ({ cancelled: false, results: [], hasMore: false })
+          total: ranked.total - dropped,
+          missing: ranked.missing,
+          missingTerms: ranked.missing.map((i) => parsed.include[i]),
+          results: firstBatch.results,
+          hasMore: cursor < ranked.results.length,
+          loadMore
         };
+      } finally {
+        if (standalone) {
+          activeStandalone -= 1;
+          if (activeStandalone === 0 && !isWindowOpen()) {
+            cacheEpoch += 1;
+            termCache.clear();
+            indexCache = null;
+          }
+        }
       }
-      let rebuiltOnce = false;
-      let index;
-      let includeScans;
-      let excludeScans;
-      while (true) {
-        const loaded = await loadIndex(rebuiltOnce);
-        index = loaded.index;
-        if (isCancelled()) return { cancelled: true };
-        if (loaded.rebuilt) {
-          await yieldTurn();
-          if (isCancelled()) return { cancelled: true };
-        }
-        includeScans = [];
-        for (const term of parsed.include) {
-          const scan = await scanWithCache(term, isCancelled);
-          if (isCancelled() || !scan) return { cancelled: true };
-          includeScans.push(scan);
-        }
-        excludeScans = [];
-        for (const term of parsed.exclude) {
-          const scan = await scanWithCache(term, isCancelled);
-          if (isCancelled() || !scan) return { cancelled: true };
-          excludeScans.push(scan);
-        }
-        const allScans = [...includeScans, ...excludeScans];
-        if (!rebuiltOnce && hasMissingParent(allScans, index.parents)) {
-          rebuiltOnce = true;
-          termCache.clear();
-          await yieldTurn();
-          if (isCancelled()) return { cancelled: true };
-          continue;
-        }
-        break;
-      }
-      const parentOf = (id) => index.parents.get(id);
-      const includeHits = includeScans.map((s) => [...s.blocks, ...s.pages]);
-      const excludeHits = excludeScans.map((s) => [...s.blocks, ...s.pages]);
-      const skip = searchCode ? null : index.codeBlocks;
-      const ranked = rank({
-        includeHits,
-        excludeHits,
-        parentOf,
-        maxLevels,
-        skip
-      });
-      const firstCount = Math.min(limit, ranked.results.length);
-      const firstSlice = ranked.results.slice(0, firstCount);
-      let firstModels = [];
-      if (firstSlice.length > 0) {
-        const idsToPull = collectIdsForSlice(firstSlice, index.parents);
-        const nodeById = await adapter.pullNodes(idsToPull);
-        if (isCancelled()) return { cancelled: true };
-        firstModels = buildViewModels(firstSlice, parsed.include, index.parents, nodeById);
-      }
-      let cursor = firstCount;
-      const parentsSnapshot = index.parents;
-      const loadMore = async (count = pageSize) => {
-        if (isCancelled()) return { cancelled: true, results: [], hasMore: false };
-        if (cursor >= ranked.results.length) {
-          return { cancelled: false, results: [], hasMore: false };
-        }
-        const nextEnd = Math.min(ranked.results.length, cursor + count);
-        const slice = ranked.results.slice(cursor, nextEnd);
-        const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
-        const nodeById = await adapter.pullNodes(idsToPull);
-        if (isCancelled()) return { cancelled: true, results: [], hasMore: false };
-        cursor = nextEnd;
-        return {
-          cancelled: false,
-          results: buildViewModels(slice, parsed.include, parentsSnapshot, nodeById),
-          hasMore: cursor < ranked.results.length
-        };
-      };
-      return {
-        cancelled: false,
-        query: parsed,
-        levels: maxLevels,
-        total: ranked.total,
-        missing: ranked.missing,
-        missingTerms: ranked.missing.map((i) => parsed.include[i]),
-        results: firstModels,
-        hasMore: cursor < ranked.results.length,
-        loadMore
-      };
     }
   };
 }
@@ -1115,9 +1186,22 @@ function clearChildren(el) {
   }
   while (el.firstChild) el.firstChild.remove();
 }
-function createPreviewController({ roamApi, mountEl, delayMs = PREVIEW_DELAY_MS }) {
+function appendChild(parent, child) {
+  if (typeof parent.append === "function") {
+    parent.append(child);
+  } else if (typeof parent.appendChild === "function") {
+    parent.appendChild(child);
+  }
+}
+function createPreviewController({
+  roamApi,
+  mountEl,
+  delayMs = PREVIEW_DELAY_MS,
+  doc = null
+}) {
   let timerId = null;
   let mountedUid = null;
+  let mountedHost = null;
   let pendingUid = null;
   let generation = 0;
   let destroyed = false;
@@ -1125,16 +1209,29 @@ function createPreviewController({ roamApi, mountEl, delayMs = PREVIEW_DELAY_MS 
     mountEl.inert = true;
     mountEl.setAttribute?.("inert", "");
   }
-  function unmountCurrent() {
-    if (mountedUid !== null && mountEl) {
-      mountedUid = null;
-      try {
-        const res = roamApi?.ui?.components?.unmountNode?.({ el: mountEl });
-        if (res && typeof res.catch === "function") res.catch(() => {
-        });
-      } catch {
-      }
+  function createHost() {
+    const ownerDoc = doc || mountEl?.ownerDocument || globalThis.document;
+    if (!ownerDoc || typeof ownerDoc.createElement !== "function") return null;
+    return ownerDoc.createElement("div");
+  }
+  function unmountHost(host) {
+    if (!host) return;
+    try {
+      const res = roamApi?.ui?.components?.unmountNode?.({ el: host });
+      if (res && typeof res.catch === "function") res.catch(() => {
+      });
+    } catch {
     }
+    try {
+      host.remove?.();
+    } catch {
+    }
+  }
+  function unmountCurrent() {
+    const host = mountedHost;
+    mountedHost = null;
+    mountedUid = null;
+    if (host) unmountHost(host);
     clearChildren(mountEl);
   }
   function cancelTimer() {
@@ -1167,28 +1264,42 @@ function createPreviewController({ roamApi, mountEl, delayMs = PREVIEW_DELAY_MS 
       unmountCurrent();
       const components = roamApi?.ui?.components;
       if (!components) return;
+      const host = createHost();
+      if (!host) return;
+      appendChild(mountEl, host);
       mountedUid = result.uid;
+      mountedHost = host;
       try {
-        const renderPromise = result.isPage ? components.renderPage({ uid: result.uid, el: mountEl, "hide-mentions?": true }) : components.renderBlock({
+        const renderPromise = result.isPage ? components.renderPage({ uid: result.uid, el: host, "hide-mentions?": true }) : components.renderBlock({
           uid: result.uid,
-          el: mountEl,
+          el: host,
           "open?": true,
           "zoom-path?": true
         });
         if (renderPromise && typeof renderPromise.then === "function") {
           renderPromise.then(() => {
             if (destroyed || myGen !== generation) {
-              try {
-                roamApi?.ui?.components?.unmountNode?.({ el: mountEl });
-              } catch {
+              if (mountedHost === host) {
+                mountedHost = null;
+                mountedUid = null;
               }
-              if (destroyed) clearChildren(mountEl);
+              unmountHost(host);
             }
+          }, () => {
+            if (mountedHost === host) {
+              mountedHost = null;
+              mountedUid = null;
+            }
+            unmountHost(host);
           }).catch(() => {
           });
         }
       } catch {
-        mountedUid = null;
+        if (mountedHost === host) {
+          mountedHost = null;
+          mountedUid = null;
+        }
+        unmountHost(host);
       }
     }, delayMs);
   }
@@ -1238,7 +1349,7 @@ function appendHighlighted(doc, container, text, terms) {
     }
   }
 }
-async function copyText(doc, win, text) {
+async function copyText(doc, win, text, isClosed) {
   if (win?.navigator?.clipboard?.writeText) {
     try {
       await win.navigator.clipboard.writeText(text);
@@ -1246,17 +1357,19 @@ async function copyText(doc, win, text) {
     } catch {
     }
   }
+  if (isClosed?.()) return false;
+  let area = null;
   try {
-    const area = doc.createElement("textarea");
+    area = doc.createElement("textarea");
     area.value = text;
     area.className = "strata-clipboard";
     doc.body.append(area);
     area.select();
-    const ok = typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
-    area.remove();
-    return ok;
+    return typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
   } catch {
     return false;
+  } finally {
+    area?.remove();
   }
 }
 function openTarget(roamApi, target, sidebar) {
@@ -1327,14 +1440,17 @@ function createSearchWindow({
   body.append(listEl, previewWrap);
   shell.append(header, body);
   dialog.append(shell);
-  const preview = settings.preview ? createPreviewController({ roamApi, mountEl: previewMount }) : null;
+  const preview = settings.preview ? createPreviewController({ roamApi, mountEl: previewMount, doc }) : null;
   let closed = false;
   let debounceTimer = null;
   let copyTimer = null;
   let inFlight = false;
+  let searchRunId = 0;
+  let loadingMore = false;
   let results = [];
   let rowElements = [];
   let activeTerms = [];
+  let activeIgnoredSuffix = "";
   let hasMore = false;
   let loadMoreFn = null;
   let moreRowEl = null;
@@ -1435,6 +1551,7 @@ function createSearchWindow({
         evEl.append(arrow, evText);
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
+          if (!ev?.uid) return;
           openTarget(roamApi, { uid: ev.uid, isPage: false }, event.shiftKey);
           close();
         });
@@ -1451,6 +1568,7 @@ function createSearchWindow({
       updateSelection(index, { scroll: false });
     });
     row.addEventListener("click", (event) => {
+      if (!result?.uid) return;
       openTarget(roamApi, result, event.shiftKey);
       close();
     });
@@ -1476,29 +1594,49 @@ function createSearchWindow({
     listEl.append(btn);
   }
   async function handleLoadMore() {
-    if (!loadMoreFn || !hasMore || closed) return;
+    if (!loadMoreFn || !hasMore || closed || loadingMore) return;
+    loadingMore = true;
+    const myRunId = searchRunId;
     const prevCount = results.length;
     const wasOnMore = selectedIndex === prevCount;
-    const next = await loadMoreFn();
-    if (closed || next.cancelled) return;
-    if (moreRowEl) {
-      moreRowEl.remove();
-      moreRowEl = null;
-    }
-    const fragment = doc.createDocumentFragment();
-    for (const item of next.results) {
-      const idx = results.length;
-      results.push(item);
-      const rowEl = createRowElement(item, idx);
-      rowElements.push(rowEl);
-      fragment.append(rowEl);
-    }
-    listEl.append(fragment);
-    hasMore = next.hasMore;
-    renderMoreRow();
-    if (wasOnMore && next.results.length > 0) {
-      selectedIndex = -1;
-      updateSelection(prevCount, { scroll: true });
+    try {
+      const next = await loadMoreFn();
+      if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
+      if (moreRowEl) {
+        moreRowEl.remove();
+        moreRowEl = null;
+      }
+      const fragment = doc.createDocumentFragment();
+      for (const item of next.results) {
+        const idx = results.length;
+        results.push(item);
+        const rowEl = createRowElement(item, idx);
+        rowElements.push(rowEl);
+        fragment.append(rowEl);
+      }
+      listEl.append(fragment);
+      hasMore = next.hasMore;
+      if (typeof next.total === "number") {
+        const countText = `${next.total} ${next.total === 1 ? "result" : "results"}`;
+        setStatus(activeIgnoredSuffix ? `${countText} · ${activeIgnoredSuffix}` : countText);
+      }
+      renderMoreRow();
+      if (wasOnMore && next.results.length > 0) {
+        selectedIndex = -1;
+        updateSelection(prevCount, { scroll: true });
+      } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {
+        selectedIndex = -1;
+        updateSelection(results.length - 1, { scroll: true });
+      }
+    } catch (error) {
+      if (!closed && myRunId === searchRunId) {
+        setStatus(`Load failed: ${String(error?.message || error)}`);
+      }
+    } finally {
+      if (myRunId === searchRunId) {
+        loadingMore = false;
+      }
+      if (!closed) input.focus();
     }
   }
   function renderEmptyMessage(message) {
@@ -1520,8 +1658,13 @@ function createSearchWindow({
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
     const ignoredSuffix = response.query.ignored.length > 0 ? `ignored: ${response.query.ignored.join(", ")}` : "";
+    activeIgnoredSuffix = ignoredSuffix;
     if (response.query.include.length === 0) {
-      setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
+      if (response.query.exclude.length > 0) {
+        setStatus(ignoredSuffix ? `0 results · ${ignoredSuffix}` : "0 results");
+      } else {
+        setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
+      }
       renderEmptyMessage("");
       return;
     }
@@ -1549,6 +1692,8 @@ function createSearchWindow({
   }
   async function runSearch(queryText) {
     clearDebounce();
+    const myRunId = ++searchRunId;
+    loadingMore = false;
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
@@ -1556,6 +1701,7 @@ function createSearchWindow({
       results = [];
       hasMore = false;
       loadMoreFn = null;
+      activeIgnoredSuffix = "";
       setStatus(HINT_TEXT, true);
       renderEmptyMessage("");
       return;
@@ -1567,11 +1713,11 @@ function createSearchWindow({
         maxLevels: currentSettings.levels,
         searchCode: currentSettings.searchCode
       });
-      if (closed || response.cancelled) return;
+      if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;
       renderResults(response);
     } catch (error) {
-      if (closed) return;
+      if (closed || myRunId !== searchRunId) return;
       inFlight = false;
       setStatus("Search failed");
       renderEmptyMessage(String(error?.message || error));
@@ -1590,6 +1736,7 @@ function createSearchWindow({
     }, DEBOUNCE_MS);
   }
   function handleKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       close();
@@ -1627,10 +1774,10 @@ function createSearchWindow({
         return;
       }
       const selected = results[selectedIndex];
-      if (!selected) return;
+      if (!selected || !selected.uid) return;
       if (event.altKey) {
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
-        void copyText(doc, win, ref).then((ok) => {
+        void copyText(doc, win, ref, () => closed).then((ok) => {
           if (ok && !closed) flashCopied();
         });
         return;
@@ -1642,10 +1789,10 @@ function createSearchWindow({
   function cleanupAfterClose() {
     if (closed) return;
     closed = true;
+    searchRunId += 1;
     clearDebounce();
     clearCopyTimer();
-    searchSession.cancel();
-    searchSession.clearTermCache();
+    searchSession.clearAllCaches();
     preview?.destroy();
     dialog.remove();
     onClose?.();
@@ -1697,7 +1844,8 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
       throw new Error("Roam data API is unavailable");
     }
     session = createSearchSession({
-      adapter: createRoamDataAdapter(api)
+      adapter: createRoamDataAdapter(api),
+      isWindowOpen: () => activeWindow !== null
     });
     return session;
   }

@@ -78,4 +78,12 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
       `selector must be flat (no combinators): "${selector}"`,
     );
   }
+
+  const moreIdx = selectors.indexOf(".strata-more-row");
+  const selectedIdx = selectors.indexOf(".strata-row-selected");
+  assert.ok(moreIdx !== -1 && selectedIdx !== -1, "expected .strata-more-row and .strata-row-selected");
+  assert.ok(
+    selectedIdx > moreIdx,
+    ".strata-row-selected must appear after .strata-more-row so selection is visible on the load-more row",
+  );
 });

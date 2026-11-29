@@ -118,10 +118,6 @@
   border-bottom: 1px solid var(--strata-border);
 }
 
-.strata-row-selected {
-  background: var(--strata-selected);
-}
-
 .strata-path {
   font-size: 11px;
   line-height: 1.35;
@@ -213,6 +209,11 @@
 .strata-more-row:hover {
   background: var(--strata-selected);
   color: inherit;
+}
+
+/* Kept after .strata-more-row so the selected state wins at equal specificity. */
+.strata-row-selected {
+  background: var(--strata-selected);
 }
 
 .strata-preview {

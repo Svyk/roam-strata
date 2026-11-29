@@ -21,6 +21,7 @@ export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaA
     }
     session = createSearchSession({
       adapter: createRoamDataAdapter(api),
+      isWindowOpen: () => activeWindow !== null,
     });
     return session;
   }

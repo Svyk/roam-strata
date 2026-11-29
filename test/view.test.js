@@ -46,6 +46,23 @@ test("highlightSegments handles empty text and unmatched terms", () => {
   assert.deepEqual(highlightSegments("plain text", ["missing"]), [{ text: "plain text", match: false }]);
 });
 
+test("highlightSegments and snippetWindow preserve exact indices after length-changing case folds like İ", () => {
+  // "İ" (U+0130, length 1) lowercases to "i\u0307" (length 2), which would shift indices on a lowercased copy.
+  const text = "İstanbul \u0130zmir Salted Pepper";
+  const segments = highlightSegments(text, ["salt", "pepper"]);
+  assert.deepEqual(segments, [
+    { text: "İstanbul \u0130zmir ", match: false },
+    { text: "Salt", match: true },
+    { text: "ed ", match: false },
+    { text: "Pepper", match: true },
+  ]);
+  assert.equal(segments.map((s) => s.text).join(""), text);
+
+  const longText = `İstanbul ${"alpha ".repeat(25)}Salted Pepper${" omega".repeat(25)}`;
+  const snippet = snippetWindow(longText, ["salt", "pepper"], 60);
+  assert.ok(snippet.includes("Salted Pepper"), `expected intact match in "${snippet}"`);
+});
+
 test("snippetWindow leaves short lines intact and centers long lines around the first matched term", () => {
   assert.equal(snippetWindow("Short   block\nwith lines", ["block"], 80), "Short block with lines");
 

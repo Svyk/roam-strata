@@ -332,3 +332,307 @@ test("roam-data adapter escapes special terms, passes patterns as inputs, and co
   assert.equal(pulled.get(2).pageTitle, "Recipes");
   assert.equal(pulled.get(2).pageUid, "pg1");
 });
+
+test("parentless block hits stay as root results and buildIndex runs once across two searches", async () => {
+  // Entity 10 has a :block/string (so scanTerm returns it in blocks) but has no parent edge.
+  const outline = createFakeOutline([
+    { id: 10, uid: "root10", text: "Parentless pepper salt entity", isPage: false },
+  ]);
+
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  const first = await session.search("pepper");
+  assert.equal(first.total, 1);
+  assert.equal(first.results[0].uid, "root10");
+  assert.deepEqual(first.results[0].path, []);
+  assert.equal(outline.stats.buildIndexCalls, 1);
+
+  const second = await session.search("pepper salt");
+  assert.equal(second.total, 1);
+  assert.equal(second.results[0].uid, "root10");
+  assert.deepEqual(second.results[0].path, []);
+  assert.equal(outline.stats.buildIndexCalls, 1);
+});
+
+test("roam-data adapter skips ghost rows without uid or text, and search keeps paging counts accurate", async () => {
+  const fakeRoamApi = {
+    data: {
+      async: {
+        fast: {
+          async q() { return []; },
+        },
+        async pull_many(_pattern, ids) {
+          return ids.map((id) => {
+            if (id === 1) return { ":db/id": 1, ":block/uid": "ok1", ":block/string": "valid" };
+            if (id === 2) return { ":db/id": 2 }; // deleted entity
+            if (id === 3) return { ":db/id": 3, ":block/uid": "   ", ":block/string": "blank uid" };
+            if (id === 4) return { ":db/id": 4, ":block/uid": "no-text" }; // neither title nor string
+            if (id === 5) return { ":db/id": 5, ":block/uid": "empty-str", ":block/string": "" }; // valid empty block
+            return null;
+          });
+        },
+      },
+    },
+  };
+
+  const adapter = createRoamDataAdapter(fakeRoamApi, { yieldTurn: () => Promise.resolve() });
+  const pulled = await adapter.pullNodes([1, 2, 3, 4, 5, 6]);
+  assert.deepEqual([...pulled.keys()], [1, 5]);
+  assert.equal(pulled.get(1).text, "valid");
+  assert.equal(pulled.get(5).text, "");
+
+  // Session-level ghost test: ghost result, ghost path ancestor, and ghost evidence
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Recipes", isPage: true },
+    { id: 2, uid: "b2", text: "Ghost parent", parentId: 1 },
+    { id: 3, uid: "b3", text: "pepper note 3", parentId: 2 },
+    { id: 4, uid: "b4", text: "pepper note 4 (ghost)", parentId: 1 },
+    { id: 5, uid: "b5", text: "pepper note 5", parentId: 1 },
+    { id: 6, uid: "b6", text: "pepper note 6 (ghost)", parentId: 1 },
+    { id: 7, uid: "b7", text: "pepper note 7", parentId: 1 },
+  ]);
+
+  const ghostIds = new Set([2, 4, 6]);
+  const ghostAdapter = {
+    ...outline.adapter,
+    async pullNodes(ids) {
+      const map = await outline.adapter.pullNodes(ids);
+      for (const gid of ghostIds) map.delete(gid);
+      return map;
+    },
+  };
+
+  const session = createSearchSession({
+    adapter: ghostAdapter,
+    yieldTurn: () => Promise.resolve(),
+    pageSize: 2,
+  });
+
+  // Ranked order (newest first): 7, 6 (ghost), 5, 4 (ghost), 3
+  const page1 = await session.search("pepper", { limit: 2 });
+  assert.deepEqual(page1.results.map((r) => r.uid), ["b7", "b5"]);
+  assert.equal(page1.total, 4); // 5 ranked - 1 discovered ghost (id 6)
+  assert.equal(page1.hasMore, true);
+
+  const page2 = await page1.loadMore(2);
+  assert.deepEqual(page2.results.map((r) => r.uid), ["b3"]);
+  assert.equal(page2.total, 3); // 5 ranked - 2 discovered ghosts (ids 6 and 4)
+  assert.equal(page2.hasMore, false);
+  // Ghost ancestor id 2 was dropped from b3's path, leaving page 1
+  assert.deepEqual(page2.results[0].path, [{ uid: "pg1", text: "Recipes" }]);
+});
+
+test("overlapping loadMore calls do not duplicate rows", async () => {
+  const items = [{ id: 1, uid: "pg1", text: "Notes", isPage: true }];
+  for (let i = 2; i <= 11; i += 1) {
+    items.push({ id: i, uid: `b${i}`, text: `pepper item ${i}`, parentId: 1 });
+  }
+  const outline = createFakeOutline(items);
+
+  let releasePull = null;
+  let blockPull = false;
+  const gatedAdapter = {
+    ...outline.adapter,
+    async pullNodes(ids) {
+      if (blockPull) {
+        blockPull = false;
+        await new Promise((resolve) => { releasePull = resolve; });
+      }
+      return outline.adapter.pullNodes(ids);
+    },
+  };
+
+  const session = createSearchSession({
+    adapter: gatedAdapter,
+    yieldTurn: () => Promise.resolve(),
+    pageSize: 4,
+  });
+
+  const first = await session.search("pepper", { limit: 4 });
+  assert.equal(first.results.length, 4);
+  assert.equal(first.hasMore, true);
+
+  blockPull = true;
+  const p1 = first.loadMore(4);
+  const p2 = first.loadMore(4);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  releasePull();
+
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.results.length, 4);
+  assert.equal(r2.results.length, 0);
+  assert.equal(r2.busy, true);
+
+  const combined = [...first.results, ...r1.results, ...r2.results].map((r) => r.uid);
+  assert.equal(combined.length, 8);
+  assert.equal(new Set(combined).size, 8);
+
+  // Subsequent loadMore after completion fetches the remaining 2 items
+  const r3 = await first.loadMore(4);
+  assert.equal(r3.results.length, 2);
+  assert.equal(r3.hasMore, false);
+});
+
+test("clearAllCaches epoch guard prevents an in-flight buildIndex from populating the cache", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Kitchen", isPage: true },
+    { id: 2, uid: "b2", text: "pepper", parentId: 1 },
+  ]);
+
+  let releaseBuild = null;
+  let blockFirstBuild = true;
+  const delayedAdapter = {
+    ...outline.adapter,
+    async buildIndex() {
+      const built = await outline.adapter.buildIndex();
+      if (blockFirstBuild) {
+        blockFirstBuild = false;
+        await new Promise((resolve) => { releaseBuild = resolve; });
+      }
+      return built;
+    },
+  };
+
+  const session = createSearchSession({
+    adapter: delayedAdapter,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  const firstSearch = session.search("pepper");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  // Clear caches while buildIndex is still running
+  session.clearAllCaches();
+  releaseBuild();
+  const firstResult = await firstSearch;
+  assert.equal(firstResult.cancelled, true);
+  assert.equal(outline.stats.buildIndexCalls, 1);
+
+  // The finished buildIndex from before clearAllCaches must NOT have been cached
+  const secondResult = await session.search("pepper");
+  assert.equal(secondResult.cancelled, false);
+  assert.equal(secondResult.total, 1);
+  assert.equal(outline.stats.buildIndexCalls, 2);
+});
+
+test("standalone search clears caches on finish when no window is open, and preserves them while open", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Kitchen", isPage: true },
+    { id: 2, uid: "b2", text: "pepper", parentId: 1 },
+  ]);
+
+  let windowOpen = false;
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    yieldTurn: () => Promise.resolve(),
+    isWindowOpen: () => windowOpen,
+  });
+
+  await session.search("pepper", { standalone: true });
+  assert.equal(outline.stats.buildIndexCalls, 1);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper"]);
+
+  // Window was closed, so standalone cleared its caches; a second standalone rebuilds and rescans
+  await session.search("pepper", { standalone: true });
+  assert.equal(outline.stats.buildIndexCalls, 2);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper", "pepper"]);
+
+  // When a window is open, caches stay alive across standalone calls
+  windowOpen = true;
+  await session.search("pepper");
+  assert.equal(outline.stats.buildIndexCalls, 3);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper", "pepper", "pepper"]);
+
+  await session.search("pepper", { standalone: true });
+  assert.equal(outline.stats.buildIndexCalls, 3);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper", "pepper", "pepper"]);
+
+  await session.search("pepper");
+  assert.equal(outline.stats.buildIndexCalls, 3);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper", "pepper", "pepper"]);
+});
+
+test("index expires after 60 s and term cache expires after 30 s with an injected clock", async () => {
+  let clock = 10_000;
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Kitchen", isPage: true },
+    { id: 2, uid: "b2", text: "pepper salt", parentId: 1 },
+  ]);
+
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    now: () => clock,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  await session.search("pepper");
+  assert.equal(outline.stats.buildIndexCalls, 1);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper"]);
+
+  // 29.999 s later: both index and term are still cached
+  clock += 29_999;
+  await session.search("pepper");
+  assert.equal(outline.stats.buildIndexCalls, 1);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper"]);
+
+  // At 30 s: term expired, index still valid
+  clock += 1;
+  await session.search("pepper");
+  assert.equal(outline.stats.buildIndexCalls, 1);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper", "pepper"]);
+
+  // At 59.999 s since build: index still valid
+  clock += 29_999;
+  await session.search("salt");
+  assert.equal(outline.stats.buildIndexCalls, 1);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper", "pepper", "salt"]);
+
+  // At 60 s since build: index expires and rebuilds
+  clock += 1;
+  await session.search("salt");
+  assert.equal(outline.stats.buildIndexCalls, 2);
+  assert.deepEqual(outline.stats.scanCalls, ["pepper", "pepper", "salt"]);
+});
+
+test("roam-data adapter falls back to synchronous fast.q and pull_many when data.async is absent", async () => {
+  const syncRoamApi = {
+    data: {
+      fast: {
+        q(query, ...inputs) {
+          if (query.includes(":block/children")) return [[2, 1]];
+          if (query.includes(":block/string") && inputs[0] === "^\\s*```") return [[50]];
+          if (query.includes(":block/string")) return [[2]];
+          if (query.includes(":node/title")) return [[1]];
+          return [];
+        },
+      },
+      pull_many(_pattern, ids) {
+        return ids.map((id) => (
+          id === 1
+            ? { ":db/id": 1, ":block/uid": "pg1", ":node/title": "Sync Page" }
+            : {
+              ":db/id": 2,
+              ":block/uid": "b2",
+              ":block/string": "sync pepper",
+              ":block/page": { ":node/title": "Sync Page", ":block/uid": "pg1" },
+            }
+        ));
+      },
+    },
+  };
+
+  const adapter = createRoamDataAdapter(syncRoamApi, { yieldTurn: () => Promise.resolve() });
+  const index = await adapter.buildIndex();
+  assert.equal(index.parents.get(2), 1);
+  assert.equal(index.codeBlocks.has(50), true);
+
+  const scan = await adapter.scanTerm("pepper");
+  assert.deepEqual(scan, { blocks: [2], pages: [1] });
+
+  const pulled = await adapter.pullNodes([1, 2]);
+  assert.equal(pulled.get(1).text, "Sync Page");
+  assert.equal(pulled.get(2).text, "sync pepper");
+});

@@ -23,6 +23,11 @@ function fakeExtensionApi() {
         removeCommand: async ({ label }) => { calls.push(["command:remove", label]); return null; },
       },
     },
+    ai: {
+      addTool: () => {
+        throw new Error("Strata must never call extensionAPI.ai.addTool");
+      },
+    },
   };
 }
 

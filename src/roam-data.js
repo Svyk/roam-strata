@@ -96,18 +96,24 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
       for (let i = 0; i < pulled.length; i += 1) {
         const raw = pulled[i];
         if (!raw) continue;
-        const id = raw[":db/id"] ?? unique[i];
+        const rawUid = raw[":block/uid"];
+        if (typeof rawUid !== "string" || rawUid.trim().length === 0) continue;
         const title = raw[":node/title"];
-        const isPage = title !== undefined && title !== null;
-        const uid = String(raw[":block/uid"] ?? "");
+        const str = raw[":block/string"];
+        const hasTitle = typeof title === "string";
+        const hasString = typeof str === "string";
+        if (!hasTitle && !hasString) continue;
+
+        const id = raw[":db/id"] ?? unique[i];
+        const isPage = hasTitle;
         const pageObj = raw[":block/page"];
         map.set(id, {
           id,
-          uid,
+          uid: rawUid,
           isPage,
-          text: isPage ? String(title) : String(raw[":block/string"] ?? ""),
-          pageTitle: isPage ? String(title) : String(pageObj?.[":node/title"] ?? ""),
-          pageUid: isPage ? uid : String(pageObj?.[":block/uid"] ?? ""),
+          text: isPage ? title : str,
+          pageTitle: isPage ? title : String(pageObj?.[":node/title"] ?? ""),
+          pageUid: isPage ? rawUid : String(pageObj?.[":block/uid"] ?? ""),
         });
       }
 

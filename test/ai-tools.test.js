@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
@@ -14,9 +15,11 @@ import { createSearchSession } from "../src/search.js";
 function makeRuntime(nodesList, settings = { levels: 4, searchCode: false }) {
   const nodes = new Map();
   const parents = new Map();
+  const codeBlocks = new Set();
   for (const n of nodesList) {
     nodes.set(n.id, n);
     if (n.parentId !== undefined) parents.set(n.id, n.parentId);
+    if (n.isCode) codeBlocks.add(n.id);
   }
   const pageOf = (id) => {
     let cur = id;
@@ -26,7 +29,7 @@ function makeRuntime(nodesList, settings = { levels: 4, searchCode: false }) {
 
   const adapter = {
     async buildIndex() {
-      return { parents: new Map(parents), codeBlocks: new Set() };
+      return { parents: new Map(parents), codeBlocks: new Set(codeBlocks) };
     },
     async scanTerm(term) {
       const needle = term.toLowerCase();
@@ -235,4 +238,52 @@ test("installStrataExtensionTools removes only its own registration on uninstall
 
   uninstallSecond();
   assert.equal("roam-strata" in win.RoamExtensionTools, false);
+});
+
+test("strata_search uses the Levels and Search-code settings when levels is omitted and never uses extensionAPI.ai.addTool", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Recipes", isPage: true },
+    { id: 2, uid: "b2", text: "pepper root", parentId: 1 },
+    { id: 3, uid: "b3", text: "mid 1", parentId: 2 },
+    { id: 4, uid: "b4", text: "mid 2", parentId: 3 },
+    { id: 5, uid: "b5", text: "salt deep", parentId: 4 },
+    { id: 6, uid: "b6", text: "```js\nconst paprika = 1;\n```", parentId: 1, isCode: true },
+  ];
+
+  // With levels = 2 and searchCode = false
+  let currentSettings = { levels: 2, searchCode: false };
+  const baseRuntime = makeRuntime(nodes, currentSettings);
+  const runtime = {
+    getSession: () => baseRuntime.getSession(),
+    getSettings: () => currentSettings,
+  };
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.1.0" }).tools;
+
+  const shallow = await tool.execute({ query: "pepper salt" });
+  assert.equal(shallow.ok, true);
+  assert.equal(shallow.levels, 2);
+  assert.equal(shallow.total, 0);
+
+  const codeOff = await tool.execute({ query: "paprika" });
+  assert.equal(codeOff.ok, true);
+  assert.equal(codeOff.total, 0);
+  assert.deepEqual(codeOff.missing, ["paprika"]);
+
+  // Update settings to levels = 3 and searchCode = true
+  currentSettings = { levels: 3, searchCode: true };
+
+  const deeper = await tool.execute({ query: "pepper salt" });
+  assert.equal(deeper.ok, true);
+  assert.equal(deeper.levels, 3);
+  assert.equal(deeper.total, 1);
+  assert.equal(deeper.results[0].uid, "b2");
+
+  const codeOn = await tool.execute({ query: "paprika" });
+  assert.equal(codeOn.ok, true);
+  assert.equal(codeOn.total, 1);
+  assert.equal(codeOn.results[0].uid, "b6");
+
+  // Module must never call extensionAPI.ai.addTool
+  const source = await readFile(new URL("../src/ai-tools.js", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /\baddTool\b/);
 });
