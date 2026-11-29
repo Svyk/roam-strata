@@ -3,9 +3,25 @@ import test from "node:test";
 
 import { rank } from "../src/engine.js";
 
+function makeGraph(parentEdges, refPairs = []) {
+  const parentMap = new Map(parentEdges);
+  const referrersMap = new Map();
+  for (const [referrer, target] of refPairs) {
+    if (!referrersMap.has(target)) referrersMap.set(target, []);
+    referrersMap.get(target).push(referrer);
+  }
+  const parentOf = (id) => parentMap.get(id);
+  const parentsOf = (id) => {
+    const real = parentMap.get(id);
+    const refs = referrersMap.get(id);
+    if (real === undefined) return refs ? [...refs] : [];
+    return refs ? [real, ...refs] : [real];
+  };
+  return { parentOf, parentsOf };
+}
+
 function makeTree(edges) {
-  const parentMap = new Map(edges);
-  return (id) => parentMap.get(id);
+  return makeGraph(edges).parentOf;
 }
 
 function hitsFor(nodes, term) {
@@ -22,11 +38,12 @@ test("worked example 1: single block holds all three terms -> 3000", () => {
     [1, "Recipes"],
     [2, "Salted pepper Steak"],
   ]);
-  const parentOf = makeTree([[2, 1]]);
+  const { parentOf, parentsOf } = makeGraph([[2, 1]]);
   const terms = ["pepper", "salt", "steak"];
 
   const out = rank({
     includeHits: terms.map((t) => hitsFor(nodes, t)),
+    parentsOf,
     parentOf,
     maxLevels: 4,
   });
@@ -39,6 +56,7 @@ test("worked example 1: single block holds all three terms -> 3000", () => {
     points: 3000,
     marks: [0, 0, 0],
     evidence: [2, 2, 2],
+    viaRef: [false, false, false],
   });
 });
 
@@ -48,7 +66,7 @@ test("worked example 2: parent holds pepper and steak, child holds salt -> 2100"
     [2, "Pepper Steak"],
     [3, "Add Salt to it."],
   ]);
-  const parentOf = makeTree([
+  const { parentOf, parentsOf } = makeGraph([
     [2, 1],
     [3, 2],
   ]);
@@ -56,6 +74,7 @@ test("worked example 2: parent holds pepper and steak, child holds salt -> 2100"
 
   const out = rank({
     includeHits: terms.map((t) => hitsFor(nodes, t)),
+    parentsOf,
     parentOf,
     maxLevels: 4,
   });
@@ -67,6 +86,7 @@ test("worked example 2: parent holds pepper and steak, child holds salt -> 2100"
     points: 2100,
     marks: [0, 1, 0],
     evidence: [2, 3, 2],
+    viaRef: [false, false, false],
   });
 });
 
@@ -78,7 +98,7 @@ test("worked example 3: terms split across two branches under salad -> 210", () 
     [4, "Tastes good with:"],
     [5, "Steak"],
   ]);
-  const parentOf = makeTree([
+  const { parentOf, parentsOf } = makeGraph([
     [2, 1],
     [3, 2],
     [4, 2],
@@ -88,6 +108,7 @@ test("worked example 3: terms split across two branches under salad -> 210", () 
 
   const out = rank({
     includeHits: terms.map((t) => hitsFor(nodes, t)),
+    parentsOf,
     parentOf,
     maxLevels: 4,
   });
@@ -99,7 +120,186 @@ test("worked example 3: terms split across two branches under salad -> 210", () 
     points: 210,
     marks: [1, 1, 2],
     evidence: [3, 3, 5],
+    viaRef: [false, false, false],
   });
+});
+
+test("spec 2.1 example: block reference across pages meets at Friday plan (mark 0, mark 2 -> 1010)", () => {
+  const nodes = new Map([
+    [1, "Health Project"],
+    [2, "Call the dentist"],
+    [10, "November 28th, 2026"],
+    [11, "Friday plan"],
+    [12, "((b2uid0001))"],
+  ]);
+  const { parentOf, parentsOf } = makeGraph(
+    [
+      [2, 1],
+      [11, 10],
+      [12, 11],
+    ],
+    [[12, 2]],
+  );
+  const terms = ["dentist", "friday"];
+
+  const out = rank({
+    includeHits: terms.map((t) => hitsFor(nodes, t)),
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+
+  assert.equal(out.total, 1);
+  assert.deepEqual(out.results[0], {
+    id: 11,
+    units: 101_000_000,
+    points: 1010,
+    marks: [2, 0],
+    evidence: [2, 11],
+    viaRef: [true, false],
+  });
+});
+
+test("block references: a block that only references a full hit is hidden", () => {
+  const nodes = new Map([
+    [1, "Recipes"],
+    [2, "Salted pepper Steak"],
+    [10, "Daily Notes"],
+    [11, "Dinner menu"],
+    [12, "((uid-of-2))"],
+  ]);
+  const { parentOf, parentsOf } = makeGraph(
+    [
+      [2, 1],
+      [11, 10],
+      [12, 11],
+    ],
+    [[12, 2]],
+  );
+  const terms = ["pepper", "salt", "steak"];
+
+  const out = rank({
+    includeHits: terms.map((t) => hitsFor(nodes, t)),
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+
+  assert.equal(out.total, 1);
+  assert.equal(out.results[0].id, 2);
+  assert.equal(out.results[0].points, 3000);
+});
+
+test("block references: cycles and self-references terminate cleanly", () => {
+  // 2-cycle: 2 <-> 3, 3-cycle: 4 -> 5 -> 6 -> 4, self-ref: 2 -> 2
+  const { parentOf, parentsOf } = makeGraph(
+    [
+      [2, 1],
+      [3, 1],
+      [4, 1],
+      [5, 1],
+      [6, 1],
+    ],
+    [
+      [2, 2],
+      [2, 3],
+      [3, 2],
+      [4, 5],
+      [5, 6],
+      [6, 4],
+    ],
+  );
+
+  const twoCycle = rank({
+    includeHits: [[2], [3]],
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+  // Both 2 and 3 score 1100 (marks [0,1] and [1,0]); equal units do not hide each other, page 1 (200) is hidden
+  assert.deepEqual(twoCycle.results.map((r) => r.id), [3, 2]);
+  assert.deepEqual(twoCycle.results[0].marks, [1, 0]);
+  assert.deepEqual(twoCycle.results[0].viaRef, [true, false]);
+  assert.deepEqual(twoCycle.results[1].marks, [0, 1]);
+  assert.deepEqual(twoCycle.results[1].viaRef, [false, true]);
+
+  const threeCycle = rank({
+    includeHits: [[4], [6]],
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+  // 6 reaches 4 in 1 step (1100); 4 reaches 6 in 2 steps (1010) and is hidden by 6 via cycle; 5 reaches 6 in 1 and 4 in 2 (110) hidden
+  assert.deepEqual(threeCycle.results.map((r) => r.id), [6]);
+  assert.deepEqual(threeCycle.results[0].marks, [1, 0]);
+  assert.deepEqual(threeCycle.results[0].viaRef, [true, false]);
+});
+
+test("viaRef is false for mark-0 and real-subtree evidence, true when evidence is outside real subtree", () => {
+  // Page 1 -> 2 -> 3 -> 4 (real chain); 2 also directly references 4 (shortcut)
+  // Page 10 -> 11 -> 12 (other page); 2 references 11
+  const { parentOf, parentsOf } = makeGraph(
+    [
+      [2, 1],
+      [3, 2],
+      [4, 3],
+      [11, 10],
+      [12, 11],
+    ],
+    [
+      [2, 4],
+      [2, 11],
+    ],
+  );
+
+  // Terms: A on 2 (mark 0), B on 4 (mark 1 via shortcut, but 4 IS in 2's real subtree), C on 12 (mark 2 via 11, NOT in 2's real subtree)
+  const out = rank({
+    includeHits: [[2], [4], [12]],
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+
+  assert.equal(out.total, 1);
+  assert.equal(out.results[0].id, 2);
+  assert.deepEqual(out.results[0].marks, [0, 1, 2]);
+  assert.deepEqual(out.results[0].evidence, [2, 4, 12]);
+  assert.deepEqual(out.results[0].viaRef, [false, false, true]);
+});
+
+test("follow-refs off (no referrers in parentsOf) matches tree-only result", () => {
+  const parentEdges = [
+    [2, 1],
+    [3, 2],
+    [11, 10],
+    [12, 11],
+  ];
+  const refPairs = [[12, 2]];
+  const treeOnly = makeGraph(parentEdges, []);
+  const withRefs = makeGraph(parentEdges, refPairs);
+
+  const offOut = rank({
+    includeHits: [[2], [11]],
+    parentsOf: treeOnly.parentsOf,
+    parentOf: treeOnly.parentOf,
+    maxLevels: 4,
+  });
+  const treeParamOut = rank({
+    includeHits: [[2], [11]],
+    parentOf: treeOnly.parentOf,
+    maxLevels: 4,
+  });
+  assert.deepEqual(offOut, treeParamOut);
+  assert.equal(offOut.total, 0);
+
+  const onOut = rank({
+    includeHits: [[2], [11]],
+    parentsOf: withRefs.parentsOf,
+    parentOf: withRefs.parentOf,
+    maxLevels: 4,
+  });
+  assert.equal(onOut.total, 1);
+  assert.equal(onOut.results[0].id, 11);
 });
 
 test("level cap: term at maxLevels + 1 produces no result", () => {
@@ -296,7 +496,7 @@ test("missing reports indexes of terms with zero hits, empty when hits are merel
   assert.deepEqual(disjointPages.missing, []);
 });
 
-// Seeded PRNG (mulberry32) for deterministic brute-force correctness gate (spec 2.2)
+// Seeded PRNG (mulberry32) for deterministic brute-force correctness gate (spec 2.3)
 function mulberry32(seed) {
   let state = seed >>> 0;
   return () => {
@@ -307,7 +507,17 @@ function mulberry32(seed) {
   };
 }
 
-function bruteForceRank({ nodes, childrenOf, parentOf, includeHits, excludeHits, maxLevels, skip }) {
+function refInRealSubtree(rootId, targetId, parentOf) {
+  if (targetId === rootId) return true;
+  let cur = parentOf(targetId);
+  while (cur !== undefined) {
+    if (cur === rootId) return true;
+    cur = parentOf(cur);
+  }
+  return false;
+}
+
+function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits, maxLevels, skip }) {
   const termCount = includeHits.length;
   const hasSkip = skip && skip.size > 0;
   const incSets = includeHits.map((list) => new Set(hasSkip ? list.filter((id) => !skip.has(id)) : list));
@@ -325,9 +535,12 @@ function bruteForceRank({ nodes, childrenOf, parentOf, includeHits, excludeHits,
     const bestEvidence = new Array(termCount).fill(-1);
     let excluded = false;
 
-    const stack = [[rootId, 0]];
-    while (stack.length > 0) {
-      const [curr, depth] = stack.pop();
+    // BFS downward over children plus referenced blocks for exact shortest distances
+    const visited = new Set([rootId]);
+    const queue = [[rootId, 0]];
+    let head = 0;
+    while (head < queue.length) {
+      const [curr, depth] = queue[head++];
       for (let i = 0; i < termCount; i += 1) {
         if (incSets[i].has(curr)) {
           if (depth < bestMarks[i] || (depth === bestMarks[i] && curr > bestEvidence[i])) {
@@ -340,9 +553,14 @@ function bruteForceRank({ nodes, childrenOf, parentOf, includeHits, excludeHits,
         if (excSets[j].has(curr)) excluded = true;
       }
       if (depth < maxLevels) {
-        const kids = childrenOf.get(curr);
-        if (kids) {
-          for (const child of kids) stack.push([child, depth + 1]);
+        const nexts = downOf.get(curr);
+        if (nexts) {
+          for (const next of nexts) {
+            if (!visited.has(next)) {
+              visited.add(next);
+              queue.push([next, depth + 1]);
+            }
+          }
         }
       }
     }
@@ -352,28 +570,38 @@ function bruteForceRank({ nodes, childrenOf, parentOf, includeHits, excludeHits,
 
     let units = 0;
     for (const m of bestMarks) units += 10 ** (8 - m);
+    const viaRef = bestEvidence.map((evId) => !refInRealSubtree(rootId, evId, parentOf));
     candidates.set(rootId, {
       id: rootId,
       units,
       points: units / 100_000,
       marks: bestMarks,
       evidence: bestEvidence,
+      viaRef,
     });
   }
 
+  // For each result, collect everything reachable below it (any depth)
   const hidden = new Set();
   for (const [id, result] of candidates) {
-    const stack = [...(childrenOf.get(id) || [])];
+    const below = new Set();
+    const stack = [...(downOf.get(id) || [])];
     while (stack.length > 0) {
       const desc = stack.pop();
+      if (below.has(desc)) continue;
+      below.add(desc);
+      const nexts = downOf.get(desc);
+      if (nexts) {
+        for (const next of nexts) {
+          if (!below.has(next)) stack.push(next);
+        }
+      }
+    }
+    for (const desc of below) {
       const descRes = candidates.get(desc);
       if (descRes && descRes.units > result.units) {
         hidden.add(id);
         break;
-      }
-      const kids = childrenOf.get(desc);
-      if (kids) {
-        for (const kid of kids) stack.push(kid);
       }
     }
   }
@@ -386,16 +614,18 @@ function bruteForceRank({ nodes, childrenOf, parentOf, includeHits, excludeHits,
   return { results, total: results.length, missing: [] };
 }
 
-test("correctness gate: matches brute-force reference on 250 seeded random forests", () => {
-  const rand = mulberry32(0x57a7a01);
+test("correctness gate: matches graph brute-force reference on 350 seeded random forests with references and cycles", () => {
+  const rand = mulberry32(0x57a7a02);
   let totalCheckedResults = 0;
+  let totalViaRefTrue = 0;
 
-  for (let trial = 0; trial < 250; trial += 1) {
-    const nodeCount = 30 + Math.floor(rand() * 271); // 30..300
+  for (let trial = 0; trial < 350; trial += 1) {
+    const nodeCount = 30 + Math.floor(rand() * 221); // 30..250
     const pageCount = 1 + Math.floor(rand() * Math.min(8, Math.floor(nodeCount / 4)));
     const nodes = [];
     const parentMap = new Map();
-    const childrenOf = new Map();
+    const downOf = new Map();
+    const referrersMap = new Map();
 
     // Assign shuffled ids to verify id-order independence
     const rawIds = Array.from({ length: nodeCount }, (_, i) => i + 1);
@@ -404,37 +634,94 @@ test("correctness gate: matches brute-force reference on 250 seeded random fores
       [rawIds[i], rawIds[j]] = [rawIds[j], rawIds[i]];
     }
 
+    const blockIds = [];
     for (let i = 0; i < nodeCount; i += 1) {
       const id = rawIds[i];
       nodes.push(id);
-      childrenOf.set(id, []);
+      downOf.set(id, []);
       if (i >= pageCount) {
+        blockIds.push(id);
         const parentIdx = Math.floor(rand() * i);
         const parentId = rawIds[parentIdx];
         parentMap.set(id, parentId);
-        childrenOf.get(parentId).push(id);
+        downOf.get(parentId).push(id);
+      }
+    }
+
+    const addRef = (referrer, target) => {
+      downOf.get(referrer).push(target);
+      if (!referrersMap.has(target)) referrersMap.set(target, []);
+      referrersMap.get(target).push(referrer);
+    };
+
+    // Random block references across the forest
+    const refCount = Math.floor(rand() * Math.max(4, Math.floor(blockIds.length * 0.4)));
+    for (let r = 0; r < refCount; r += 1) {
+      const referrer = blockIds[Math.floor(rand() * blockIds.length)];
+      const target = blockIds[Math.floor(rand() * blockIds.length)];
+      addRef(referrer, target);
+    }
+
+    // Explicitly inject self-references, 2-cycles, 3-cycles, ancestor refs, and descendant refs
+    if (blockIds.length >= 4) {
+      // Self-reference
+      if (rand() < 0.6) {
+        const selfId = blockIds[Math.floor(rand() * blockIds.length)];
+        addRef(selfId, selfId);
+      }
+      // 2-cycle
+      if (rand() < 0.7) {
+        const a = blockIds[Math.floor(rand() * blockIds.length)];
+        const b = blockIds[Math.floor(rand() * blockIds.length)];
+        addRef(a, b);
+        addRef(b, a);
+      }
+      // 3-cycle
+      if (rand() < 0.5) {
+        const a = blockIds[Math.floor(rand() * blockIds.length)];
+        const b = blockIds[Math.floor(rand() * blockIds.length)];
+        const c = blockIds[Math.floor(rand() * blockIds.length)];
+        addRef(a, b);
+        addRef(b, c);
+        addRef(c, a);
+      }
+      // Reference to an ancestor (block -> its own block ancestor) and to a descendant (ancestor -> descendant)
+      for (let k = 0; k < 3; k += 1) {
+        const leaf = blockIds[Math.floor(rand() * blockIds.length)];
+        const anc = parentMap.get(leaf);
+        const grandAnc = anc !== undefined ? parentMap.get(anc) : undefined;
+        if (grandAnc !== undefined && parentMap.has(grandAnc)) {
+          addRef(leaf, grandAnc);
+          addRef(grandAnc, leaf);
+        }
       }
     }
 
     const parentOf = (id) => parentMap.get(id);
+    const parentsOf = (id) => {
+      const real = parentMap.get(id);
+      const refs = referrersMap.get(id);
+      if (real === undefined) return refs ? [...refs] : [];
+      return refs ? [real, ...refs] : [real];
+    };
+
     const termCount = 1 + Math.floor(rand() * 4); // 1..4
     const maxLevels = 1 + Math.floor(rand() * 8); // 1..8
     const excludeCount = Math.floor(rand() * 3); // 0..2
 
     const includeHits = Array.from({ length: termCount }, () => {
       const hits = [];
-      const prob = 0.05 + rand() * 0.18;
+      const prob = 0.04 + rand() * 0.14;
       for (const id of nodes) {
         if (rand() < prob) hits.push(id);
       }
-      // Deliberately force some title hits across trials
       if (rand() < 0.35) hits.push(rawIds[Math.floor(rand() * pageCount)]);
       return hits;
     });
 
     const excludeHits = Array.from({ length: excludeCount }, () => {
       const hits = [];
-      const prob = 0.02 + rand() * 0.08;
+      const prob = 0.015 + rand() * 0.06;
       for (const id of nodes) {
         if (rand() < prob) hits.push(id);
       }
@@ -448,10 +735,10 @@ test("correctness gate: matches brute-force reference on 250 seeded random fores
       }
     }
 
-    const actual = rank({ includeHits, excludeHits, parentOf, maxLevels, skip });
-    const expected = bruteForceRank({
+    const actual = rank({ includeHits, excludeHits, parentsOf, parentOf, maxLevels, skip });
+    const expected = bruteForceRankGraph({
       nodes,
-      childrenOf,
+      downOf,
       parentOf,
       includeHits,
       excludeHits,
@@ -459,9 +746,15 @@ test("correctness gate: matches brute-force reference on 250 seeded random fores
       skip,
     });
 
-    assert.deepEqual(actual, expected, `mismatch on seeded trial ${trial}`);
+    assert.deepEqual(actual, expected, `mismatch on seeded graph trial ${trial}`);
     totalCheckedResults += actual.total;
+    for (const r of actual.results) {
+      for (const v of r.viaRef) {
+        if (v) totalViaRefTrue += 1;
+      }
+    }
   }
 
   assert.ok(totalCheckedResults > 100, `expected non-trivial matches across trials, got ${totalCheckedResults}`);
+  assert.ok(totalViaRefTrue > 50, `expected non-trivial viaRef matches across trials, got ${totalViaRefTrue}`);
 });

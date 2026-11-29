@@ -17,68 +17,63 @@ export function unitsForMark(mark) {
   return Math.max(1, Math.round(10 ** (8 - mark)));
 }
 
-function buildBucket(hits, parentOf, maxLevels) {
+function buildBucket(hits, parentsOf, maxLevels) {
   const best = new Map();
   const source = new Map();
   // Descending id order makes evidence deterministic (newest block wins ties)
-  // while preserving the <= m early stop.
+  // while preserving the <= m early stop across cycles and shared parents.
   const ordered = [...hits].sort((a, b) => b - a);
 
   for (let i = 0; i < ordered.length; i += 1) {
     const hit = ordered[i];
     if (i > 0 && hit === ordered[i - 1]) continue;
-    let node = hit;
-    let mark = 0;
-    while (node !== undefined && mark <= maxLevels) {
-      const existing = best.get(node);
-      if (existing !== undefined && existing <= mark) break;
-      best.set(node, mark);
-      source.set(node, hit);
-      node = parentOf(node);
-      mark += 1;
+
+    const existingHit = best.get(hit);
+    if (existingHit !== undefined && existingHit <= 0) continue;
+    best.set(hit, 0);
+    source.set(hit, hit);
+    if (maxLevels <= 0) continue;
+
+    const queue = [hit, 0];
+    let head = 0;
+    while (head < queue.length) {
+      const node = queue[head++];
+      const nextMark = queue[head++] + 1;
+      const parents = parentsOf(node);
+      if (!parents || parents.length === 0) continue;
+      for (let p = 0; p < parents.length; p += 1) {
+        const parent = parents[p];
+        if (parent === undefined) continue;
+        const existing = best.get(parent);
+        if (existing !== undefined && existing <= nextMark) continue;
+        best.set(parent, nextMark);
+        source.set(parent, hit);
+        if (nextMark < maxLevels) {
+          queue.push(parent, nextMark);
+        }
+      }
     }
   }
 
   return { best, source };
 }
 
-function createPageFinder(parentOf) {
-  const cache = new Map();
-
-  return function pageOf(id) {
-    if (cache.has(id)) return cache.get(id);
-    const trail = [];
-    const seen = new Set();
-    let current = id;
-    let root;
-
-    while (current !== undefined) {
-      if (cache.has(current)) {
-        root = cache.get(current);
-        break;
-      }
-      if (seen.has(current)) {
-        root = current;
-        break;
-      }
-      seen.add(current);
-      trail.push(current);
-      const parent = parentOf(current);
-      if (parent === undefined) {
-        root = current;
-        break;
-      }
-      current = parent;
-    }
-
-    for (const node of trail) cache.set(node, root);
-    return root;
-  };
+function isViaRef(resultId, evidenceId, parentOf) {
+  if (evidenceId === resultId) return false;
+  const seen = new Set([evidenceId]);
+  let current = parentOf(evidenceId);
+  while (current !== undefined && !seen.has(current)) {
+    if (current === resultId) return false;
+    seen.add(current);
+    current = parentOf(current);
+  }
+  return true;
 }
 
 export function rank({
   includeHits,
   excludeHits = [],
+  parentsOf,
   parentOf,
   maxLevels = 4,
   skip = null,
@@ -86,6 +81,14 @@ export function rank({
   if (!includeHits || includeHits.length === 0) {
     return { results: [], total: 0, missing: [] };
   }
+
+  const realParentOf = typeof parentOf === "function" ? parentOf : () => undefined;
+  const resolveParents = typeof parentsOf === "function"
+    ? parentsOf
+    : (id) => {
+      const parent = realParentOf(id);
+      return parent === undefined ? [] : [parent];
+    };
 
   const termCount = includeHits.length;
   const hasSkip = skip && skip.size > 0;
@@ -103,36 +106,10 @@ export function rank({
     return { results: [], total: 0, missing };
   }
 
-  const pageOf = createPageFinder(parentOf);
-
-  let commonPages = null;
-  for (let i = 0; i < termCount; i += 1) {
-    const pages = new Set();
-    for (const id of cleanedInclude[i]) {
-      pages.add(pageOf(id));
-    }
-    if (commonPages === null) {
-      commonPages = pages;
-    } else {
-      const next = new Set();
-      const [smaller, larger] = pages.size < commonPages.size
-        ? [pages, commonPages]
-        : [commonPages, pages];
-      for (const p of smaller) {
-        if (larger.has(p)) next.add(p);
-      }
-      commonPages = next;
-    }
-    if (commonPages.size === 0) {
-      return { results: [], total: 0, missing: [] };
-    }
-  }
-
   const buckets = new Array(termCount);
   let smallestIndex = 0;
   for (let i = 0; i < termCount; i += 1) {
-    const pruned = cleanedInclude[i].filter((id) => commonPages.has(pageOf(id)));
-    buckets[i] = buildBucket(pruned, parentOf, maxLevels);
+    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels);
     if (buckets[i].best.size < buckets[smallestIndex].best.size) {
       smallestIndex = i;
     }
@@ -141,18 +118,13 @@ export function rank({
   const excludeBuckets = [];
   for (const raw of excludeHits) {
     if (!raw || raw.length === 0) continue;
-    const pruned = [];
-    for (const id of raw) {
-      if (hasSkip && skip.has(id)) continue;
-      if (!commonPages.has(pageOf(id))) continue;
-      pruned.push(id);
-    }
-    if (pruned.length > 0) {
-      excludeBuckets.push(buildBucket(pruned, parentOf, maxLevels).best);
+    const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
+    if (kept.length > 0) {
+      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels).best);
     }
   }
 
-  const candidates = new Map();
+  const candidates = [];
   for (const [nodeId] of buckets[smallestIndex].best) {
     let matchedAll = true;
     for (let i = 0; i < termCount; i += 1) {
@@ -182,7 +154,7 @@ export function rank({
       evidence[i] = buckets[i].source.get(nodeId);
       units += unitsForMark(m);
     }
-    candidates.set(nodeId, {
+    candidates.push({
       id: nodeId,
       units,
       points: units / POINTS_DIVISOR,
@@ -191,26 +163,49 @@ export function rank({
     });
   }
 
-  const hidden = new Set();
-  for (const [nodeId, result] of candidates) {
-    const seen = new Set([nodeId]);
-    let ancestor = parentOf(nodeId);
-    while (ancestor !== undefined && !seen.has(ancestor)) {
-      seen.add(ancestor);
-      const ancestorResult = candidates.get(ancestor);
-      if (ancestorResult && ancestorResult.units < result.units) {
-        hidden.add(ancestor);
+  candidates.sort((a, b) => (b.units - a.units) || (b.id - a.id));
+
+  // Walk results in descending units order; any ancestor already in maxBelow
+  // already has a descendant result with >= units, so that branch can stop.
+  const maxBelow = new Map();
+  for (let i = 0; i < candidates.length; i += 1) {
+    const { id, units } = candidates[i];
+    const parents = resolveParents(id);
+    if (!parents || parents.length === 0) continue;
+    const stack = [];
+    for (let p = 0; p < parents.length; p += 1) {
+      const parent = parents[p];
+      if (parent === undefined || maxBelow.has(parent)) continue;
+      maxBelow.set(parent, units);
+      stack.push(parent);
+    }
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const curParents = resolveParents(cur);
+      if (!curParents || curParents.length === 0) continue;
+      for (let p = 0; p < curParents.length; p += 1) {
+        const parent = curParents[p];
+        if (parent === undefined || maxBelow.has(parent)) continue;
+        maxBelow.set(parent, units);
+        stack.push(parent);
       }
-      ancestor = parentOf(ancestor);
     }
   }
 
   const results = [];
-  for (const [nodeId, result] of candidates) {
-    if (!hidden.has(nodeId)) results.push(result);
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    const bestBelow = maxBelow.get(candidate.id);
+    if (bestBelow !== undefined && bestBelow > candidate.units) continue;
+    const viaRef = new Array(termCount);
+    for (let t = 0; t < termCount; t += 1) {
+      viaRef[t] = isViaRef(candidate.id, candidate.evidence[t], realParentOf);
+    }
+    results.push({
+      ...candidate,
+      viaRef,
+    });
   }
-
-  results.sort((a, b) => (b.units - a.units) || (b.id - a.id));
 
   return { results, total: results.length, missing: [] };
 }

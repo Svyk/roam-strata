@@ -345,59 +345,55 @@ function unitsForMark(mark) {
   if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
   return Math.max(1, Math.round(10 ** (8 - mark)));
 }
-function buildBucket(hits, parentOf, maxLevels) {
+function buildBucket(hits, parentsOf, maxLevels) {
   const best = /* @__PURE__ */ new Map();
   const source = /* @__PURE__ */ new Map();
   const ordered = [...hits].sort((a, b) => b - a);
   for (let i = 0; i < ordered.length; i += 1) {
     const hit = ordered[i];
     if (i > 0 && hit === ordered[i - 1]) continue;
-    let node = hit;
-    let mark = 0;
-    while (node !== void 0 && mark <= maxLevels) {
-      const existing = best.get(node);
-      if (existing !== void 0 && existing <= mark) break;
-      best.set(node, mark);
-      source.set(node, hit);
-      node = parentOf(node);
-      mark += 1;
+    const existingHit = best.get(hit);
+    if (existingHit !== void 0 && existingHit <= 0) continue;
+    best.set(hit, 0);
+    source.set(hit, hit);
+    if (maxLevels <= 0) continue;
+    const queue = [hit, 0];
+    let head = 0;
+    while (head < queue.length) {
+      const node = queue[head++];
+      const nextMark = queue[head++] + 1;
+      const parents = parentsOf(node);
+      if (!parents || parents.length === 0) continue;
+      for (let p = 0; p < parents.length; p += 1) {
+        const parent = parents[p];
+        if (parent === void 0) continue;
+        const existing = best.get(parent);
+        if (existing !== void 0 && existing <= nextMark) continue;
+        best.set(parent, nextMark);
+        source.set(parent, hit);
+        if (nextMark < maxLevels) {
+          queue.push(parent, nextMark);
+        }
+      }
     }
   }
   return { best, source };
 }
-function createPageFinder(parentOf) {
-  const cache = /* @__PURE__ */ new Map();
-  return function pageOf(id) {
-    if (cache.has(id)) return cache.get(id);
-    const trail = [];
-    const seen = /* @__PURE__ */ new Set();
-    let current = id;
-    let root;
-    while (current !== void 0) {
-      if (cache.has(current)) {
-        root = cache.get(current);
-        break;
-      }
-      if (seen.has(current)) {
-        root = current;
-        break;
-      }
-      seen.add(current);
-      trail.push(current);
-      const parent = parentOf(current);
-      if (parent === void 0) {
-        root = current;
-        break;
-      }
-      current = parent;
-    }
-    for (const node of trail) cache.set(node, root);
-    return root;
-  };
+function isViaRef(resultId, evidenceId, parentOf) {
+  if (evidenceId === resultId) return false;
+  const seen = /* @__PURE__ */ new Set([evidenceId]);
+  let current = parentOf(evidenceId);
+  while (current !== void 0 && !seen.has(current)) {
+    if (current === resultId) return false;
+    seen.add(current);
+    current = parentOf(current);
+  }
+  return true;
 }
 function rank({
   includeHits,
   excludeHits = [],
+  parentsOf,
   parentOf,
   maxLevels = 4,
   skip = null
@@ -405,6 +401,11 @@ function rank({
   if (!includeHits || includeHits.length === 0) {
     return { results: [], total: 0, missing: [] };
   }
+  const realParentOf = typeof parentOf === "function" ? parentOf : () => void 0;
+  const resolveParents = typeof parentsOf === "function" ? parentsOf : (id) => {
+    const parent = realParentOf(id);
+    return parent === void 0 ? [] : [parent];
+  };
   const termCount = includeHits.length;
   const hasSkip = skip && skip.size > 0;
   const cleanedInclude = [];
@@ -418,32 +419,10 @@ function rank({
   if (missing.length > 0) {
     return { results: [], total: 0, missing };
   }
-  const pageOf = createPageFinder(parentOf);
-  let commonPages = null;
-  for (let i = 0; i < termCount; i += 1) {
-    const pages = /* @__PURE__ */ new Set();
-    for (const id of cleanedInclude[i]) {
-      pages.add(pageOf(id));
-    }
-    if (commonPages === null) {
-      commonPages = pages;
-    } else {
-      const next = /* @__PURE__ */ new Set();
-      const [smaller, larger] = pages.size < commonPages.size ? [pages, commonPages] : [commonPages, pages];
-      for (const p of smaller) {
-        if (larger.has(p)) next.add(p);
-      }
-      commonPages = next;
-    }
-    if (commonPages.size === 0) {
-      return { results: [], total: 0, missing: [] };
-    }
-  }
   const buckets = new Array(termCount);
   let smallestIndex = 0;
   for (let i = 0; i < termCount; i += 1) {
-    const pruned = cleanedInclude[i].filter((id) => commonPages.has(pageOf(id)));
-    buckets[i] = buildBucket(pruned, parentOf, maxLevels);
+    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels);
     if (buckets[i].best.size < buckets[smallestIndex].best.size) {
       smallestIndex = i;
     }
@@ -451,17 +430,12 @@ function rank({
   const excludeBuckets = [];
   for (const raw of excludeHits) {
     if (!raw || raw.length === 0) continue;
-    const pruned = [];
-    for (const id of raw) {
-      if (hasSkip && skip.has(id)) continue;
-      if (!commonPages.has(pageOf(id))) continue;
-      pruned.push(id);
-    }
-    if (pruned.length > 0) {
-      excludeBuckets.push(buildBucket(pruned, parentOf, maxLevels).best);
+    const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
+    if (kept.length > 0) {
+      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels).best);
     }
   }
-  const candidates = /* @__PURE__ */ new Map();
+  const candidates = [];
   for (const [nodeId] of buckets[smallestIndex].best) {
     let matchedAll = true;
     for (let i = 0; i < termCount; i += 1) {
@@ -489,7 +463,7 @@ function rank({
       evidence[i] = buckets[i].source.get(nodeId);
       units += unitsForMark(m);
     }
-    candidates.set(nodeId, {
+    candidates.push({
       id: nodeId,
       units,
       points: units / POINTS_DIVISOR,
@@ -497,24 +471,45 @@ function rank({
       evidence
     });
   }
-  const hidden = /* @__PURE__ */ new Set();
-  for (const [nodeId, result] of candidates) {
-    const seen = /* @__PURE__ */ new Set([nodeId]);
-    let ancestor = parentOf(nodeId);
-    while (ancestor !== void 0 && !seen.has(ancestor)) {
-      seen.add(ancestor);
-      const ancestorResult = candidates.get(ancestor);
-      if (ancestorResult && ancestorResult.units < result.units) {
-        hidden.add(ancestor);
+  candidates.sort((a, b) => b.units - a.units || b.id - a.id);
+  const maxBelow = /* @__PURE__ */ new Map();
+  for (let i = 0; i < candidates.length; i += 1) {
+    const { id, units } = candidates[i];
+    const parents = resolveParents(id);
+    if (!parents || parents.length === 0) continue;
+    const stack = [];
+    for (let p = 0; p < parents.length; p += 1) {
+      const parent = parents[p];
+      if (parent === void 0 || maxBelow.has(parent)) continue;
+      maxBelow.set(parent, units);
+      stack.push(parent);
+    }
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const curParents = resolveParents(cur);
+      if (!curParents || curParents.length === 0) continue;
+      for (let p = 0; p < curParents.length; p += 1) {
+        const parent = curParents[p];
+        if (parent === void 0 || maxBelow.has(parent)) continue;
+        maxBelow.set(parent, units);
+        stack.push(parent);
       }
-      ancestor = parentOf(ancestor);
     }
   }
   const results = [];
-  for (const [nodeId, result] of candidates) {
-    if (!hidden.has(nodeId)) results.push(result);
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    const bestBelow = maxBelow.get(candidate.id);
+    if (bestBelow !== void 0 && bestBelow > candidate.units) continue;
+    const viaRef = new Array(termCount);
+    for (let t = 0; t < termCount; t += 1) {
+      viaRef[t] = isViaRef(candidate.id, candidate.evidence[t], realParentOf);
+    }
+    results.push({
+      ...candidate,
+      viaRef
+    });
   }
-  results.sort((a, b) => b.units - a.units || b.id - a.id);
   return { results, total: results.length, missing: [] };
 }
 
