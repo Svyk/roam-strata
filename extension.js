@@ -645,6 +645,23 @@ function parseQuery(text) {
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+function cleanDisplayText(text) {
+  return normalizeLine(stripEmphasis(text));
+}
+function findAllMatchRanges(source, needle) {
+  const ranges = [];
+  const re = new RegExp(escapeRegExp(needle), "gi");
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    ranges.push([match.index, match.index + match[0].length]);
+    re.lastIndex = match.index + 1;
+  }
+  return ranges;
+}
 function highlightSegments(text, terms) {
   const source = String(text ?? "");
   if (!source) return [];
@@ -660,16 +677,14 @@ function highlightSegments(text, terms) {
   if (needles.length === 0) return [{ text: source, match: false }];
   const ranges = [];
   for (const needle of needles) {
-    const re = new RegExp(escapeRegExp(needle), "gi");
-    let match;
-    while ((match = re.exec(source)) !== null) {
-      if (match[0].length === 0) {
-        re.lastIndex += 1;
-        continue;
+    let termRanges = findAllMatchRanges(source, needle);
+    if (termRanges.length === 0) {
+      const cleaned = cleanDisplayText(needle);
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== needle.toLowerCase()) {
+        termRanges = findAllMatchRanges(source, cleaned);
       }
-      ranges.push([match.index, match.index + match[0].length]);
-      re.lastIndex = match.index + 1;
     }
+    for (const r of termRanges) ranges.push(r);
   }
   if (ranges.length === 0) return [{ text: source, match: false }];
   ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
@@ -698,11 +713,20 @@ function highlightSegments(text, terms) {
   return segments;
 }
 var SNIPPET_SEP = " … ";
+var SNAP_LIMIT = 12;
 function stripEmphasis(text) {
   return String(text ?? "").replace(/\*\*|__|\^\^|~~/g, "");
 }
 function normalizeLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+function findFirstMatch(text, needle) {
+  const re = new RegExp(escapeRegExp(needle), "i");
+  const match = re.exec(text);
+  if (match && match[0].length > 0) {
+    return { start: match.index, end: match.index + match[0].length };
+  }
+  return null;
 }
 function findFirstMatchRanges(text, terms) {
   const seen = /* @__PURE__ */ new Set();
@@ -712,37 +736,140 @@ function findFirstMatchRanges(text, terms) {
     const key = raw.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    const re = new RegExp(escapeRegExp(raw), "i");
-    const match = re.exec(text);
-    if (match && match[0].length > 0) {
-      matches.push({ start: match.index, end: match.index + match[0].length });
+    let found = findFirstMatch(text, raw);
+    if (!found) {
+      const cleaned = cleanDisplayText(raw);
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== key) {
+        found = findFirstMatch(text, cleaned);
+      }
     }
+    if (found) matches.push(found);
   }
   matches.sort((a, b) => a.start - b.start || b.end - a.end);
   return matches;
 }
-function buildMergedWindows(flat, matches, pad) {
+function snapWindowStart(flat, start, minStart) {
+  if (start <= 0) return 0;
+  if (flat[start] === " ") {
+    return start < minStart ? start + 1 : start;
+  }
+  if (flat[start - 1] === " ") return start;
+  let outS = null;
+  let outDist = Infinity;
+  const maxOut = Math.min(SNAP_LIMIT, start);
+  for (let d = 1; d <= maxOut; d += 1) {
+    const cand = start - d;
+    if (cand === 0 || flat[cand - 1] === " ") {
+      outS = cand;
+      outDist = d;
+      break;
+    }
+  }
+  let inS = null;
+  let inDist = Infinity;
+  const maxIn = Math.min(SNAP_LIMIT, Math.max(0, minStart - start - 1));
+  for (let d = 1; d <= maxIn; d += 1) {
+    const spaceIdx = start + d;
+    if (flat[spaceIdx] === " ") {
+      inS = spaceIdx + 1;
+      inDist = d;
+      break;
+    }
+  }
+  if (outS === null && inS === null) return start;
+  if (inS === null) return outS;
+  if (outS === null) return inS;
+  if (outDist < inDist) return outS;
+  if (inDist < outDist) return inS;
+  return outS === 0 ? outS : inS;
+}
+function snapWindowEnd(flat, end, maxEnd) {
+  if (end >= flat.length) return flat.length;
+  if (flat[end - 1] === " ") {
+    return end > maxEnd ? end - 1 : end;
+  }
+  if (flat[end] === " ") return end;
+  let outE = null;
+  let outDist = Infinity;
+  const maxOut = Math.min(SNAP_LIMIT, flat.length - end);
+  for (let d = 1; d <= maxOut; d += 1) {
+    const cand = end + d;
+    if (cand === flat.length || flat[cand] === " ") {
+      outE = cand;
+      outDist = d;
+      break;
+    }
+  }
+  let inE = null;
+  let inDist = Infinity;
+  const maxIn = Math.min(SNAP_LIMIT, Math.max(0, end - maxEnd - 1));
+  for (let d = 1; d <= maxIn; d += 1) {
+    const spaceIdx = end - d - 1;
+    if (flat[spaceIdx] === " ") {
+      inE = spaceIdx;
+      inDist = d;
+      break;
+    }
+  }
+  if (outE === null && inE === null) return end;
+  if (inE === null) return outE;
+  if (outE === null) return inE;
+  if (outDist < inDist) return outE;
+  if (inDist < outDist) return inE;
+  return outE === flat.length ? outE : inE;
+}
+function mergeWindowList(windows) {
+  const merged = [{ ...windows[0] }];
+  for (let i = 1; i < windows.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const curr = windows[i];
+    if (curr.start <= prev.end + SNIPPET_SEP.length) {
+      if (curr.start < prev.start) prev.start = curr.start;
+      if (curr.end > prev.end) prev.end = curr.end;
+      if (curr.minStart < prev.minStart) prev.minStart = curr.minStart;
+      if (curr.maxEnd > prev.maxEnd) prev.maxEnd = curr.maxEnd;
+    } else {
+      merged.push({ ...curr });
+    }
+  }
+  return merged;
+}
+function buildMergedWindows(flat, matches, pad, snap = true) {
   const raw = matches.map((m) => ({
     start: Math.max(0, m.start - pad),
     end: Math.min(flat.length, m.end + pad),
     minStart: m.start,
     maxEnd: m.end
   }));
-  const merged = [raw[0]];
-  for (let i = 1; i < raw.length; i += 1) {
-    const prev = merged[merged.length - 1];
-    const curr = raw[i];
-    if (curr.start <= prev.end + SNIPPET_SEP.length) {
-      if (curr.end > prev.end) prev.end = curr.end;
-      if (curr.maxEnd > prev.maxEnd) prev.maxEnd = curr.maxEnd;
-    } else {
-      merged.push(curr);
-    }
+  let merged = mergeWindowList(raw);
+  if (snap) {
+    const snapped = merged.map((w) => ({
+      start: snapWindowStart(flat, w.start, w.minStart),
+      end: snapWindowEnd(flat, w.end, w.maxEnd),
+      minStart: w.minStart,
+      maxEnd: w.maxEnd
+    }));
+    merged = mergeWindowList(snapped);
+  } else {
+    if (merged[0].start === 1) merged[0].start = 0;
+    const last = merged[merged.length - 1];
+    if (last.end === flat.length - 1) last.end = flat.length;
   }
-  if (merged[0].start === 1) merged[0].start = 0;
-  const last = merged[merged.length - 1];
-  if (last.end === flat.length - 1) last.end = flat.length;
   return merged;
+}
+function clipToWordBoundary(text, maxChars) {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text.trimEnd();
+  const raw = text.slice(0, maxChars);
+  if (text[maxChars] === " " || raw[raw.length - 1] === " ") {
+    return raw.trimEnd();
+  }
+  const searchStart = Math.max(0, maxChars - SNAP_LIMIT);
+  const spaceIdx = raw.lastIndexOf(" ");
+  if (spaceIdx > 0 && spaceIdx >= searchStart) {
+    return raw.slice(0, spaceIdx).trimEnd();
+  }
+  return raw.trimEnd();
 }
 function renderMergedWindows(flat, windows) {
   const parts = windows.map((w, i) => {
@@ -761,46 +888,52 @@ function renderMergedWindows(flat, windows) {
   return `${prefix}${parts.join(SNIPPET_SEP)}${suffix}`;
 }
 function snippetWindow(text, terms, maxLen = 140) {
-  const flat = normalizeLine(stripEmphasis(text));
+  const flat = cleanDisplayText(text);
   if (maxLen <= 0) return "";
   if (flat.length <= maxLen) return flat;
   if (maxLen === 1) return "…";
   const matches = findFirstMatchRanges(flat, terms);
   if (matches.length === 0) {
-    return `${flat.slice(0, maxLen - 1).trimEnd()}…`;
+    return `${clipToWordBoundary(flat, maxLen - 1)}…`;
   }
-  const zeroWindows = buildMergedWindows(flat, matches, 0);
-  const zeroRendered = renderMergedWindows(flat, zeroWindows);
-  if (zeroRendered.length > maxLen) {
-    let out = zeroWindows[0].start > 0 ? "…" : "";
-    for (let i = 0; i < zeroWindows.length; i += 1) {
-      const w = zeroWindows[i];
+  const unsnappedZero = buildMergedWindows(flat, matches, 0, false);
+  const unsnappedZeroRendered = renderMergedWindows(flat, unsnappedZero);
+  if (unsnappedZeroRendered.length > maxLen) {
+    let out = unsnappedZero[0].start > 0 ? "…" : "";
+    for (let i = 0; i < unsnappedZero.length; i += 1) {
+      const w = unsnappedZero[i];
       const sep = i === 0 ? "" : SNIPPET_SEP;
       const part = flat.slice(w.start, w.end);
-      const needsTrail = i < zeroWindows.length - 1 || w.end < flat.length;
+      const needsTrail = i < unsnappedZero.length - 1 || w.end < flat.length;
       const reserve = needsTrail ? 1 : 0;
       if (out.length + sep.length + part.length + reserve <= maxLen) {
         out += sep + part;
       } else {
         const remaining = maxLen - out.length - sep.length - 1;
-        if (i === 0 && remaining > 0) {
-          out += sep + part.slice(0, remaining).trimEnd();
+        if (remaining > 0) {
+          const clipped = clipToWordBoundary(part, remaining);
+          if (clipped.length > 0) {
+            out += sep + clipped;
+          }
         }
         if (!out.endsWith("…") && out.length < maxLen) out += "…";
         return out.slice(0, maxLen);
       }
     }
-    if (zeroWindows[zeroWindows.length - 1].end < flat.length && out.length < maxLen) {
+    if (unsnappedZero[unsnappedZero.length - 1].end < flat.length && out.length < maxLen) {
       out += "…";
     }
     return out;
   }
+  const snappedZero = buildMergedWindows(flat, matches, 0, true);
+  const snappedZeroRendered = renderMergedWindows(flat, snappedZero);
+  const useSnap = snappedZeroRendered.length <= maxLen;
   let lo = 0;
   let hi = maxLen;
-  let best = zeroRendered;
+  let best = useSnap ? snappedZeroRendered : unsnappedZeroRendered;
   while (lo <= hi) {
     const mid = lo + hi >> 1;
-    const candidate = renderMergedWindows(flat, buildMergedWindows(flat, matches, mid));
+    const candidate = renderMergedWindows(flat, buildMergedWindows(flat, matches, mid, useSnap));
     if (candidate.length <= maxLen) {
       best = candidate;
       lo = mid + 1;
@@ -1005,9 +1138,6 @@ function createSearchSession({
   return {
     cancel() {
       activeRunId += 1;
-    },
-    clearTermCache() {
-      termCache.clear();
     },
     clearAllCaches() {
       activeRunId += 1;
@@ -1598,10 +1728,10 @@ function createSearchWindow({
     loadingMore = true;
     const myRunId = searchRunId;
     const prevCount = results.length;
-    const wasOnMore = selectedIndex === prevCount;
     try {
       const next = await loadMoreFn();
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
+      const onMore = selectedIndex === prevCount;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
@@ -1621,7 +1751,7 @@ function createSearchWindow({
         setStatus(activeIgnoredSuffix ? `${countText} · ${activeIgnoredSuffix}` : countText);
       }
       renderMoreRow();
-      if (wasOnMore && next.results.length > 0) {
+      if (onMore) {
         selectedIndex = -1;
         updateSelection(prevCount, { scroll: true });
       } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {

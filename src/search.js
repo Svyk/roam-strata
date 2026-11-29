@@ -128,10 +128,6 @@ export function createSearchSession({
       activeRunId += 1;
     },
 
-    clearTermCache() {
-      termCache.clear();
-    },
-
     clearAllCaches() {
       activeRunId += 1;
       cacheEpoch += 1;

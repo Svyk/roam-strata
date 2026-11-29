@@ -184,3 +184,109 @@ test("mergeEvidence omits mark-0 hits, merges terms on the same block, and sorts
     { uid: "b5", text: "Steak", mark: 2, terms: ["steak"] },
   ]);
 });
+
+test("highlightSegments and snippetWindow fall back to cleaned terms when display cleanup changes them", () => {
+  const pyBlock = `Python classes: ${"inheritance notes and guidelines ".repeat(6)}always call super().__init__() in subclasses.`;
+  const pyTerms = ["python", "__init__"];
+  const pySnippet = snippetWindow(pyBlock, pyTerms, 78);
+  assert.ok(pySnippet.length <= 78, `expected <= 78, got ${pySnippet.length}: "${pySnippet}"`);
+  assert.ok(pySnippet.includes("Python"), `expected Python in "${pySnippet}"`);
+  assert.ok(pySnippet.includes("init"), `expected cleaned init in "${pySnippet}"`);
+  assert.deepEqual(
+    highlightSegments(pySnippet, pyTerms).filter((s) => s.match).map((s) => s.text),
+    ["Python", "init"],
+  );
+
+  // Raw match still wins when the text itself has the uncleaned term
+  assert.deepEqual(
+    highlightSegments("call __init__ now", ["__init__"]).filter((s) => s.match).map((s) => s.text),
+    ["__init__"],
+  );
+
+  const shortRecipe = "Recipe with salt  pepper and garlic";
+  const recipeTerms = ["recipe", "salt  pepper"];
+  const shortSnippet = snippetWindow(shortRecipe, recipeTerms, 78);
+  assert.equal(shortSnippet, "Recipe with salt pepper and garlic");
+  assert.deepEqual(
+    highlightSegments(shortSnippet, recipeTerms).filter((s) => s.match).map((s) => s.text),
+    ["Recipe", "salt pepper"],
+  );
+
+  const longRecipe = `Recipe: ${"prepare the pan with butter and thyme ".repeat(5)}finish with salt  pepper before serving.`;
+  const longSnippet = snippetWindow(longRecipe, recipeTerms, 78);
+  assert.ok(longSnippet.length <= 78, `expected <= 78, got ${longSnippet.length}: "${longSnippet}"`);
+  assert.ok(longSnippet.includes("Recipe"), `expected Recipe in "${longSnippet}"`);
+  assert.ok(longSnippet.includes("salt pepper"), `expected salt pepper in "${longSnippet}"`);
+  assert.deepEqual(
+    highlightSegments(longSnippet, recipeTerms).filter((s) => s.match).map((s) => s.text),
+    ["Recipe", "salt pepper"],
+  );
+
+  // Terms that clean to empty string must not match anything
+  assert.deepEqual(highlightSegments("plain text", ["____", "**", "   "]), [
+    { text: "plain text", match: false },
+  ]);
+});
+
+test("snippetWindow overflow uses remaining line budget for a later window too", () => {
+  const phrase = "a seventy-character exact quoted phrase that overflows seventy-eight chars here";
+  const text = `Steak: ${"x ".repeat(60)}${phrase}`;
+  const snippet = snippetWindow(text, ["steak", phrase], 78);
+  assert.ok(snippet.length <= 78, `expected <= 78, got ${snippet.length}: "${snippet}"`);
+  assert.ok(snippet.startsWith("Steak"), `expected Steak at start of "${snippet}"`);
+  assert.ok(snippet.includes(" … "), `expected separator in "${snippet}"`);
+  assert.ok(
+    snippet.includes("a seventy-character exact quoted phrase"),
+    `expected start of overflowing phrase in "${snippet}"`,
+  );
+  assert.ok(snippet.endsWith("…"), `expected trailing ellipsis in "${snippet}"`);
+});
+
+test("snippetWindow snaps window edges to whitespace within 12 chars without cutting words or matched terms", () => {
+  const block = [
+    "Last weekend we visited Chef's Bistro Pepper Revelation downtown for dinner,",
+    "and everyone raved about Paris's famous steak au poivre with crispy fries,",
+    "even for a total gourmaniac, salt. We do, however, recommend booking early.",
+  ].join(" ");
+  const snippet = snippetWindow(block, ["pepper", "steak", "salt"], 78);
+  assert.ok(snippet.length <= 78, `expected <= 78, got ${snippet.length}: "${snippet}"`);
+  assert.ok(snippet.includes("Pepper"), `expected Pepper in "${snippet}"`);
+  assert.ok(snippet.includes("steak"), `expected steak in "${snippet}"`);
+  assert.ok(snippet.includes("salt"), `expected salt in "${snippet}"`);
+
+  // Every window boundary must sit on whitespace or start/end of text
+  const hasLead = snippet.startsWith("…");
+  const hasTrail = snippet.endsWith("…");
+  const core = snippet.slice(hasLead ? 1 : 0, hasTrail ? -1 : snippet.length);
+  const parts = core.split(" … ");
+  let searchFrom = 0;
+  for (const part of parts) {
+    const idx = block.indexOf(part, searchFrom);
+    assert.ok(idx !== -1, `expected part "${part}" in block from ${searchFrom}`);
+    const endIdx = idx + part.length;
+    assert.ok(
+      idx === 0 || block[idx - 1] === " ",
+      `window starts mid-word: "${part}" at ${idx} in "${snippet}"`,
+    );
+    assert.ok(
+      endIdx === block.length || block[endIdx] === " ",
+      `window ends mid-word: "${part}" at ${endIdx} in "${snippet}"`,
+    );
+    searchFrom = endIdx;
+  }
+
+  // Matched term near the very start or end snaps cleanly with no ellipsis on that side
+  const nearEdges = `Hello world ${"filler ".repeat(20)}at the finish`;
+  const edgeSnippet = snippetWindow(nearEdges, ["world", "finish"], 50);
+  assert.ok(edgeSnippet.length <= 50, `expected <= 50, got ${edgeSnippet.length}: "${edgeSnippet}"`);
+  assert.ok(!edgeSnippet.startsWith("…"), `expected no leading ellipsis in "${edgeSnippet}"`);
+  assert.ok(!edgeSnippet.endsWith("…"), `expected no trailing ellipsis in "${edgeSnippet}"`);
+  assert.ok(edgeSnippet.startsWith("Hello world"));
+  assert.ok(edgeSnippet.endsWith("at the finish"));
+
+  // A matched term inside a compound token is never cut
+  const compound = `${"alpha ".repeat(20)}special-pepper-term${" omega".repeat(20)}`;
+  const compoundSnippet = snippetWindow(compound, ["pepper"], 40);
+  assert.ok(compoundSnippet.length <= 40);
+  assert.ok(compoundSnippet.includes("special-pepper-term"), `expected intact token in "${compoundSnippet}"`);
+});

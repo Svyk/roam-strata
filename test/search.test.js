@@ -176,11 +176,12 @@ test("term cache reuses scanned terms within TTL and clears on window close", as
   assert.deepEqual(outline.stats.scanCalls, ["pepper", "salt"]);
   assert.equal(outline.stats.buildIndexCalls, 1);
 
-  // Closing the window clears the term cache, while index stays valid for 60 s
-  session.clearTermCache();
+  // Closing the window clears both the term cache and the outline index
+  assert.equal("clearTermCache" in session, false);
+  session.clearAllCaches();
   await session.search("pepper");
   assert.deepEqual(outline.stats.scanCalls, ["pepper", "salt", "pepper"]);
-  assert.equal(outline.stats.buildIndexCalls, 1);
+  assert.equal(outline.stats.buildIndexCalls, 2);
 });
 
 test("stale index rebuilds once when a block hit has no parent in the cached map", async () => {

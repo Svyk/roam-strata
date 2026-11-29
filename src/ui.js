@@ -333,11 +333,11 @@ export function createSearchWindow({
     loadingMore = true;
     const myRunId = searchRunId;
     const prevCount = results.length;
-    const wasOnMore = selectedIndex === prevCount;
     try {
       const next = await loadMoreFn();
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
 
+      const onMore = selectedIndex === prevCount;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
@@ -359,7 +359,7 @@ export function createSearchWindow({
       }
       renderMoreRow();
 
-      if (wasOnMore && next.results.length > 0) {
+      if (onMore) {
         selectedIndex = -1;
         updateSelection(prevCount, { scroll: true });
       } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {
