@@ -1,4 +1,248 @@
 /* Roam injects this stylesheet on load and removes it on unload. */
+/* Flat .strata-* class selectors only (roam-plugin-dev rules 5 and 15). */
+
 .strata-root {
+  --strata-muted: color-mix(in srgb, var(--strata-fg, #182026) 60%, transparent);
+  --strata-border: color-mix(in srgb, var(--strata-fg, #182026) 15%, transparent);
+  --strata-selected: color-mix(in srgb, var(--strata-fg, #182026) 8%, transparent);
+  --strata-mark-bg: color-mix(in srgb, #f5c400 35%, transparent);
+  width: min(1100px, 94vw);
+  height: min(720px, 86vh);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--strata-border);
+  border-radius: 10px;
+  background: var(--strata-bg, #ffffff);
+  color: var(--strata-fg, #182026);
+  font-family: inherit;
+  box-shadow: 0 20px 60px color-mix(in srgb, #000000 35%, transparent);
+  overflow: hidden;
+}
+
+.strata-root::backdrop {
+  background: color-mix(in srgb, #000000 45%, transparent);
+}
+
+.strata-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  font-family: inherit;
   color: inherit;
+  background: transparent;
+}
+
+.strata-header {
+  flex: 0 0 auto;
+  padding: 12px 14px 8px;
+  border-bottom: 1px solid var(--strata-border);
+}
+
+.strata-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1.4;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--strata-border);
+  border-radius: 6px;
+  outline: none;
+}
+
+.strata-input:focus {
+  border-color: var(--strata-muted);
+}
+
+.strata-input::placeholder {
+  color: var(--strata-muted);
+}
+
+.strata-status {
+  margin-top: 6px;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--strata-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strata-hint {
+  margin-top: 6px;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--strata-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strata-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.strata-body-no-preview {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.strata-list {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.strata-empty {
+  padding: 24px 16px;
+  font-size: 13px;
+  color: var(--strata-muted);
+}
+
+.strata-row {
+  padding: 8px 14px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--strata-border);
+}
+
+.strata-row-selected {
+  background: var(--strata-selected);
+}
+
+.strata-path {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--strata-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 2px;
+}
+
+.strata-line {
+  font-size: 13.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strata-mark {
+  background: var(--strata-mark-bg);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.strata-evidence {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.strata-evidence:hover {
+  text-decoration: underline;
+}
+
+.strata-evidence-d1 {
+  padding-left: 12px;
+}
+
+.strata-evidence-d2 {
+  padding-left: 24px;
+}
+
+.strata-evidence-d3 {
+  padding-left: 36px;
+}
+
+.strata-evidence-d4 {
+  padding-left: 48px;
+}
+
+.strata-evidence-arrow {
+  flex: 0 0 auto;
+  color: var(--strata-muted);
+  user-select: none;
+}
+
+.strata-evidence-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strata-evidence-more {
+  margin-top: 3px;
+  padding-left: 12px;
+  font-size: 11.5px;
+  color: var(--strata-muted);
+}
+
+.strata-more-row {
+  display: block;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--strata-muted);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.strata-more-row:hover {
+  background: var(--strata-selected);
+  color: inherit;
+}
+
+.strata-preview {
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--strata-border);
+  padding: 12px 16px;
+}
+
+.strata-preview-hidden {
+  display: none;
+}
+
+.strata-preview-mount {
+  min-height: 100%;
+}
+
+.strata-clipboard {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  opacity: 0;
+}
+
+@media (max-width: 760px) {
+  .strata-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .strata-preview {
+    display: none;
+  }
 }

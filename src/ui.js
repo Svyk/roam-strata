@@ -1,0 +1,560 @@
+import { createPreviewController } from "./preview.js";
+import { highlightSegments, snippetWindow, truncatePath } from "./view.js";
+
+const DEBOUNCE_MS = 200;
+const PAGE_JUMP = 8;
+const MAX_EVIDENCE_LINES = 3;
+const PLACEHOLDER = "Words in a block or in the blocks under it";
+const HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref';
+
+function isTransparent(color) {
+  return !color || color === "transparent" || color === "rgba(0, 0, 0, 0)";
+}
+
+function sampleHostColors(doc, win) {
+  let bg = "";
+  let fg = "";
+  try {
+    const bodyStyle = win.getComputedStyle(doc.body);
+    bg = bodyStyle.backgroundColor;
+    fg = bodyStyle.color;
+    if (isTransparent(bg) && doc.documentElement) {
+      bg = win.getComputedStyle(doc.documentElement).backgroundColor;
+    }
+  } catch {
+    // Fall back to readable defaults if computed style is unavailable.
+  }
+  return {
+    bg: isTransparent(bg) ? "#ffffff" : bg,
+    fg: isTransparent(fg) ? "#182026" : fg,
+  };
+}
+
+function appendHighlighted(doc, container, text, terms) {
+  const segments = highlightSegments(text, terms);
+  for (const seg of segments) {
+    if (seg.match) {
+      const mark = doc.createElement("mark");
+      mark.className = "strata-mark";
+      mark.textContent = seg.text;
+      container.append(mark);
+    } else {
+      container.append(doc.createTextNode(seg.text));
+    }
+  }
+}
+
+async function copyText(doc, win, text) {
+  if (win?.navigator?.clipboard?.writeText) {
+    try {
+      await win.navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy execCommand copy.
+    }
+  }
+  try {
+    const area = doc.createElement("textarea");
+    area.value = text;
+    area.className = "strata-clipboard";
+    doc.body.append(area);
+    area.select();
+    const ok = typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function openTarget(roamApi, target, sidebar) {
+  if (!roamApi?.ui || !target?.uid) return;
+  if (sidebar) {
+    const type = target.isPage ? "outline" : "block";
+    Promise.resolve(
+      roamApi.ui.rightSidebar?.addWindow?.({
+        window: { type, "block-uid": target.uid },
+      }),
+    ).catch(() => {});
+    return;
+  }
+  if (target.isPage) {
+    Promise.resolve(
+      roamApi.ui.mainWindow?.openPage?.({ page: { uid: target.uid } }),
+    ).catch(() => {});
+  } else {
+    Promise.resolve(
+      roamApi.ui.mainWindow?.openBlock?.({ block: { uid: target.uid } }),
+    ).catch(() => {});
+  }
+}
+
+export function createSearchWindow({
+  doc = globalThis.document,
+  win = globalThis.window,
+  roamApi,
+  searchSession,
+  getSettings,
+  onClose,
+}) {
+  const settings = getSettings();
+
+  const dialog = doc.createElement("dialog");
+  dialog.className = "strata-root";
+  dialog.setAttribute("aria-label", "Strata search");
+
+  const { bg, fg } = sampleHostColors(doc, win);
+  dialog.style.setProperty("--strata-bg", bg);
+  dialog.style.setProperty("--strata-fg", fg);
+
+  const shell = doc.createElement("div");
+  shell.className = "strata-shell";
+
+  const header = doc.createElement("div");
+  header.className = "strata-header";
+
+  const input = doc.createElement("input");
+  input.type = "search";
+  input.className = "strata-input";
+  input.placeholder = PLACEHOLDER;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+
+  const statusEl = doc.createElement("div");
+  statusEl.className = "strata-status";
+  statusEl.textContent = HINT_TEXT;
+
+  header.append(input, statusEl);
+
+  const body = doc.createElement("div");
+  body.className = settings.preview ? "strata-body" : "strata-body-no-preview";
+
+  const listEl = doc.createElement("div");
+  listEl.className = "strata-list";
+  listEl.setAttribute("role", "listbox");
+
+  const previewWrap = doc.createElement("div");
+  previewWrap.className = settings.preview ? "strata-preview" : "strata-preview-hidden";
+
+  const previewMount = doc.createElement("div");
+  previewMount.className = "strata-preview-mount";
+  previewMount.inert = true;
+  previewMount.setAttribute("inert", "");
+  previewWrap.append(previewMount);
+
+  body.append(listEl, previewWrap);
+  shell.append(header, body);
+  dialog.append(shell);
+
+  const preview = settings.preview
+    ? createPreviewController({ roamApi, mountEl: previewMount })
+    : null;
+
+  let closed = false;
+  let debounceTimer = null;
+  let copyTimer = null;
+  let inFlight = false;
+  let results = [];
+  let rowElements = [];
+  let activeTerms = [];
+  let hasMore = false;
+  let loadMoreFn = null;
+  let moreRowEl = null;
+  let selectedIndex = -1;
+  let lastStatusText = HINT_TEXT;
+
+  function clearDebounce() {
+    if (debounceTimer !== null) {
+      globalThis.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+
+  function clearCopyTimer() {
+    if (copyTimer !== null) {
+      globalThis.clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  }
+
+  function setStatus(text, isHint = false) {
+    clearCopyTimer();
+    lastStatusText = text;
+    statusEl.className = isHint ? "strata-hint" : "strata-status";
+    statusEl.textContent = text;
+  }
+
+  function flashCopied() {
+    clearCopyTimer();
+    statusEl.className = "strata-status";
+    statusEl.textContent = "Copied";
+    copyTimer = globalThis.setTimeout(() => {
+      copyTimer = null;
+      if (!closed) statusEl.textContent = lastStatusText;
+    }, 1500);
+  }
+
+  function totalSelectableRows() {
+    return results.length + (hasMore ? 1 : 0);
+  }
+
+  function updateSelection(nextIndex, { scroll = false } = {}) {
+    const count = totalSelectableRows();
+    if (count === 0) {
+      selectedIndex = -1;
+      preview?.clear();
+      return;
+    }
+    const clamped = Math.max(0, Math.min(count - 1, nextIndex));
+    if (clamped === selectedIndex) return;
+
+    if (selectedIndex >= 0) {
+      const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
+      if (prevEl) {
+        prevEl.classList.remove("strata-row-selected");
+        prevEl.setAttribute("aria-selected", "false");
+      }
+    }
+
+    selectedIndex = clamped;
+    const nextEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
+    if (nextEl) {
+      nextEl.classList.add("strata-row-selected");
+      nextEl.setAttribute("aria-selected", "true");
+      if (scroll && typeof nextEl.scrollIntoView === "function") {
+        nextEl.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    if (selectedIndex < results.length) {
+      preview?.show(results[selectedIndex]);
+    } else {
+      preview?.clear();
+    }
+  }
+
+  function createRowElement(result, index) {
+    const row = doc.createElement("div");
+    row.className = "strata-row";
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+
+    if (result.path && result.path.length > 0) {
+      const pathEl = doc.createElement("div");
+      pathEl.className = "strata-path";
+      pathEl.textContent = truncatePath(result.path);
+      row.append(pathEl);
+    }
+
+    const lineEl = doc.createElement("div");
+    lineEl.className = "strata-line";
+    const snippet = snippetWindow(result.text, activeTerms, 140);
+    appendHighlighted(doc, lineEl, snippet, activeTerms);
+    row.append(lineEl);
+
+    if (result.evidence && result.evidence.length > 0) {
+      const shown = result.evidence.slice(0, MAX_EVIDENCE_LINES);
+      for (const ev of shown) {
+        const depth = Math.min(4, Math.max(1, ev.mark));
+        const evEl = doc.createElement("div");
+        evEl.className = `strata-evidence strata-evidence-d${depth}`;
+
+        const arrow = doc.createElement("span");
+        arrow.className = "strata-evidence-arrow";
+        arrow.textContent = "↳";
+
+        const evText = doc.createElement("span");
+        evText.className = "strata-evidence-text";
+        const evSnippet = snippetWindow(ev.text, ev.terms, 120);
+        appendHighlighted(doc, evText, evSnippet, ev.terms);
+
+        evEl.append(arrow, evText);
+        evEl.addEventListener("click", (event) => {
+          event.stopPropagation();
+          openTarget(roamApi, { uid: ev.uid, isPage: false }, event.shiftKey);
+          close();
+        });
+        row.append(evEl);
+      }
+
+      if (result.evidence.length > MAX_EVIDENCE_LINES) {
+        const more = doc.createElement("div");
+        more.className = "strata-evidence-more";
+        more.textContent = `+${result.evidence.length - MAX_EVIDENCE_LINES} more`;
+        row.append(more);
+      }
+    }
+
+    row.addEventListener("mouseenter", () => {
+      updateSelection(index, { scroll: false });
+    });
+
+    row.addEventListener("click", (event) => {
+      openTarget(roamApi, result, event.shiftKey);
+      close();
+    });
+
+    return row;
+  }
+
+  function renderMoreRow() {
+    if (moreRowEl) {
+      moreRowEl.remove();
+      moreRowEl = null;
+    }
+    if (!hasMore) return;
+
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "strata-more-row";
+    btn.textContent = "Show 50 more";
+    btn.addEventListener("mouseenter", () => {
+      updateSelection(results.length, { scroll: false });
+    });
+    btn.addEventListener("click", () => {
+      void handleLoadMore();
+    });
+    moreRowEl = btn;
+    listEl.append(btn);
+  }
+
+  async function handleLoadMore() {
+    if (!loadMoreFn || !hasMore || closed) return;
+    const prevCount = results.length;
+    const wasOnMore = selectedIndex === prevCount;
+    const next = await loadMoreFn();
+    if (closed || next.cancelled) return;
+
+    if (moreRowEl) {
+      moreRowEl.remove();
+      moreRowEl = null;
+    }
+
+    const fragment = doc.createDocumentFragment();
+    for (const item of next.results) {
+      const idx = results.length;
+      results.push(item);
+      const rowEl = createRowElement(item, idx);
+      rowElements.push(rowEl);
+      fragment.append(rowEl);
+    }
+    listEl.append(fragment);
+    hasMore = next.hasMore;
+    renderMoreRow();
+
+    if (wasOnMore && next.results.length > 0) {
+      selectedIndex = -1;
+      updateSelection(prevCount, { scroll: true });
+    }
+  }
+
+  function renderEmptyMessage(message) {
+    listEl.replaceChildren();
+    rowElements = [];
+    moreRowEl = null;
+    selectedIndex = -1;
+    preview?.clear();
+    if (message) {
+      const emptyEl = doc.createElement("div");
+      emptyEl.className = "strata-empty";
+      emptyEl.textContent = message;
+      listEl.append(emptyEl);
+    }
+  }
+
+  function renderResults(response) {
+    results = [...response.results];
+    activeTerms = response.query.include;
+    hasMore = response.hasMore;
+    loadMoreFn = response.loadMore;
+
+    const ignoredSuffix = response.query.ignored.length > 0
+      ? `ignored: ${response.query.ignored.join(", ")}`
+      : "";
+
+    if (response.query.include.length === 0) {
+      setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
+      renderEmptyMessage("");
+      return;
+    }
+
+    if (response.total === 0) {
+      const reason = response.missingTerms.length > 0
+        ? `No block or page has "${response.missingTerms[0]}".`
+        : `These words never meet within ${response.levels} levels.`;
+      setStatus(ignoredSuffix ? `0 results · ${ignoredSuffix}` : "0 results");
+      renderEmptyMessage(reason);
+      return;
+    }
+
+    const countText = `${response.total} ${response.total === 1 ? "result" : "results"}`;
+    setStatus(ignoredSuffix ? `${countText} · ${ignoredSuffix}` : countText);
+
+    listEl.replaceChildren();
+    rowElements = [];
+    moreRowEl = null;
+    selectedIndex = -1;
+
+    const fragment = doc.createDocumentFragment();
+    for (let i = 0; i < results.length; i += 1) {
+      const rowEl = createRowElement(results[i], i);
+      rowElements.push(rowEl);
+      fragment.append(rowEl);
+    }
+    listEl.append(fragment);
+    renderMoreRow();
+    updateSelection(0, { scroll: false });
+  }
+
+  async function runSearch(queryText) {
+    clearDebounce();
+    const trimmed = queryText.trim();
+    if (!trimmed) {
+      searchSession.cancel();
+      inFlight = false;
+      results = [];
+      hasMore = false;
+      loadMoreFn = null;
+      setStatus(HINT_TEXT, true);
+      renderEmptyMessage("");
+      return;
+    }
+
+    inFlight = true;
+    const currentSettings = getSettings();
+    try {
+      const response = await searchSession.search(queryText, {
+        maxLevels: currentSettings.levels,
+        searchCode: currentSettings.searchCode,
+      });
+      if (closed || response.cancelled) return;
+      inFlight = false;
+      renderResults(response);
+    } catch (error) {
+      if (closed) return;
+      inFlight = false;
+      setStatus("Search failed");
+      renderEmptyMessage(String(error?.message || error));
+    }
+  }
+
+  function scheduleSearch() {
+    clearDebounce();
+    const text = input.value;
+    if (!text.trim()) {
+      void runSearch("");
+      return;
+    }
+    debounceTimer = globalThis.setTimeout(() => {
+      debounceTimer = null;
+      void runSearch(input.value);
+    }, DEBOUNCE_MS);
+  }
+
+  function handleKeydown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+      return;
+    }
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      updateSelection(selectedIndex + 1, { scroll: true });
+      return;
+    }
+
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      updateSelection(selectedIndex - 1, { scroll: true });
+      return;
+    }
+
+    if (event.key === "PageDown") {
+      event.preventDefault();
+      updateSelection(selectedIndex + PAGE_JUMP, { scroll: true });
+      return;
+    }
+
+    if (event.key === "PageUp") {
+      event.preventDefault();
+      updateSelection(selectedIndex - PAGE_JUMP, { scroll: true });
+      return;
+    }
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (debounceTimer !== null) {
+        void runSearch(input.value);
+        return;
+      }
+      if (inFlight) return;
+
+      if (selectedIndex === results.length && hasMore) {
+        void handleLoadMore();
+        return;
+      }
+
+      const selected = results[selectedIndex];
+      if (!selected) return;
+
+      if (event.altKey) {
+        const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
+        void copyText(doc, win, ref).then((ok) => {
+          if (ok && !closed) flashCopied();
+        });
+        return;
+      }
+
+      openTarget(roamApi, selected, event.shiftKey);
+      close();
+    }
+  }
+
+  function cleanupAfterClose() {
+    if (closed) return;
+    closed = true;
+    clearDebounce();
+    clearCopyTimer();
+    searchSession.cancel();
+    searchSession.clearTermCache();
+    preview?.destroy();
+    dialog.remove();
+    onClose?.();
+  }
+
+  function close() {
+    if (closed) return;
+    if (dialog.open && typeof dialog.close === "function") {
+      dialog.close();
+    }
+    cleanupAfterClose();
+  }
+
+  input.addEventListener("input", scheduleSearch);
+  dialog.addEventListener("keydown", handleKeydown);
+  dialog.addEventListener("click", (event) => {
+    // Clicking the native ::backdrop targets the <dialog> element itself.
+    if (event.target === dialog) close();
+  });
+  dialog.addEventListener("close", cleanupAfterClose);
+
+  doc.body.append(dialog);
+  if (typeof dialog.showModal === "function") {
+    dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  input.focus();
+
+  return {
+    dialog,
+    focus() {
+      if (!closed) {
+        input.focus();
+        input.select?.();
+      }
+    },
+    close,
+  };
+}

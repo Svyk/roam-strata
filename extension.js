@@ -85,13 +85,853 @@ function createLifecycle() {
   };
 }
 
+// src/roam-data.js
+var EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
+var BLOCK_TERM_QUERY = "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
+var PAGE_TERM_QUERY = "[:find ?p :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
+var CODE_BLOCKS_PATTERN = "^\\s*```";
+var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
+function escapeTermPattern(term) {
+  return `(?i)${String(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
+}
+function resolveQueryFn(roamApi) {
+  const asyncFastQ = roamApi?.data?.async?.fast?.q;
+  if (typeof asyncFastQ === "function") {
+    return (query, ...inputs) => asyncFastQ.call(roamApi.data.async.fast, query, ...inputs);
+  }
+  const syncFastQ = roamApi?.data?.fast?.q;
+  if (typeof syncFastQ === "function") {
+    return (query, ...inputs) => Promise.resolve(syncFastQ.call(roamApi.data.fast, query, ...inputs));
+  }
+  throw new Error("Roam fast.q API is unavailable");
+}
+function resolvePullManyFn(roamApi) {
+  const asyncPull = roamApi?.data?.async?.pull_many;
+  if (typeof asyncPull === "function") {
+    return (pattern, ids) => asyncPull.call(roamApi.data.async, pattern, ids);
+  }
+  const syncPull = roamApi?.data?.pull_many;
+  if (typeof syncPull === "function") {
+    return (pattern, ids) => Promise.resolve(syncPull.call(roamApi.data, pattern, ids));
+  }
+  throw new Error("Roam pull_many API is unavailable");
+}
+function copyColumnZero(rows) {
+  const out = [];
+  if (!rows) return out;
+  for (let i = 0; i < rows.length; i += 1) {
+    out.push(rows[i][0]);
+  }
+  return out;
+}
+function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
+  if (!roamApi?.data) {
+    throw new TypeError("A roamAlphaAPI object with data methods is required");
+  }
+  const runQuery = resolveQueryFn(roamApi);
+  const runPullMany = resolvePullManyFn(roamApi);
+  const pause = yieldTurn || (() => new Promise((resolve) => globalThis.setTimeout(resolve, 0)));
+  return {
+    async buildIndex() {
+      const edgeRows = await runQuery(EDGES_QUERY);
+      const parents = /* @__PURE__ */ new Map();
+      if (edgeRows) {
+        for (let i = 0; i < edgeRows.length; i += 1) {
+          const row = edgeRows[i];
+          parents.set(row[0], row[1]);
+        }
+      }
+      await pause();
+      const codeRows = await runQuery(BLOCK_TERM_QUERY, CODE_BLOCKS_PATTERN);
+      const codeBlocks = new Set(copyColumnZero(codeRows));
+      return { parents, codeBlocks };
+    },
+    async scanTerm(term) {
+      const pattern = escapeTermPattern(term);
+      const blockRows = await runQuery(BLOCK_TERM_QUERY, pattern);
+      const blocks = copyColumnZero(blockRows);
+      const pageRows = await runQuery(PAGE_TERM_QUERY, pattern);
+      const pages = copyColumnZero(pageRows);
+      return { blocks, pages };
+    },
+    async pullNodes(ids) {
+      const unique = [...new Set(ids)];
+      const map = /* @__PURE__ */ new Map();
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(PULL_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        if (!raw) continue;
+        const id = raw[":db/id"] ?? unique[i];
+        const title = raw[":node/title"];
+        const isPage = title !== void 0 && title !== null;
+        const uid = String(raw[":block/uid"] ?? "");
+        const pageObj = raw[":block/page"];
+        map.set(id, {
+          id,
+          uid,
+          isPage,
+          text: isPage ? String(title) : String(raw[":block/string"] ?? ""),
+          pageTitle: isPage ? String(title) : String(pageObj?.[":node/title"] ?? ""),
+          pageUid: isPage ? uid : String(pageObj?.[":block/uid"] ?? "")
+        });
+      }
+      return map;
+    }
+  };
+}
+
+// src/engine.js
+var UNITS_BY_MARK = [
+  1e8,
+  1e7,
+  1e6,
+  1e5,
+  1e4,
+  1e3,
+  100,
+  10,
+  1
+];
+var POINTS_DIVISOR = 1e5;
+function unitsForMark(mark) {
+  if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
+  return Math.max(1, Math.round(10 ** (8 - mark)));
+}
+function buildBucket(hits, parentOf, maxLevels) {
+  const best = /* @__PURE__ */ new Map();
+  const source = /* @__PURE__ */ new Map();
+  const ordered = [...hits].sort((a, b) => b - a);
+  for (let i = 0; i < ordered.length; i += 1) {
+    const hit = ordered[i];
+    if (i > 0 && hit === ordered[i - 1]) continue;
+    let node = hit;
+    let mark = 0;
+    while (node !== void 0 && mark <= maxLevels) {
+      const existing = best.get(node);
+      if (existing !== void 0 && existing <= mark) break;
+      best.set(node, mark);
+      source.set(node, hit);
+      node = parentOf(node);
+      mark += 1;
+    }
+  }
+  return { best, source };
+}
+function createPageFinder(parentOf) {
+  const cache = /* @__PURE__ */ new Map();
+  return function pageOf(id) {
+    if (cache.has(id)) return cache.get(id);
+    const trail = [];
+    const seen = /* @__PURE__ */ new Set();
+    let current = id;
+    let root;
+    while (current !== void 0) {
+      if (cache.has(current)) {
+        root = cache.get(current);
+        break;
+      }
+      if (seen.has(current)) {
+        root = current;
+        break;
+      }
+      seen.add(current);
+      trail.push(current);
+      const parent = parentOf(current);
+      if (parent === void 0) {
+        root = current;
+        break;
+      }
+      current = parent;
+    }
+    for (const node of trail) cache.set(node, root);
+    return root;
+  };
+}
+function rank({
+  includeHits,
+  excludeHits = [],
+  parentOf,
+  maxLevels = 4,
+  skip = null
+}) {
+  if (!includeHits || includeHits.length === 0) {
+    return { results: [], total: 0, missing: [] };
+  }
+  const termCount = includeHits.length;
+  const hasSkip = skip && skip.size > 0;
+  const cleanedInclude = [];
+  const missing = [];
+  for (let i = 0; i < termCount; i += 1) {
+    const raw = includeHits[i] || [];
+    const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
+    cleanedInclude.push(kept);
+    if (kept.length === 0) missing.push(i);
+  }
+  if (missing.length > 0) {
+    return { results: [], total: 0, missing };
+  }
+  const pageOf = createPageFinder(parentOf);
+  let commonPages = null;
+  for (let i = 0; i < termCount; i += 1) {
+    const pages = /* @__PURE__ */ new Set();
+    for (const id of cleanedInclude[i]) {
+      pages.add(pageOf(id));
+    }
+    if (commonPages === null) {
+      commonPages = pages;
+    } else {
+      const next = /* @__PURE__ */ new Set();
+      const [smaller, larger] = pages.size < commonPages.size ? [pages, commonPages] : [commonPages, pages];
+      for (const p of smaller) {
+        if (larger.has(p)) next.add(p);
+      }
+      commonPages = next;
+    }
+    if (commonPages.size === 0) {
+      return { results: [], total: 0, missing: [] };
+    }
+  }
+  const buckets = new Array(termCount);
+  let smallestIndex = 0;
+  for (let i = 0; i < termCount; i += 1) {
+    const pruned = cleanedInclude[i].filter((id) => commonPages.has(pageOf(id)));
+    buckets[i] = buildBucket(pruned, parentOf, maxLevels);
+    if (buckets[i].best.size < buckets[smallestIndex].best.size) {
+      smallestIndex = i;
+    }
+  }
+  const excludeBuckets = [];
+  for (const raw of excludeHits) {
+    if (!raw || raw.length === 0) continue;
+    const pruned = [];
+    for (const id of raw) {
+      if (hasSkip && skip.has(id)) continue;
+      if (!commonPages.has(pageOf(id))) continue;
+      pruned.push(id);
+    }
+    if (pruned.length > 0) {
+      excludeBuckets.push(buildBucket(pruned, parentOf, maxLevels).best);
+    }
+  }
+  const candidates = /* @__PURE__ */ new Map();
+  for (const [nodeId] of buckets[smallestIndex].best) {
+    let matchedAll = true;
+    for (let i = 0; i < termCount; i += 1) {
+      if (i === smallestIndex) continue;
+      if (!buckets[i].best.has(nodeId)) {
+        matchedAll = false;
+        break;
+      }
+    }
+    if (!matchedAll) continue;
+    let excluded = false;
+    for (let j = 0; j < excludeBuckets.length; j += 1) {
+      if (excludeBuckets[j].has(nodeId)) {
+        excluded = true;
+        break;
+      }
+    }
+    if (excluded) continue;
+    const marks = new Array(termCount);
+    const evidence = new Array(termCount);
+    let units = 0;
+    for (let i = 0; i < termCount; i += 1) {
+      const m = buckets[i].best.get(nodeId);
+      marks[i] = m;
+      evidence[i] = buckets[i].source.get(nodeId);
+      units += unitsForMark(m);
+    }
+    candidates.set(nodeId, {
+      id: nodeId,
+      units,
+      points: units / POINTS_DIVISOR,
+      marks,
+      evidence
+    });
+  }
+  const dominated = /* @__PURE__ */ new Set();
+  for (const [childId, childResult] of candidates) {
+    const parentId = parentOf(childId);
+    if (parentId === void 0) continue;
+    const parentResult = candidates.get(parentId);
+    if (!parentResult) continue;
+    let isDominated = true;
+    for (let i = 0; i < termCount; i += 1) {
+      if (parentResult.marks[i] !== childResult.marks[i] + 1) {
+        isDominated = false;
+        break;
+      }
+    }
+    if (isDominated) dominated.add(parentId);
+  }
+  const results = [];
+  for (const [nodeId, result] of candidates) {
+    if (!dominated.has(nodeId)) results.push(result);
+  }
+  results.sort((a, b) => b.units - a.units || b.id - a.id);
+  return { results, total: results.length, missing: [] };
+}
+
+// src/query.js
+var MAX_INCLUDE_TERMS = 8;
+var MAX_EXCLUDE_TERMS = 4;
+var STOP_WORDS = /* @__PURE__ */ new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "by",
+  "for",
+  "from",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "this",
+  "to",
+  "was",
+  "with"
+]);
+function tokenize(text) {
+  const tokens = [];
+  const length = text.length;
+  let i = 0;
+  while (i < length) {
+    while (i < length && /\s/.test(text[i])) i += 1;
+    if (i >= length) break;
+    let excluded = false;
+    if (text[i] === "-" && i + 1 < length && !/\s/.test(text[i + 1])) {
+      excluded = true;
+      i += 1;
+    }
+    let quoted = false;
+    let raw = "";
+    if (text[i] === '"') {
+      quoted = true;
+      i += 1;
+      const start = i;
+      while (i < length && text[i] !== '"') i += 1;
+      raw = text.slice(start, i);
+      if (i < length && text[i] === '"') i += 1;
+    } else {
+      const start = i;
+      while (i < length && !/\s/.test(text[i])) i += 1;
+      raw = text.slice(start, i);
+    }
+    if (raw.trim().length === 0) continue;
+    tokens.push({ term: raw.toLowerCase(), excluded, quoted });
+  }
+  return tokens;
+}
+function dedupeBucket(tokens) {
+  const map = /* @__PURE__ */ new Map();
+  for (const token of tokens) {
+    const existing = map.get(token.term);
+    if (existing) {
+      if (token.quoted) existing.quoted = true;
+    } else {
+      map.set(token.term, { term: token.term, quoted: token.quoted });
+    }
+  }
+  return [...map.values()];
+}
+function parseQuery(text) {
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return { include: [], exclude: [], ignored: [] };
+  }
+  const tokens = tokenize(text);
+  const rawInclude = dedupeBucket(tokens.filter((t) => !t.excluded));
+  const rawExclude = dedupeBucket(tokens.filter((t) => t.excluded));
+  const ignored = [];
+  const ignoredSet = /* @__PURE__ */ new Set();
+  const addIgnored = (label) => {
+    if (!ignoredSet.has(label)) {
+      ignoredSet.add(label);
+      ignored.push(label);
+    }
+  };
+  const sizedInclude = [];
+  for (const item of rawInclude) {
+    if (!item.quoted && item.term.length < 2) {
+      addIgnored(item.term);
+    } else {
+      sizedInclude.push(item);
+    }
+  }
+  const hasNonStopInclude = sizedInclude.some(
+    (item) => item.quoted || !STOP_WORDS.has(item.term)
+  );
+  const filteredInclude = [];
+  for (const item of sizedInclude) {
+    if (hasNonStopInclude && !item.quoted && STOP_WORDS.has(item.term)) {
+      addIgnored(item.term);
+    } else {
+      filteredInclude.push(item.term);
+    }
+  }
+  const include = filteredInclude.slice(0, MAX_INCLUDE_TERMS);
+  for (const extra of filteredInclude.slice(MAX_INCLUDE_TERMS)) {
+    addIgnored(extra);
+  }
+  const filteredExclude = [];
+  for (const item of rawExclude) {
+    if (!item.quoted && (item.term.length < 2 || STOP_WORDS.has(item.term))) {
+      addIgnored(`-${item.term}`);
+    } else {
+      filteredExclude.push(item.term);
+    }
+  }
+  const exclude = filteredExclude.slice(0, MAX_EXCLUDE_TERMS);
+  for (const extra of filteredExclude.slice(MAX_EXCLUDE_TERMS)) {
+    addIgnored(`-${extra}`);
+  }
+  return { include, exclude, ignored };
+}
+
+// src/view.js
+function highlightSegments(text, terms) {
+  const source = String(text ?? "");
+  if (!source) return [];
+  const needles = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const raw of terms || []) {
+    if (typeof raw !== "string") continue;
+    const lower = raw.toLowerCase();
+    if (!lower || seen.has(lower)) continue;
+    seen.add(lower);
+    needles.push(lower);
+  }
+  if (needles.length === 0) return [{ text: source, match: false }];
+  const lowerSource = source.toLowerCase();
+  const ranges = [];
+  for (const needle of needles) {
+    let from = 0;
+    while (from <= lowerSource.length - needle.length) {
+      const idx = lowerSource.indexOf(needle, from);
+      if (idx === -1) break;
+      ranges.push([idx, idx + needle.length]);
+      from = idx + 1;
+    }
+  }
+  if (ranges.length === 0) return [{ text: source, match: false }];
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged = [ranges[0]];
+  for (let i = 1; i < ranges.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const curr = ranges[i];
+    if (curr[0] <= prev[1]) {
+      if (curr[1] > prev[1]) prev[1] = curr[1];
+    } else {
+      merged.push(curr);
+    }
+  }
+  const segments = [];
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    if (start > cursor) {
+      segments.push({ text: source.slice(cursor, start), match: false });
+    }
+    segments.push({ text: source.slice(start, end), match: true });
+    cursor = end;
+  }
+  if (cursor < source.length) {
+    segments.push({ text: source.slice(cursor), match: false });
+  }
+  return segments;
+}
+function normalizeLine(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+function snippetWindow(text, terms, maxLen = 140) {
+  const flat = normalizeLine(text);
+  if (maxLen <= 0) return "";
+  if (flat.length <= maxLen) return flat;
+  if (maxLen === 1) return "…";
+  const lower = flat.toLowerCase();
+  let firstMatch = -1;
+  let firstMatchLen = 0;
+  for (const raw of terms || []) {
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const idx = lower.indexOf(raw.toLowerCase());
+    if (idx !== -1 && (firstMatch === -1 || idx < firstMatch)) {
+      firstMatch = idx;
+      firstMatchLen = raw.length;
+    }
+  }
+  if (firstMatch === -1 || firstMatch + firstMatchLen <= maxLen - 1) {
+    return `${flat.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+  const leadContext = Math.floor((maxLen - 2) * 0.3);
+  let start = Math.max(0, firstMatch - leadContext);
+  let budget = maxLen - (start > 0 ? 1 : 0);
+  let end = start + budget;
+  if (end < flat.length) {
+    budget -= 1;
+    end = start + budget;
+  } else {
+    end = flat.length;
+    start = Math.max(0, end - (maxLen - 1));
+  }
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < flat.length ? "…" : "";
+  const slice = flat.slice(start, end);
+  return `${prefix}${slice}${suffix}`;
+}
+function buildPath(id, parentOf, nodeById) {
+  const chain = [];
+  const seen = /* @__PURE__ */ new Set([id]);
+  let current = parentOf(id);
+  while (current !== void 0 && !seen.has(current)) {
+    seen.add(current);
+    const node = nodeById.get(current);
+    if (node) {
+      chain.push({ uid: node.uid, text: node.text });
+    }
+    current = parentOf(current);
+  }
+  chain.reverse();
+  return chain;
+}
+function clipSegment(text, maxChars) {
+  const flat = normalizeLine(text);
+  if (flat.length <= maxChars) return flat;
+  if (maxChars <= 1) return "…";
+  return `${flat.slice(0, maxChars - 1).trimEnd()}…`;
+}
+function truncatePath(path, maxChars = 76) {
+  if (!path || path.length === 0) return "";
+  const sep = " › ";
+  const rawParts = path.map((item) => normalizeLine(typeof item === "string" ? item : item?.text));
+  if (rawParts.length === 1) {
+    return clipSegment(rawParts[0], maxChars);
+  }
+  const full = rawParts.join(sep);
+  if (full.length <= maxChars && rawParts.length <= 4) {
+    return full;
+  }
+  const first = rawParts[0];
+  const last = rawParts[rawParts.length - 1];
+  if (rawParts.length > 2) {
+    const middleTemplate = `${first}${sep}…${sep}${last}`;
+    if (middleTemplate.length <= maxChars) return middleTemplate;
+    const overhead = sep.length * 2 + 1;
+    const available2 = Math.max(4, maxChars - overhead);
+    const firstCap2 = Math.max(2, Math.floor(available2 * 0.45));
+    const lastCap2 = Math.max(2, available2 - firstCap2);
+    return `${clipSegment(first, firstCap2)}${sep}…${sep}${clipSegment(last, lastCap2)}`;
+  }
+  const available = Math.max(4, maxChars - sep.length);
+  const firstCap = Math.max(2, Math.floor(available * 0.45));
+  const lastCap = Math.max(2, available - firstCap);
+  return `${clipSegment(first, firstCap)}${sep}${clipSegment(last, lastCap)}`;
+}
+function mergeEvidence(rankedResult, terms, nodeById) {
+  const byHitId = /* @__PURE__ */ new Map();
+  const { marks, evidence } = rankedResult;
+  for (let i = 0; i < terms.length; i += 1) {
+    const mark = marks[i];
+    if (mark === 0) continue;
+    const hitId = evidence[i];
+    const existing = byHitId.get(hitId);
+    if (existing) {
+      existing.terms.push(terms[i]);
+      if (mark < existing.mark) existing.mark = mark;
+    } else {
+      const node = nodeById.get(hitId);
+      if (!node) continue;
+      byHitId.set(hitId, {
+        uid: node.uid,
+        text: node.text,
+        mark,
+        terms: [terms[i]],
+        firstIndex: i
+      });
+    }
+  }
+  const merged = [...byHitId.values()];
+  merged.sort((a, b) => a.mark - b.mark || a.firstIndex - b.firstIndex);
+  return merged.map(({ uid, text, mark, terms: matchedTerms }) => ({
+    uid,
+    text,
+    mark,
+    terms: matchedTerms
+  }));
+}
+
+// src/search.js
+var DEFAULT_INDEX_TTL_MS = 6e4;
+var DEFAULT_TERM_TTL_MS = 3e4;
+var DEFAULT_PAGE_SIZE = 50;
+function defaultYield() {
+  return new Promise((resolve) => {
+    globalThis.setTimeout(resolve, 0);
+  });
+}
+function collectIdsForSlice(slice, parents) {
+  const ids = /* @__PURE__ */ new Set();
+  for (const item of slice) {
+    ids.add(item.id);
+    for (let i = 0; i < item.evidence.length; i += 1) {
+      if (item.marks[i] > 0) ids.add(item.evidence[i]);
+    }
+    const seen = /* @__PURE__ */ new Set([item.id]);
+    let parent = parents.get(item.id);
+    while (parent !== void 0 && !seen.has(parent)) {
+      seen.add(parent);
+      ids.add(parent);
+      parent = parents.get(parent);
+    }
+  }
+  return [...ids];
+}
+function buildViewModels(slice, terms, parents, nodeById) {
+  const parentOf = (id) => parents.get(id);
+  const models = [];
+  for (const item of slice) {
+    const node = nodeById.get(item.id);
+    if (!node) continue;
+    const path = buildPath(item.id, parentOf, nodeById);
+    const evidence = mergeEvidence(item, terms, nodeById);
+    models.push({
+      uid: node.uid,
+      isPage: Boolean(node.isPage),
+      pageTitle: node.pageTitle || (path[0]?.text ?? ""),
+      pageUid: node.pageUid || (path[0]?.uid ?? ""),
+      text: node.text,
+      path,
+      points: item.points,
+      marks: item.marks,
+      evidence
+    });
+  }
+  return models;
+}
+function createSearchSession({
+  adapter,
+  now = () => Date.now(),
+  yieldTurn = defaultYield,
+  indexTtlMs = DEFAULT_INDEX_TTL_MS,
+  termTtlMs = DEFAULT_TERM_TTL_MS,
+  pageSize = DEFAULT_PAGE_SIZE
+}) {
+  if (!adapter) throw new TypeError("A search data adapter is required");
+  let indexCache = null;
+  const termCache = /* @__PURE__ */ new Map();
+  let activeRunId = 0;
+  async function loadIndex(forceRebuild) {
+    if (!forceRebuild && indexCache && now() - indexCache.builtAt < indexTtlMs) {
+      return { index: indexCache, rebuilt: false };
+    }
+    const built = await adapter.buildIndex();
+    indexCache = {
+      parents: built.parents,
+      codeBlocks: built.codeBlocks,
+      builtAt: now()
+    };
+    return { index: indexCache, rebuilt: true };
+  }
+  async function scanWithCache(term, isCancelled) {
+    const cached = termCache.get(term);
+    if (cached && now() - cached.fetchedAt < termTtlMs) {
+      return cached;
+    }
+    const scanned = await adapter.scanTerm(term);
+    if (isCancelled()) return null;
+    const entry = {
+      blocks: scanned.blocks || [],
+      pages: scanned.pages || [],
+      fetchedAt: now()
+    };
+    termCache.set(term, entry);
+    await yieldTurn();
+    return entry;
+  }
+  function hasMissingParent(scans, parents) {
+    for (const scan of scans) {
+      for (let i = 0; i < scan.blocks.length; i += 1) {
+        if (!parents.has(scan.blocks[i])) return true;
+      }
+    }
+    return false;
+  }
+  return {
+    cancel() {
+      activeRunId += 1;
+    },
+    clearTermCache() {
+      termCache.clear();
+    },
+    clearAllCaches() {
+      activeRunId += 1;
+      termCache.clear();
+      indexCache = null;
+    },
+    async search(queryText, options = {}) {
+      const {
+        maxLevels = 4,
+        searchCode = false,
+        limit = pageSize,
+        standalone = false,
+        isCancelled: externalCancelled = null
+      } = options;
+      let myRunId = null;
+      if (!standalone) {
+        activeRunId += 1;
+        myRunId = activeRunId;
+      }
+      const isCancelled = () => myRunId !== null && myRunId !== activeRunId || typeof externalCancelled === "function" && Boolean(externalCancelled());
+      const parsed = parseQuery(queryText);
+      if (parsed.include.length === 0) {
+        return {
+          cancelled: false,
+          query: parsed,
+          levels: maxLevels,
+          total: 0,
+          missing: [],
+          missingTerms: [],
+          results: [],
+          hasMore: false,
+          loadMore: async () => ({ cancelled: false, results: [], hasMore: false })
+        };
+      }
+      let rebuiltOnce = false;
+      let index;
+      let includeScans;
+      let excludeScans;
+      while (true) {
+        const loaded = await loadIndex(rebuiltOnce);
+        index = loaded.index;
+        if (isCancelled()) return { cancelled: true };
+        if (loaded.rebuilt) {
+          await yieldTurn();
+          if (isCancelled()) return { cancelled: true };
+        }
+        includeScans = [];
+        for (const term of parsed.include) {
+          const scan = await scanWithCache(term, isCancelled);
+          if (isCancelled() || !scan) return { cancelled: true };
+          includeScans.push(scan);
+        }
+        excludeScans = [];
+        for (const term of parsed.exclude) {
+          const scan = await scanWithCache(term, isCancelled);
+          if (isCancelled() || !scan) return { cancelled: true };
+          excludeScans.push(scan);
+        }
+        const allScans = [...includeScans, ...excludeScans];
+        if (!rebuiltOnce && hasMissingParent(allScans, index.parents)) {
+          rebuiltOnce = true;
+          termCache.clear();
+          await yieldTurn();
+          if (isCancelled()) return { cancelled: true };
+          continue;
+        }
+        break;
+      }
+      const parentOf = (id) => index.parents.get(id);
+      const includeHits = includeScans.map((s) => [...s.blocks, ...s.pages]);
+      const excludeHits = excludeScans.map((s) => [...s.blocks, ...s.pages]);
+      const skip = searchCode ? null : index.codeBlocks;
+      const ranked = rank({
+        includeHits,
+        excludeHits,
+        parentOf,
+        maxLevels,
+        skip
+      });
+      const firstCount = Math.min(limit, ranked.results.length);
+      const firstSlice = ranked.results.slice(0, firstCount);
+      let firstModels = [];
+      if (firstSlice.length > 0) {
+        const idsToPull = collectIdsForSlice(firstSlice, index.parents);
+        const nodeById = await adapter.pullNodes(idsToPull);
+        if (isCancelled()) return { cancelled: true };
+        firstModels = buildViewModels(firstSlice, parsed.include, index.parents, nodeById);
+      }
+      let cursor = firstCount;
+      const parentsSnapshot = index.parents;
+      const loadMore = async (count = pageSize) => {
+        if (isCancelled()) return { cancelled: true, results: [], hasMore: false };
+        if (cursor >= ranked.results.length) {
+          return { cancelled: false, results: [], hasMore: false };
+        }
+        const nextEnd = Math.min(ranked.results.length, cursor + count);
+        const slice = ranked.results.slice(cursor, nextEnd);
+        const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
+        const nodeById = await adapter.pullNodes(idsToPull);
+        if (isCancelled()) return { cancelled: true, results: [], hasMore: false };
+        cursor = nextEnd;
+        return {
+          cancelled: false,
+          results: buildViewModels(slice, parsed.include, parentsSnapshot, nodeById),
+          hasMore: cursor < ranked.results.length
+        };
+      };
+      return {
+        cancelled: false,
+        query: parsed,
+        levels: maxLevels,
+        total: ranked.total,
+        missing: ranked.missing,
+        missingTerms: ranked.missing.map((i) => parsed.include[i]),
+        results: firstModels,
+        hasMore: cursor < ranked.results.length,
+        loadMore
+      };
+    }
+  };
+}
+
 // src/settings.js
 var SETTING_IDS = Object.freeze({
-  includeTimestamp: "include-timestamp"
+  levels: "levels",
+  searchCode: "search-code",
+  preview: "preview"
 });
+var SETTING_DEFAULTS = Object.freeze({
+  levels: 4,
+  searchCode: false,
+  preview: true
+});
+var LEVEL_MIN = 2;
+var LEVEL_MAX = 8;
+var LEVEL_ITEMS = Object.freeze(["2", "3", "4", "5", "6", "7", "8"]);
+function parseLevels(raw, fallback = SETTING_DEFAULTS.levels) {
+  if (raw == null || raw === "") return fallback;
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(LEVEL_MAX, Math.max(LEVEL_MIN, parsed));
+}
+function readSettings(extensionAPI) {
+  const get = (id) => extensionAPI?.settings?.get?.(id) ?? null;
+  const rawLevels = get(SETTING_IDS.levels);
+  const rawSearchCode = get(SETTING_IDS.searchCode);
+  const rawPreview = get(SETTING_IDS.preview);
+  return {
+    levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
+    searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
+    preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview)
+  };
+}
 async function initializeSettings(extensionAPI) {
-  if (extensionAPI.settings.canSet !== false && extensionAPI.settings.get(SETTING_IDS.includeTimestamp) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.includeTimestamp, true);
+  if (extensionAPI.settings.canSet === false) return;
+  if (extensionAPI.settings.get(SETTING_IDS.levels) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.levels, String(SETTING_DEFAULTS.levels));
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchCode) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchCode, SETTING_DEFAULTS.searchCode);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.preview) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.preview, SETTING_DEFAULTS.preview);
   }
 }
 function createSettingsPanel() {
@@ -99,30 +939,670 @@ function createSettingsPanel() {
     tabTitle: "Strata",
     settings: [
       {
-        id: SETTING_IDS.includeTimestamp,
-        name: "Include timestamp",
-        description: "Include the current time in the console greeting.",
+        id: SETTING_IDS.levels,
+        name: "Levels",
+        description: "Maximum depth below a result where search terms can meet (2 to 8).",
         action: {
-          type: "switch",
-          onChange: (event) => {
-            console.info("[strata] Include timestamp:", event.target.checked);
-          }
+          type: "select",
+          items: [...LEVEL_ITEMS]
+        }
+      },
+      {
+        id: SETTING_IDS.searchCode,
+        name: "Search code blocks",
+        description: "Include fenced code blocks in search results.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.preview,
+        name: "Preview",
+        description: "Show a read-only preview of the selected result.",
+        action: {
+          type: "switch"
         }
       }
     ]
   };
 }
 
-// src/feature.js
-function greeting(extensionAPI, now = /* @__PURE__ */ new Date()) {
-  const suffix = extensionAPI.settings.get(SETTING_IDS.includeTimestamp) ? ` at ${now.toLocaleTimeString()}` : "";
-  return `Hello from Strata${suffix}!`;
+// src/preview.js
+var PREVIEW_DELAY_MS = 150;
+function clearChildren(el) {
+  if (!el) return;
+  if (typeof el.replaceChildren === "function") {
+    el.replaceChildren();
+    return;
+  }
+  while (el.firstChild) el.firstChild.remove();
 }
-async function installExampleFeature({ extensionAPI, lifecycle }) {
-  await lifecycle.command(extensionAPI.ui.commandPalette, {
-    label: "Strata: Say hello",
-    callback: () => console.info(greeting(extensionAPI))
+function createPreviewController({ roamApi, mountEl, delayMs = PREVIEW_DELAY_MS }) {
+  let timerId = null;
+  let mountedUid = null;
+  let pendingUid = null;
+  let generation = 0;
+  let destroyed = false;
+  if (mountEl) {
+    mountEl.inert = true;
+    mountEl.setAttribute?.("inert", "");
+  }
+  function unmountCurrent() {
+    if (mountedUid !== null && mountEl) {
+      mountedUid = null;
+      try {
+        const res = roamApi?.ui?.components?.unmountNode?.({ el: mountEl });
+        if (res && typeof res.catch === "function") res.catch(() => {
+        });
+      } catch {
+      }
+    }
+    clearChildren(mountEl);
+  }
+  function cancelTimer() {
+    if (timerId !== null) {
+      globalThis.clearTimeout(timerId);
+      timerId = null;
+    }
+    pendingUid = null;
+  }
+  function clear() {
+    generation += 1;
+    cancelTimer();
+    unmountCurrent();
+  }
+  function show(result) {
+    if (destroyed || !mountEl) return;
+    if (!result || !result.uid) {
+      clear();
+      return;
+    }
+    if (result.uid === mountedUid && timerId === null) return;
+    if (result.uid === pendingUid) return;
+    cancelTimer();
+    pendingUid = result.uid;
+    const myGen = ++generation;
+    timerId = globalThis.setTimeout(() => {
+      timerId = null;
+      pendingUid = null;
+      if (destroyed || myGen !== generation) return;
+      unmountCurrent();
+      const components = roamApi?.ui?.components;
+      if (!components) return;
+      mountedUid = result.uid;
+      try {
+        const renderPromise = result.isPage ? components.renderPage({ uid: result.uid, el: mountEl, "hide-mentions?": true }) : components.renderBlock({
+          uid: result.uid,
+          el: mountEl,
+          "open?": true,
+          "zoom-path?": true
+        });
+        if (renderPromise && typeof renderPromise.then === "function") {
+          renderPromise.then(() => {
+            if (destroyed || myGen !== generation) {
+              try {
+                roamApi?.ui?.components?.unmountNode?.({ el: mountEl });
+              } catch {
+              }
+              if (destroyed) clearChildren(mountEl);
+            }
+          }).catch(() => {
+          });
+        }
+      } catch {
+        mountedUid = null;
+      }
+    }, delayMs);
+  }
+  function destroy() {
+    destroyed = true;
+    clear();
+  }
+  return { show, clear, destroy };
+}
+
+// src/ui.js
+var DEBOUNCE_MS = 200;
+var PAGE_JUMP = 8;
+var MAX_EVIDENCE_LINES = 3;
+var PLACEHOLDER = "Words in a block or in the blocks under it";
+var HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref';
+function isTransparent(color) {
+  return !color || color === "transparent" || color === "rgba(0, 0, 0, 0)";
+}
+function sampleHostColors(doc, win) {
+  let bg = "";
+  let fg = "";
+  try {
+    const bodyStyle = win.getComputedStyle(doc.body);
+    bg = bodyStyle.backgroundColor;
+    fg = bodyStyle.color;
+    if (isTransparent(bg) && doc.documentElement) {
+      bg = win.getComputedStyle(doc.documentElement).backgroundColor;
+    }
+  } catch {
+  }
+  return {
+    bg: isTransparent(bg) ? "#ffffff" : bg,
+    fg: isTransparent(fg) ? "#182026" : fg
+  };
+}
+function appendHighlighted(doc, container, text, terms) {
+  const segments = highlightSegments(text, terms);
+  for (const seg of segments) {
+    if (seg.match) {
+      const mark = doc.createElement("mark");
+      mark.className = "strata-mark";
+      mark.textContent = seg.text;
+      container.append(mark);
+    } else {
+      container.append(doc.createTextNode(seg.text));
+    }
+  }
+}
+async function copyText(doc, win, text) {
+  if (win?.navigator?.clipboard?.writeText) {
+    try {
+      await win.navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+    }
+  }
+  try {
+    const area = doc.createElement("textarea");
+    area.value = text;
+    area.className = "strata-clipboard";
+    doc.body.append(area);
+    area.select();
+    const ok = typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+function openTarget(roamApi, target, sidebar) {
+  if (!roamApi?.ui || !target?.uid) return;
+  if (sidebar) {
+    const type = target.isPage ? "outline" : "block";
+    Promise.resolve(
+      roamApi.ui.rightSidebar?.addWindow?.({
+        window: { type, "block-uid": target.uid }
+      })
+    ).catch(() => {
+    });
+    return;
+  }
+  if (target.isPage) {
+    Promise.resolve(
+      roamApi.ui.mainWindow?.openPage?.({ page: { uid: target.uid } })
+    ).catch(() => {
+    });
+  } else {
+    Promise.resolve(
+      roamApi.ui.mainWindow?.openBlock?.({ block: { uid: target.uid } })
+    ).catch(() => {
+    });
+  }
+}
+function createSearchWindow({
+  doc = globalThis.document,
+  win = globalThis.window,
+  roamApi,
+  searchSession,
+  getSettings,
+  onClose
+}) {
+  const settings = getSettings();
+  const dialog = doc.createElement("dialog");
+  dialog.className = "strata-root";
+  dialog.setAttribute("aria-label", "Strata search");
+  const { bg, fg } = sampleHostColors(doc, win);
+  dialog.style.setProperty("--strata-bg", bg);
+  dialog.style.setProperty("--strata-fg", fg);
+  const shell = doc.createElement("div");
+  shell.className = "strata-shell";
+  const header = doc.createElement("div");
+  header.className = "strata-header";
+  const input = doc.createElement("input");
+  input.type = "search";
+  input.className = "strata-input";
+  input.placeholder = PLACEHOLDER;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  const statusEl = doc.createElement("div");
+  statusEl.className = "strata-status";
+  statusEl.textContent = HINT_TEXT;
+  header.append(input, statusEl);
+  const body = doc.createElement("div");
+  body.className = settings.preview ? "strata-body" : "strata-body-no-preview";
+  const listEl = doc.createElement("div");
+  listEl.className = "strata-list";
+  listEl.setAttribute("role", "listbox");
+  const previewWrap = doc.createElement("div");
+  previewWrap.className = settings.preview ? "strata-preview" : "strata-preview-hidden";
+  const previewMount = doc.createElement("div");
+  previewMount.className = "strata-preview-mount";
+  previewMount.inert = true;
+  previewMount.setAttribute("inert", "");
+  previewWrap.append(previewMount);
+  body.append(listEl, previewWrap);
+  shell.append(header, body);
+  dialog.append(shell);
+  const preview = settings.preview ? createPreviewController({ roamApi, mountEl: previewMount }) : null;
+  let closed = false;
+  let debounceTimer = null;
+  let copyTimer = null;
+  let inFlight = false;
+  let results = [];
+  let rowElements = [];
+  let activeTerms = [];
+  let hasMore = false;
+  let loadMoreFn = null;
+  let moreRowEl = null;
+  let selectedIndex = -1;
+  let lastStatusText = HINT_TEXT;
+  function clearDebounce() {
+    if (debounceTimer !== null) {
+      globalThis.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+  function clearCopyTimer() {
+    if (copyTimer !== null) {
+      globalThis.clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  }
+  function setStatus(text, isHint = false) {
+    clearCopyTimer();
+    lastStatusText = text;
+    statusEl.className = isHint ? "strata-hint" : "strata-status";
+    statusEl.textContent = text;
+  }
+  function flashCopied() {
+    clearCopyTimer();
+    statusEl.className = "strata-status";
+    statusEl.textContent = "Copied";
+    copyTimer = globalThis.setTimeout(() => {
+      copyTimer = null;
+      if (!closed) statusEl.textContent = lastStatusText;
+    }, 1500);
+  }
+  function totalSelectableRows() {
+    return results.length + (hasMore ? 1 : 0);
+  }
+  function updateSelection(nextIndex, { scroll = false } = {}) {
+    const count = totalSelectableRows();
+    if (count === 0) {
+      selectedIndex = -1;
+      preview?.clear();
+      return;
+    }
+    const clamped = Math.max(0, Math.min(count - 1, nextIndex));
+    if (clamped === selectedIndex) return;
+    if (selectedIndex >= 0) {
+      const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
+      if (prevEl) {
+        prevEl.classList.remove("strata-row-selected");
+        prevEl.setAttribute("aria-selected", "false");
+      }
+    }
+    selectedIndex = clamped;
+    const nextEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
+    if (nextEl) {
+      nextEl.classList.add("strata-row-selected");
+      nextEl.setAttribute("aria-selected", "true");
+      if (scroll && typeof nextEl.scrollIntoView === "function") {
+        nextEl.scrollIntoView({ block: "nearest" });
+      }
+    }
+    if (selectedIndex < results.length) {
+      preview?.show(results[selectedIndex]);
+    } else {
+      preview?.clear();
+    }
+  }
+  function createRowElement(result, index) {
+    const row = doc.createElement("div");
+    row.className = "strata-row";
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+    if (result.path && result.path.length > 0) {
+      const pathEl = doc.createElement("div");
+      pathEl.className = "strata-path";
+      pathEl.textContent = truncatePath(result.path);
+      row.append(pathEl);
+    }
+    const lineEl = doc.createElement("div");
+    lineEl.className = "strata-line";
+    const snippet = snippetWindow(result.text, activeTerms, 140);
+    appendHighlighted(doc, lineEl, snippet, activeTerms);
+    row.append(lineEl);
+    if (result.evidence && result.evidence.length > 0) {
+      const shown = result.evidence.slice(0, MAX_EVIDENCE_LINES);
+      for (const ev of shown) {
+        const depth = Math.min(4, Math.max(1, ev.mark));
+        const evEl = doc.createElement("div");
+        evEl.className = `strata-evidence strata-evidence-d${depth}`;
+        const arrow = doc.createElement("span");
+        arrow.className = "strata-evidence-arrow";
+        arrow.textContent = "↳";
+        const evText = doc.createElement("span");
+        evText.className = "strata-evidence-text";
+        const evSnippet = snippetWindow(ev.text, ev.terms, 120);
+        appendHighlighted(doc, evText, evSnippet, ev.terms);
+        evEl.append(arrow, evText);
+        evEl.addEventListener("click", (event) => {
+          event.stopPropagation();
+          openTarget(roamApi, { uid: ev.uid, isPage: false }, event.shiftKey);
+          close();
+        });
+        row.append(evEl);
+      }
+      if (result.evidence.length > MAX_EVIDENCE_LINES) {
+        const more = doc.createElement("div");
+        more.className = "strata-evidence-more";
+        more.textContent = `+${result.evidence.length - MAX_EVIDENCE_LINES} more`;
+        row.append(more);
+      }
+    }
+    row.addEventListener("mouseenter", () => {
+      updateSelection(index, { scroll: false });
+    });
+    row.addEventListener("click", (event) => {
+      openTarget(roamApi, result, event.shiftKey);
+      close();
+    });
+    return row;
+  }
+  function renderMoreRow() {
+    if (moreRowEl) {
+      moreRowEl.remove();
+      moreRowEl = null;
+    }
+    if (!hasMore) return;
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "strata-more-row";
+    btn.textContent = "Show 50 more";
+    btn.addEventListener("mouseenter", () => {
+      updateSelection(results.length, { scroll: false });
+    });
+    btn.addEventListener("click", () => {
+      void handleLoadMore();
+    });
+    moreRowEl = btn;
+    listEl.append(btn);
+  }
+  async function handleLoadMore() {
+    if (!loadMoreFn || !hasMore || closed) return;
+    const prevCount = results.length;
+    const wasOnMore = selectedIndex === prevCount;
+    const next = await loadMoreFn();
+    if (closed || next.cancelled) return;
+    if (moreRowEl) {
+      moreRowEl.remove();
+      moreRowEl = null;
+    }
+    const fragment = doc.createDocumentFragment();
+    for (const item of next.results) {
+      const idx = results.length;
+      results.push(item);
+      const rowEl = createRowElement(item, idx);
+      rowElements.push(rowEl);
+      fragment.append(rowEl);
+    }
+    listEl.append(fragment);
+    hasMore = next.hasMore;
+    renderMoreRow();
+    if (wasOnMore && next.results.length > 0) {
+      selectedIndex = -1;
+      updateSelection(prevCount, { scroll: true });
+    }
+  }
+  function renderEmptyMessage(message) {
+    listEl.replaceChildren();
+    rowElements = [];
+    moreRowEl = null;
+    selectedIndex = -1;
+    preview?.clear();
+    if (message) {
+      const emptyEl = doc.createElement("div");
+      emptyEl.className = "strata-empty";
+      emptyEl.textContent = message;
+      listEl.append(emptyEl);
+    }
+  }
+  function renderResults(response) {
+    results = [...response.results];
+    activeTerms = response.query.include;
+    hasMore = response.hasMore;
+    loadMoreFn = response.loadMore;
+    const ignoredSuffix = response.query.ignored.length > 0 ? `ignored: ${response.query.ignored.join(", ")}` : "";
+    if (response.query.include.length === 0) {
+      setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
+      renderEmptyMessage("");
+      return;
+    }
+    if (response.total === 0) {
+      const reason = response.missingTerms.length > 0 ? `No block or page has "${response.missingTerms[0]}".` : `These words never meet within ${response.levels} levels.`;
+      setStatus(ignoredSuffix ? `0 results · ${ignoredSuffix}` : "0 results");
+      renderEmptyMessage(reason);
+      return;
+    }
+    const countText = `${response.total} ${response.total === 1 ? "result" : "results"}`;
+    setStatus(ignoredSuffix ? `${countText} · ${ignoredSuffix}` : countText);
+    listEl.replaceChildren();
+    rowElements = [];
+    moreRowEl = null;
+    selectedIndex = -1;
+    const fragment = doc.createDocumentFragment();
+    for (let i = 0; i < results.length; i += 1) {
+      const rowEl = createRowElement(results[i], i);
+      rowElements.push(rowEl);
+      fragment.append(rowEl);
+    }
+    listEl.append(fragment);
+    renderMoreRow();
+    updateSelection(0, { scroll: false });
+  }
+  async function runSearch(queryText) {
+    clearDebounce();
+    const trimmed = queryText.trim();
+    if (!trimmed) {
+      searchSession.cancel();
+      inFlight = false;
+      results = [];
+      hasMore = false;
+      loadMoreFn = null;
+      setStatus(HINT_TEXT, true);
+      renderEmptyMessage("");
+      return;
+    }
+    inFlight = true;
+    const currentSettings = getSettings();
+    try {
+      const response = await searchSession.search(queryText, {
+        maxLevels: currentSettings.levels,
+        searchCode: currentSettings.searchCode
+      });
+      if (closed || response.cancelled) return;
+      inFlight = false;
+      renderResults(response);
+    } catch (error) {
+      if (closed) return;
+      inFlight = false;
+      setStatus("Search failed");
+      renderEmptyMessage(String(error?.message || error));
+    }
+  }
+  function scheduleSearch() {
+    clearDebounce();
+    const text = input.value;
+    if (!text.trim()) {
+      void runSearch("");
+      return;
+    }
+    debounceTimer = globalThis.setTimeout(() => {
+      debounceTimer = null;
+      void runSearch(input.value);
+    }, DEBOUNCE_MS);
+  }
+  function handleKeydown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      updateSelection(selectedIndex + 1, { scroll: true });
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      updateSelection(selectedIndex - 1, { scroll: true });
+      return;
+    }
+    if (event.key === "PageDown") {
+      event.preventDefault();
+      updateSelection(selectedIndex + PAGE_JUMP, { scroll: true });
+      return;
+    }
+    if (event.key === "PageUp") {
+      event.preventDefault();
+      updateSelection(selectedIndex - PAGE_JUMP, { scroll: true });
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (debounceTimer !== null) {
+        void runSearch(input.value);
+        return;
+      }
+      if (inFlight) return;
+      if (selectedIndex === results.length && hasMore) {
+        void handleLoadMore();
+        return;
+      }
+      const selected = results[selectedIndex];
+      if (!selected) return;
+      if (event.altKey) {
+        const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
+        void copyText(doc, win, ref).then((ok) => {
+          if (ok && !closed) flashCopied();
+        });
+        return;
+      }
+      openTarget(roamApi, selected, event.shiftKey);
+      close();
+    }
+  }
+  function cleanupAfterClose() {
+    if (closed) return;
+    closed = true;
+    clearDebounce();
+    clearCopyTimer();
+    searchSession.cancel();
+    searchSession.clearTermCache();
+    preview?.destroy();
+    dialog.remove();
+    onClose?.();
+  }
+  function close() {
+    if (closed) return;
+    if (dialog.open && typeof dialog.close === "function") {
+      dialog.close();
+    }
+    cleanupAfterClose();
+  }
+  input.addEventListener("input", scheduleSearch);
+  dialog.addEventListener("keydown", handleKeydown);
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) close();
   });
+  dialog.addEventListener("close", cleanupAfterClose);
+  doc.body.append(dialog);
+  if (typeof dialog.showModal === "function") {
+    dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  input.focus();
+  return {
+    dialog,
+    focus() {
+      if (!closed) {
+        input.focus();
+        input.select?.();
+      }
+    },
+    close
+  };
+}
+
+// src/feature.js
+var SEARCH_COMMAND_LABEL = "Strata: Search across blocks";
+async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = {}) {
+  let activeWindow = null;
+  let session = null;
+  function resolveRoamApi() {
+    return roamAlphaAPI ?? globalThis.window?.roamAlphaAPI ?? globalThis.roamAlphaAPI ?? null;
+  }
+  function getSession() {
+    if (session) return session;
+    const api = resolveRoamApi();
+    if (!api?.data) {
+      throw new Error("Roam data API is unavailable");
+    }
+    session = createSearchSession({
+      adapter: createRoamDataAdapter(api)
+    });
+    return session;
+  }
+  function closeWindow() {
+    if (!activeWindow) return;
+    const current = activeWindow;
+    activeWindow = null;
+    current.close();
+  }
+  function openWindow() {
+    if (activeWindow) {
+      activeWindow.focus();
+      return activeWindow;
+    }
+    const api = resolveRoamApi();
+    const searchSession = getSession();
+    activeWindow = createSearchWindow({
+      roamApi: api,
+      searchSession,
+      getSettings: () => readSettings(extensionAPI),
+      onClose: () => {
+        activeWindow = null;
+      }
+    });
+    return activeWindow;
+  }
+  await lifecycle.command(extensionAPI.ui.commandPalette, {
+    label: SEARCH_COMMAND_LABEL,
+    callback: () => {
+      openWindow();
+    }
+  });
+  lifecycle.add(() => {
+    closeWindow();
+    if (session) {
+      session.clearAllCaches();
+      session = null;
+    }
+  });
+  return {
+    openWindow,
+    closeWindow,
+    getSession,
+    getSettings: () => readSettings(extensionAPI)
+  };
 }
 
 // src/extension.js
@@ -135,7 +1615,7 @@ async function onload({ extensionAPI, extension }) {
   try {
     await initializeSettings(extensionAPI);
     await lifecycle.settingsPanel(extensionAPI, createSettingsPanel());
-    await installExampleFeature({ extensionAPI, lifecycle });
+    await installStrataFeature({ extensionAPI, lifecycle });
     console.info(`[strata] Loaded v${extension?.version || "development"}`);
   } catch (error) {
     if (activeLifecycle === lifecycle) activeLifecycle = null;

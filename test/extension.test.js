@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import extension from "../src/extension.js";
+import { createSettingsPanel, parseLevels, readSettings } from "../src/settings.js";
 
 function fakeExtensionApi() {
   const values = new Map();
@@ -38,10 +39,12 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
 
   assert.equal(api.calls.filter(([name]) => name === "command:add").length, 1);
   assert.equal(api.calls.filter(([name]) => name === "command:remove").length, 1);
-  assert.deepEqual(api.calls.slice(0, 3), [
-    ["setting:set", "include-timestamp", true],
+  assert.deepEqual(api.calls.slice(0, 5), [
+    ["setting:set", "levels", "4"],
+    ["setting:set", "search-code", false],
+    ["setting:set", "preview", true],
     ["panel:create", "Strata"],
-    ["command:add", "Strata: Say hello"],
+    ["command:add", "Strata: Search across blocks"],
   ]);
 });
 
@@ -56,4 +59,24 @@ test("a second load disposes the previous runtime before registering again", asy
   assert.equal(secondApi.calls.filter(([name]) => name === "command:add").length, 1);
   await cleanup();
 });
+
+test("settings fall back to defaults when unset and clamp levels to 2..8", () => {
+  const emptyApi = { settings: { get: () => null } };
+  assert.deepEqual(readSettings(emptyApi), {
+    levels: 4,
+    searchCode: false,
+    preview: true,
+  });
+
+  assert.equal(parseLevels("1"), 2);
+  assert.equal(parseLevels("6"), 6);
+  assert.equal(parseLevels("99"), 8);
+  assert.equal(parseLevels("bad"), 4);
+
+  const panel = createSettingsPanel();
+  assert.equal(panel.tabTitle, "Strata");
+  assert.deepEqual(panel.settings.map((s) => s.id), ["levels", "search-code", "preview"]);
+  assert.deepEqual(panel.settings[0].action.items, ["2", "3", "4", "5", "6", "7", "8"]);
+});
+
 

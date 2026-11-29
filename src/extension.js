@@ -1,5 +1,5 @@
 import { createLifecycle } from "./lifecycle.js";
-import { installExampleFeature } from "./feature.js";
+import { installStrataFeature } from "./feature.js";
 import { createSettingsPanel, initializeSettings } from "./settings.js";
 
 let activeLifecycle = null;
@@ -13,7 +13,7 @@ export async function onload({ extensionAPI, extension }) {
   try {
     await initializeSettings(extensionAPI);
     await lifecycle.settingsPanel(extensionAPI, createSettingsPanel());
-    await installExampleFeature({ extensionAPI, lifecycle });
+    await installStrataFeature({ extensionAPI, lifecycle });
     console.info(`[strata] Loaded v${extension?.version || "development"}`);
   } catch (error) {
     if (activeLifecycle === lifecycle) activeLifecycle = null;
