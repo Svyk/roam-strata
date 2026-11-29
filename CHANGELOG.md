@@ -4,6 +4,23 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- Per-word highlight colors (up to 8 words) in result rows, evidence lines, the status-line legend, and the preview pane.
+- Preview highlighting through the CSS Custom Highlight API (`CSS.highlights`), with automatic updates on DOM changes and full cleanup on unmount and close.
+- Finding counter (`2 / 7`), automatic scroll to the first finding, and `Alt+ArrowDown` / `Alt+ArrowUp` to jump between preview findings.
+- Extra evidence mounts below the preview (up to 2) when a search word is hidden inside a collapsed child or referenced block.
+- Block references counted as one level down during ranking, with `↗` on reference evidence lines and a `Follow block references` setting (default on).
+- Near misses for searches with 3 or more words when no block gathers them all, showing the closest blocks and which word each is missing.
+- `via_reference` on evidence entries and `closest` (when `total` is 0) in the `strata_search` AI tool output.
+
+### Changed
+
+- Result lines now use span marks (instead of `<mark>`), wrap up to two lines, and double their snippet character budget.
+- Ranking runs over the full block-reference graph without page pruning, including graph-aware hidden-result pruning.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

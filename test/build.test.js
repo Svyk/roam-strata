@@ -37,9 +37,10 @@ test("build emits deterministic, matching browser ESM artifacts with a default e
   assert.doesNotMatch(rootJs, /sourceMappingURL/);
   assert.doesNotMatch(rootJs, /^import\s/m);
   assert.match(rootJs, /export\s*\{[\s\S]*default/);
+  const pkg = JSON.parse(await readFile(resolve(rootPath, "package.json"), "utf8"));
   const rebuilt = await bundleEntry({
     rootDirectory: rootPath,
-    banner: "/* Strata v0.1.0 | MIT | generated; edit src/ */",
+    banner: `/* Strata v${pkg.version} | MIT | generated; edit src/ */`,
   });
   assert.equal(rebuilt, rootJs);
 
@@ -49,7 +50,6 @@ test("build emits deterministic, matching browser ESM artifacts with a default e
   assert.equal(typeof loaded.default.onunload, "function");
 
   // Built bundle carries package.json version in __ROAM_STRATA_VERSION even when extension.version is absent.
-  const pkg = JSON.parse(await readFile(resolve(rootPath, "package.json"), "utf8"));
   const previousWindow = globalThis.window;
   const fakeWindow = {};
   globalThis.window = fakeWindow;
