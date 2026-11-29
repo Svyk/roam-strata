@@ -492,3 +492,106 @@ test("near misses render the muted heading, · without word on path lines, and 0
 
   handle.close();
 });
+
+test("empty-input hint includes ⌥↓ next match and Alt+ArrowDown/Up jump preview findings without moving row selection", async () => {
+  const { doc, win } = createStubDom();
+  const highlights = new Map();
+  class StubHighlight {
+    constructor(...ranges) {
+      this.ranges = ranges;
+    }
+  }
+  win.CSS = { highlights };
+  win.Highlight = StubHighlight;
+  doc.createRange = () => ({
+    setStart() {},
+    setEnd() {},
+    getBoundingClientRect: () => ({ top: 100, height: 20 }),
+  });
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ el }) {
+          el.append({ nodeType: 3, data: "pepper and salt and pepper", textContent: "pepper and salt and pepper" });
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: { include: ["pepper", "salt"], exclude: [], ignored: [] },
+        levels: 4,
+        total: 2,
+        closest: false,
+        missing: [],
+        missingTerms: [],
+        results: [
+          makeItem("b1", "pepper and salt"),
+          makeItem("b2", "pepper two"),
+        ],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 2 }),
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi,
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: true, followRefs: true }),
+  });
+
+  const hintEl = findByClass(handle.dialog, "strata-hint")[0];
+  assert.ok(hintEl.textContent.includes("⌥↓ next match"));
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = "pepper salt";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+
+  const counterEl = findByClass(handle.dialog, "strata-preview-counter")[0];
+  assert.equal(counterEl.textContent, "1 / 3");
+
+  let preventedDown = false;
+  handle.dialog.dispatchEvent({
+    type: "keydown",
+    key: "ArrowDown",
+    altKey: true,
+    preventDefault() { preventedDown = true; },
+  });
+  assert.equal(preventedDown, true);
+  assert.equal(counterEl.textContent, "2 / 3");
+
+  // Row selection stayed on row 0
+  const rows = findByClass(handle.dialog, "strata-row");
+  assert.equal(rows[0].classList.contains("strata-row-selected"), true);
+  assert.equal(rows[1].classList.contains("strata-row-selected"), false);
+
+  let preventedUp = false;
+  handle.dialog.dispatchEvent({
+    type: "keydown",
+    key: "ArrowUp",
+    altKey: true,
+    preventDefault() { preventedUp = true; },
+  });
+  assert.equal(preventedUp, true);
+  assert.equal(counterEl.textContent, "1 / 3");
+
+  // Plain ArrowDown still moves row selection
+  handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  assert.equal(rows[1].classList.contains("strata-row-selected"), true);
+
+  handle.close();
+  assert.equal(highlights.size, 0);
+});

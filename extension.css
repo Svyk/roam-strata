@@ -21,6 +21,14 @@
   --strata-wash-5: color-mix(in srgb, var(--strata-t5) 42%, transparent);
   --strata-wash-6: color-mix(in srgb, var(--strata-t6) 42%, transparent);
   --strata-wash-7: color-mix(in srgb, var(--strata-t7) 42%, transparent);
+  --strata-cur-0: color-mix(in srgb, var(--strata-t0) 85%, transparent);
+  --strata-cur-1: color-mix(in srgb, var(--strata-t1) 85%, transparent);
+  --strata-cur-2: color-mix(in srgb, var(--strata-t2) 85%, transparent);
+  --strata-cur-3: color-mix(in srgb, var(--strata-t3) 85%, transparent);
+  --strata-cur-4: color-mix(in srgb, var(--strata-t4) 85%, transparent);
+  --strata-cur-5: color-mix(in srgb, var(--strata-t5) 85%, transparent);
+  --strata-cur-6: color-mix(in srgb, var(--strata-t6) 85%, transparent);
+  --strata-cur-7: color-mix(in srgb, var(--strata-t7) 85%, transparent);
   width: min(1100px, 94vw);
   height: min(720px, 86vh);
   max-width: none;
@@ -286,12 +294,84 @@
   padding: 12px 16px;
 }
 
+.strata-preview::highlight(strata-t0) {
+  background-color: var(--strata-wash-0);
+}
+
+.strata-preview::highlight(strata-t1) {
+  background-color: var(--strata-wash-1);
+}
+
+.strata-preview::highlight(strata-t2) {
+  background-color: var(--strata-wash-2);
+}
+
+.strata-preview::highlight(strata-t3) {
+  background-color: var(--strata-wash-3);
+}
+
+.strata-preview::highlight(strata-t4) {
+  background-color: var(--strata-wash-4);
+}
+
+.strata-preview::highlight(strata-t5) {
+  background-color: var(--strata-wash-5);
+}
+
+.strata-preview::highlight(strata-t6) {
+  background-color: var(--strata-wash-6);
+}
+
+.strata-preview::highlight(strata-t7) {
+  background-color: var(--strata-wash-7);
+}
+
+.strata-preview::highlight(strata-current) {
+  background-color: var(--strata-current-bg, var(--strata-cur-0));
+  text-decoration: underline;
+}
+
+.strata-preview-counter {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  float: right;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--strata-muted);
+  background: var(--strata-bg, #ffffff);
+  padding: 1px 6px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.strata-preview-counter-hidden {
+  display: none;
+}
+
 .strata-preview-hidden {
   display: none;
 }
 
 .strata-preview-mount {
   min-height: 100%;
+}
+
+.strata-preview-extra {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--strata-border);
+}
+
+.strata-preview-extra-label {
+  margin-bottom: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--strata-muted);
+}
+
+.strata-preview-extra-host {
+  min-height: 0;
 }
 
 .strata-clipboard {

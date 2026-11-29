@@ -64,6 +64,8 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
   const selectors = extractSelectors(css);
   assert.ok(selectors.length > 0, "expected at least one CSS rule");
 
+  const highlightRe = /^\.strata-[a-z0-9-]+::highlight\(strata-[a-z0-9-]+\)$/;
+
   for (const selector of selectors) {
     assert.ok(
       selector.startsWith(".strata-"),
@@ -77,7 +79,25 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
       !/[\s>+~]/.test(selector),
       `selector must be flat (no combinators): "${selector}"`,
     );
+    if (selector.includes("::highlight")) {
+      assert.match(
+        selector,
+        highlightRe,
+        `::highlight selector must target a single .strata- class and strata- highlight name: "${selector}"`,
+      );
+    }
   }
+
+  for (let i = 0; i < 8; i += 1) {
+    assert.ok(
+      selectors.includes(`.strata-preview::highlight(strata-t${i})`),
+      `expected .strata-preview::highlight(strata-t${i})`,
+    );
+  }
+  assert.ok(
+    selectors.includes(".strata-preview::highlight(strata-current)"),
+    "expected .strata-preview::highlight(strata-current)",
+  );
 
   const moreIdx = selectors.indexOf(".strata-more-row");
   const selectedIdx = selectors.indexOf(".strata-row-selected");

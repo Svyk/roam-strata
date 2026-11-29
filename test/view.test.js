@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   buildPath,
+  findTextMatches,
   highlightSegments,
   mergeEvidence,
   snippetWindow,
@@ -314,4 +315,43 @@ test("snippetWindow defaults to the doubled 280-character budget", () => {
   const snippet = snippetWindow(longHighlight, ["pepper"]);
   assert.ok(snippet.length > 140 && snippet.length <= 280, `expected 141..280, got ${snippet.length}`);
   assert.ok(snippet.includes("pepper"));
+});
+
+test("findTextMatches finds case-insensitive matches across nodes, applies cleaned fallback, and caps at 400 per term", () => {
+  const texts = [
+    "Salted Pepper Steak",
+    "Call init and __init__ here",
+    "Add salt  pepper or salt pepper",
+  ];
+  const matches = findTextMatches(texts, ["pepper", "salt", "__init__", "salt  pepper"]);
+  assert.deepEqual(matches, [
+    { node: 0, start: 0, end: 4, term: 1 },
+    { node: 0, start: 7, end: 13, term: 0 },
+    // Node 1 has raw "__init__", so raw wins on that node
+    { node: 1, start: 14, end: 22, term: 2 },
+    // Node 2 has raw "salt  pepper" (earlier start beats "salt" and "pepper"), then "salt" and "pepper"
+    { node: 2, start: 4, end: 16, term: 3 },
+    { node: 2, start: 20, end: 24, term: 1 },
+    { node: 2, start: 25, end: 31, term: 0 },
+  ]);
+
+  // Cleaned-term fallback when raw emphasis/spacing is stripped by Roam's renderer
+  const fallbackMatches = findTextMatches(
+    ["call init now", "season with salt pepper"],
+    ["__init__", "salt  pepper"],
+  );
+  assert.deepEqual(fallbackMatches, [
+    { node: 0, start: 5, end: 9, term: 0 },
+    { node: 1, start: 12, end: 23, term: 1 },
+  ]);
+
+  // 400 ranges per term cap (each term gets its own 400 cap)
+  const manyNodes = Array.from({ length: 450 }, () => "pepper and salt");
+  const capped = findTextMatches(manyNodes, ["pepper", "salt"]);
+  const term0 = capped.filter((m) => m.term === 0);
+  const term1 = capped.filter((m) => m.term === 1);
+  assert.equal(term0.length, 400);
+  assert.equal(term1.length, 400);
+  assert.equal(term0[399].node, 399);
+  assert.equal(term1[399].node, 399);
 });

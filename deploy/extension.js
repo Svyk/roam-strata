@@ -742,6 +742,55 @@ function highlightSegments(text, terms) {
   }
   return segments;
 }
+var MAX_PREVIEW_RANGES_PER_TERM = 400;
+function findTextMatches(texts, terms, maxPerTerm = MAX_PREVIEW_RANGES_PER_TERM) {
+  if (!Array.isArray(texts) || texts.length === 0) return [];
+  const rawTerms = terms || [];
+  const needles = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < rawTerms.length; i += 1) {
+    const raw = rawTerms[i];
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cleaned = cleanDisplayText(raw);
+    const fallback = cleaned.length > 0 && cleaned.toLowerCase() !== key ? cleaned : null;
+    needles.push({ raw, fallback, term: i });
+  }
+  if (needles.length === 0) return [];
+  const counts = /* @__PURE__ */ new Map();
+  const out = [];
+  for (let nodeIdx = 0; nodeIdx < texts.length; nodeIdx += 1) {
+    const source = String(texts[nodeIdx] ?? "");
+    if (!source) continue;
+    const nodeRanges = [];
+    for (let t = 0; t < needles.length; t += 1) {
+      const { raw, fallback, term } = needles[t];
+      if ((counts.get(term) || 0) >= maxPerTerm) continue;
+      let termRanges = findAllMatchRanges(source, raw);
+      if (termRanges.length === 0 && fallback) {
+        termRanges = findAllMatchRanges(source, fallback);
+      }
+      for (let r = 0; r < termRanges.length; r += 1) {
+        nodeRanges.push([termRanges[r][0], termRanges[r][1], term]);
+      }
+    }
+    if (nodeRanges.length === 0) continue;
+    nodeRanges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
+    let lastEnd = -1;
+    for (let r = 0; r < nodeRanges.length; r += 1) {
+      const [start, end, term] = nodeRanges[r];
+      if (start < lastEnd) continue;
+      const used = counts.get(term) || 0;
+      if (used >= maxPerTerm) continue;
+      counts.set(term, used + 1);
+      out.push({ node: nodeIdx, start, end, term });
+      lastEnd = end;
+    }
+  }
+  return out;
+}
 var SNIPPET_SEP = " … ";
 var SNAP_LIMIT = 12;
 function stripEmphasis(text) {
@@ -1407,6 +1456,7 @@ function createSearchSession({
 
 // src/preview.js
 var PREVIEW_DELAY_MS = 150;
+var MAX_EXTRA_MOUNTS = 2;
 function clearChildren(el) {
   if (!el) return;
   if (typeof el.replaceChildren === "function") {
@@ -1422,26 +1472,138 @@ function appendChild(parent, child) {
     parent.appendChild(child);
   }
 }
+function collectTextNodes(root, out = []) {
+  if (!root) return out;
+  if (root.nodeType === 3) {
+    const text = typeof root.data === "string" ? root.data : String(root.textContent ?? "");
+    if (text.length > 0) out.push(root);
+    return out;
+  }
+  const kids = root.childNodes || root.children;
+  if (!kids) return out;
+  for (let i = 0; i < kids.length; i += 1) {
+    collectTextNodes(kids[i], out);
+  }
+  return out;
+}
+function getNodeText(node) {
+  return typeof node.data === "string" ? node.data : String(node.textContent ?? "");
+}
+function scrollRangeIntoView(scrollEl, range) {
+  if (!scrollEl || !range) return;
+  if (typeof range.getBoundingClientRect !== "function") return;
+  if (typeof scrollEl.getBoundingClientRect !== "function") return;
+  const rangeRect = range.getBoundingClientRect();
+  const wrapRect = scrollEl.getBoundingClientRect();
+  if (!rangeRect || !wrapRect) return;
+  const currentTop = Number(scrollEl.scrollTop) || 0;
+  const viewHeight = Number(scrollEl.clientHeight) || Number(wrapRect.height) || 0;
+  const rangeOffset = rangeRect.top - wrapRect.top + currentTop;
+  scrollEl.scrollTop = Math.max(0, Math.round(rangeOffset - viewHeight / 3));
+}
 function createPreviewController({
   roamApi,
   mountEl,
+  scrollEl = null,
+  counterEl = null,
   delayMs = PREVIEW_DELAY_MS,
-  doc = null
+  doc = null,
+  win = null
 }) {
   let timerId = null;
   let mountedUid = null;
+  let mountedTermsKey = "";
   let mountedHost = null;
+  let mountedResult = null;
+  let mountedTerms = [];
+  let mainRenderSettled = false;
+  let didInitialScroll = false;
+  let extraHosts = [];
+  let mountedExtraUids = /* @__PURE__ */ new Set();
   let pendingUid = null;
+  let pendingTermsKey = "";
   let generation = 0;
   let destroyed = false;
+  let observer = null;
+  let rafId = null;
+  let rafUsesTimeout = false;
+  let findings = [];
+  let currentIndex = -1;
   if (mountEl) {
     mountEl.inert = true;
     mountEl.setAttribute?.("inert", "");
   }
-  function createHost() {
-    const ownerDoc = doc || mountEl?.ownerDocument || globalThis.document;
+  function resolveDoc() {
+    return doc || mountEl?.ownerDocument || globalThis.document || null;
+  }
+  function resolveWin() {
+    return win || globalThis.window || globalThis;
+  }
+  function getHighlightsRegistry() {
+    const w = resolveWin();
+    const cssObj = w?.CSS ?? globalThis.CSS;
+    return cssObj?.highlights ?? null;
+  }
+  function getHighlightCtor() {
+    const w = resolveWin();
+    const ctor = w?.Highlight ?? globalThis.Highlight;
+    return typeof ctor === "function" ? ctor : null;
+  }
+  function createElement(tag) {
+    const ownerDoc = resolveDoc();
     if (!ownerDoc || typeof ownerDoc.createElement !== "function") return null;
-    return ownerDoc.createElement("div");
+    return ownerDoc.createElement(tag);
+  }
+  function updateCounter() {
+    if (!counterEl) return;
+    if (findings.length === 0 || currentIndex < 0) {
+      counterEl.textContent = "";
+      counterEl.className = "strata-preview-counter strata-preview-counter-hidden";
+      return;
+    }
+    counterEl.className = "strata-preview-counter";
+    counterEl.textContent = `${currentIndex + 1} / ${findings.length}`;
+  }
+  function deleteStrataHighlights() {
+    const highlights = getHighlightsRegistry();
+    if (!highlights || typeof highlights.keys !== "function" || typeof highlights.delete !== "function") {
+      return;
+    }
+    const toDelete = [];
+    for (const name of highlights.keys()) {
+      if (typeof name === "string" && name.startsWith("strata-")) {
+        toDelete.push(name);
+      }
+    }
+    for (const name of toDelete) {
+      highlights.delete(name);
+    }
+  }
+  function clearHighlights() {
+    findings = [];
+    currentIndex = -1;
+    updateCounter();
+    deleteStrataHighlights();
+  }
+  function cancelScheduledRefresh() {
+    if (rafId === null) return;
+    const id = rafId;
+    rafId = null;
+    if (rafUsesTimeout) {
+      globalThis.clearTimeout(id);
+    } else {
+      const w = resolveWin();
+      const cancelFn = w?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+      if (typeof cancelFn === "function") cancelFn.call(w, id);
+    }
+  }
+  function disconnectObserver() {
+    if (!observer) return;
+    try {
+      observer.disconnect();
+    } catch {
+    }
+    observer = null;
   }
   function unmountHost(host) {
     if (!host) return;
@@ -1457,10 +1619,28 @@ function createPreviewController({
     }
   }
   function unmountCurrent() {
+    cancelScheduledRefresh();
+    disconnectObserver();
+    clearHighlights();
     const host = mountedHost;
     mountedHost = null;
     mountedUid = null;
+    mountedTermsKey = "";
+    mountedResult = null;
+    mountedTerms = [];
+    mainRenderSettled = false;
+    didInitialScroll = false;
+    const extras = extraHosts;
+    extraHosts = [];
+    mountedExtraUids = /* @__PURE__ */ new Set();
     if (host) unmountHost(host);
+    for (const entry of extras) {
+      unmountHost(entry.host);
+      try {
+        entry.wrapper?.remove?.();
+      } catch {
+      }
+    }
     clearChildren(mountEl);
   }
   function cancelTimer() {
@@ -1469,35 +1649,237 @@ function createPreviewController({
       timerId = null;
     }
     pendingUid = null;
+    pendingTermsKey = "";
+  }
+  function applyCurrentHighlight({ scroll }) {
+    const highlights = getHighlightsRegistry();
+    const HighlightCtor = getHighlightCtor();
+    if (!highlights || !HighlightCtor || currentIndex < 0 || currentIndex >= findings.length) {
+      highlights?.delete?.("strata-current");
+      updateCounter();
+      return;
+    }
+    const active = findings[currentIndex];
+    const currentHl = new HighlightCtor(active.range);
+    try {
+      currentHl.priority = 1;
+    } catch {
+    }
+    highlights.set("strata-current", currentHl);
+    scrollEl?.style?.setProperty?.("--strata-current-bg", `var(--strata-cur-${active.term % 8})`);
+    updateCounter();
+    if (scroll) {
+      scrollRangeIntoView(scrollEl, active.range);
+    }
+  }
+  function mountExtraEvidence(ev, myGen) {
+    const components = roamApi?.ui?.components;
+    if (!components || typeof components.renderBlock !== "function") return false;
+    const wrapper = createElement("div");
+    const label = createElement("div");
+    const extraHost = createElement("div");
+    if (!wrapper || !label || !extraHost) return false;
+    wrapper.className = "strata-preview-extra";
+    label.className = "strata-preview-extra-label";
+    label.textContent = ev.viaRef ? "in a referenced block" : "also under it";
+    extraHost.className = "strata-preview-extra-host";
+    appendChild(wrapper, label);
+    appendChild(wrapper, extraHost);
+    appendChild(mountEl, wrapper);
+    const entry = { uid: ev.uid, host: extraHost, wrapper };
+    mountedExtraUids.add(ev.uid);
+    extraHosts.push(entry);
+    let syncSettled = false;
+    try {
+      const renderPromise = components.renderBlock({
+        uid: ev.uid,
+        el: extraHost,
+        "open?": true,
+        "zoom-path?": true
+      });
+      if (renderPromise && typeof renderPromise.then === "function") {
+        renderPromise.then(() => {
+          if (destroyed || myGen !== generation) {
+            unmountHost(extraHost);
+            wrapper.remove?.();
+            return;
+          }
+          refreshHighlights(myGen, { checkExtras: false });
+        }, () => {
+          const idx = extraHosts.indexOf(entry);
+          if (idx !== -1) extraHosts.splice(idx, 1);
+          unmountHost(extraHost);
+          wrapper.remove?.();
+        }).catch(() => {
+        });
+      } else {
+        syncSettled = true;
+      }
+    } catch {
+      const idx = extraHosts.indexOf(entry);
+      if (idx !== -1) extraHosts.splice(idx, 1);
+      unmountHost(extraHost);
+      wrapper.remove?.();
+    }
+    return syncSettled;
+  }
+  function maybeMountMissingEvidence(texts, matches, myGen) {
+    if (!mountedResult || mountedResult.isPage) return false;
+    if (mountedTerms.length === 0 || extraHosts.length >= MAX_EXTRA_MOUNTS) return false;
+    const evidenceList = mountedResult.evidence;
+    if (!Array.isArray(evidenceList) || evidenceList.length === 0) return false;
+    const matchedTermIndices = /* @__PURE__ */ new Set();
+    for (let i = 0; i < matches.length; i += 1) {
+      matchedTermIndices.add(matches[i].term);
+    }
+    let mountedSync = false;
+    for (let i = 0; i < mountedTerms.length; i += 1) {
+      if (extraHosts.length >= MAX_EXTRA_MOUNTS) break;
+      if (matchedTermIndices.has(i)) continue;
+      const term = mountedTerms[i];
+      if (!term) continue;
+      if (findTextMatches(texts, [term], 1).length > 0) continue;
+      const ev = evidenceList.find(
+        (item) => item?.uid && item.uid !== mountedResult.uid && !mountedExtraUids.has(item.uid) && Array.isArray(item.terms) && item.terms.includes(term)
+      );
+      if (!ev) continue;
+      if (mountExtraEvidence(ev, myGen)) {
+        mountedSync = true;
+      }
+    }
+    return mountedSync;
+  }
+  function refreshHighlights(myGen, { checkExtras = false } = {}) {
+    if (destroyed || myGen !== generation || !mountedHost) return;
+    const collectAll = () => {
+      const nodes2 = [];
+      collectTextNodes(mountedHost, nodes2);
+      for (let i = 0; i < extraHosts.length; i += 1) {
+        collectTextNodes(extraHosts[i].host, nodes2);
+      }
+      const texts2 = nodes2.map(getNodeText);
+      const matches2 = findTextMatches(texts2, mountedTerms);
+      return { nodes: nodes2, texts: texts2, matches: matches2 };
+    };
+    let { nodes, texts, matches } = collectAll();
+    if (checkExtras && maybeMountMissingEvidence(texts, matches, myGen)) {
+      ({ nodes, texts, matches } = collectAll());
+    }
+    deleteStrataHighlights();
+    const highlights = getHighlightsRegistry();
+    const HighlightCtor = getHighlightCtor();
+    const ownerDoc = resolveDoc();
+    if (!highlights || !HighlightCtor || !ownerDoc || typeof ownerDoc.createRange !== "function") {
+      findings = [];
+      currentIndex = -1;
+      updateCounter();
+      return;
+    }
+    const rangesByTerm = /* @__PURE__ */ new Map();
+    const nextFindings = [];
+    for (let i = 0; i < matches.length; i += 1) {
+      const m = matches[i];
+      const textNode = nodes[m.node];
+      if (!textNode) continue;
+      try {
+        const range = ownerDoc.createRange();
+        range.setStart(textNode, m.start);
+        range.setEnd(textNode, m.end);
+        const bucketIdx = m.term % 8;
+        let list = rangesByTerm.get(bucketIdx);
+        if (!list) {
+          list = [];
+          rangesByTerm.set(bucketIdx, list);
+        }
+        list.push(range);
+        nextFindings.push({ range, term: m.term });
+      } catch {
+      }
+    }
+    for (const [termIdx, ranges] of rangesByTerm) {
+      if (ranges.length > 0) {
+        highlights.set(`strata-t${termIdx}`, new HighlightCtor(...ranges));
+      }
+    }
+    findings = nextFindings;
+    if (findings.length === 0) {
+      currentIndex = -1;
+      updateCounter();
+      return;
+    }
+    if (!didInitialScroll) {
+      didInitialScroll = true;
+      currentIndex = 0;
+      applyCurrentHighlight({ scroll: true });
+    } else {
+      currentIndex = Math.max(0, Math.min(findings.length - 1, currentIndex < 0 ? 0 : currentIndex));
+      applyCurrentHighlight({ scroll: false });
+    }
+  }
+  function scheduleRefresh(myGen) {
+    if (destroyed || myGen !== generation || rafId !== null) return;
+    const w = resolveWin();
+    const rafFn = w?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
+    const run = () => {
+      rafId = null;
+      refreshHighlights(myGen, { checkExtras: mainRenderSettled });
+    };
+    if (typeof rafFn === "function") {
+      rafUsesTimeout = false;
+      rafId = rafFn.call(w, run);
+    } else {
+      rafUsesTimeout = true;
+      rafId = globalThis.setTimeout(run, 0);
+    }
+  }
+  function startObserver(myGen) {
+    disconnectObserver();
+    const w = resolveWin();
+    const ObserverCtor = w?.MutationObserver ?? globalThis.MutationObserver;
+    if (typeof ObserverCtor !== "function" || !mountEl) return;
+    observer = new ObserverCtor(() => {
+      scheduleRefresh(myGen);
+    });
+    observer.observe(mountEl, { childList: true, subtree: true, characterData: true });
   }
   function clear() {
     generation += 1;
     cancelTimer();
     unmountCurrent();
   }
-  function show(result) {
+  function show(result, terms = []) {
     if (destroyed || !mountEl) return;
     if (!result || !result.uid) {
       clear();
       return;
     }
-    if (result.uid === mountedUid && timerId === null) return;
-    if (result.uid === pendingUid) return;
+    const nextTerms = Array.isArray(terms) ? [...terms] : [];
+    const nextTermsKey = nextTerms.join("\0");
+    if (result.uid === mountedUid && nextTermsKey === mountedTermsKey && timerId === null) return;
+    if (result.uid === pendingUid && nextTermsKey === pendingTermsKey) return;
     cancelTimer();
     pendingUid = result.uid;
+    pendingTermsKey = nextTermsKey;
     const myGen = ++generation;
     timerId = globalThis.setTimeout(() => {
       timerId = null;
       pendingUid = null;
+      pendingTermsKey = "";
       if (destroyed || myGen !== generation) return;
       unmountCurrent();
       const components = roamApi?.ui?.components;
       if (!components) return;
-      const host = createHost();
+      const host = createElement("div");
       if (!host) return;
       appendChild(mountEl, host);
       mountedUid = result.uid;
+      mountedTermsKey = nextTermsKey;
       mountedHost = host;
+      mountedResult = result;
+      mountedTerms = nextTerms;
+      mainRenderSettled = false;
+      didInitialScroll = false;
+      startObserver(myGen);
       try {
         const renderPromise = result.isPage ? components.renderPage({ uid: result.uid, el: host, "hide-mentions?": true }) : components.renderBlock({
           uid: result.uid,
@@ -1509,34 +1891,53 @@ function createPreviewController({
           renderPromise.then(() => {
             if (destroyed || myGen !== generation) {
               if (mountedHost === host) {
-                mountedHost = null;
-                mountedUid = null;
+                unmountCurrent();
+              } else {
+                unmountHost(host);
               }
-              unmountHost(host);
+              return;
             }
+            mainRenderSettled = true;
+            refreshHighlights(myGen, { checkExtras: true });
           }, () => {
             if (mountedHost === host) {
-              mountedHost = null;
-              mountedUid = null;
+              unmountCurrent();
+            } else {
+              unmountHost(host);
             }
-            unmountHost(host);
           }).catch(() => {
           });
+        } else {
+          mainRenderSettled = true;
+          refreshHighlights(myGen, { checkExtras: true });
         }
       } catch {
         if (mountedHost === host) {
-          mountedHost = null;
-          mountedUid = null;
+          unmountCurrent();
+        } else {
+          unmountHost(host);
         }
-        unmountHost(host);
       }
     }, delayMs);
+  }
+  function stepFinding(delta) {
+    if (destroyed || findings.length === 0) return false;
+    didInitialScroll = true;
+    currentIndex = (currentIndex + delta + findings.length) % findings.length;
+    applyCurrentHighlight({ scroll: true });
+    return true;
+  }
+  function nextFinding() {
+    return stepFinding(1);
+  }
+  function prevFinding() {
+    return stepFinding(-1);
   }
   function destroy() {
     destroyed = true;
     clear();
   }
-  return { show, clear, destroy };
+  return { show, clear, nextFinding, prevFinding, destroy };
 }
 
 // src/ui.js
@@ -1544,7 +1945,7 @@ var DEBOUNCE_MS = 200;
 var PAGE_JUMP = 8;
 var MAX_EVIDENCE_LINES = 3;
 var PLACEHOLDER = "Words in a block or in the blocks under it";
-var HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref';
+var HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match';
 function isTransparent(color) {
   return !color || color === "transparent" || color === "rgba(0, 0, 0, 0)";
 }
@@ -1661,15 +2062,24 @@ function createSearchWindow({
   listEl.setAttribute("role", "listbox");
   const previewWrap = doc.createElement("div");
   previewWrap.className = settings.preview ? "strata-preview" : "strata-preview-hidden";
+  const previewCounter = doc.createElement("div");
+  previewCounter.className = "strata-preview-counter strata-preview-counter-hidden";
   const previewMount = doc.createElement("div");
   previewMount.className = "strata-preview-mount";
   previewMount.inert = true;
   previewMount.setAttribute("inert", "");
-  previewWrap.append(previewMount);
+  previewWrap.append(previewCounter, previewMount);
   body.append(listEl, previewWrap);
   shell.append(header, body);
   dialog.append(shell);
-  const preview = settings.preview ? createPreviewController({ roamApi, mountEl: previewMount, doc }) : null;
+  const preview = settings.preview ? createPreviewController({
+    roamApi,
+    mountEl: previewMount,
+    scrollEl: previewWrap,
+    counterEl: previewCounter,
+    doc,
+    win
+  }) : null;
   let closed = false;
   let debounceTimer = null;
   let copyTimer = null;
@@ -1791,7 +2201,7 @@ function createSearchWindow({
       }
     }
     if (selectedIndex < results.length) {
-      preview?.show(results[selectedIndex]);
+      preview?.show(results[selectedIndex], activeTerms);
     } else {
       preview?.clear();
     }
@@ -2055,12 +2465,20 @@ function createSearchWindow({
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      updateSelection(selectedIndex + 1, { scroll: true });
+      if (event.altKey) {
+        preview?.nextFinding();
+      } else {
+        updateSelection(selectedIndex + 1, { scroll: true });
+      }
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
-      updateSelection(selectedIndex - 1, { scroll: true });
+      if (event.altKey) {
+        preview?.prevFinding();
+      } else {
+        updateSelection(selectedIndex - 1, { scroll: true });
+      }
       return;
     }
     if (event.key === "PageDown") {

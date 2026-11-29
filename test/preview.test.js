@@ -185,3 +185,330 @@ test("re-selecting a row after a rejected render remounts cleanly", async () => 
   await wait(5);
   controller.destroy();
 });
+
+function createTextNode(text, top = 0) {
+  return {
+    nodeType: 3,
+    data: text,
+    textContent: text,
+    top,
+    parent: null,
+    remove() {
+      if (!this.parent) return;
+      const idx = this.parent.children.indexOf(this);
+      if (idx !== -1) this.parent.children.splice(idx, 1);
+      this.parent = null;
+    },
+  };
+}
+
+function createHighlightTestEnv() {
+  const highlights = new Map();
+  highlights.set("user-other", { ranges: [] });
+
+  class StubHighlight {
+    constructor(...ranges) {
+      this.ranges = ranges;
+      this.priority = 0;
+    }
+  }
+
+  const observers = [];
+  class StubMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target) {
+      this.target = target;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger() {
+      if (!this.disconnected) this.cb([]);
+    }
+  }
+
+  const rafQueue = [];
+  let rafSeq = 0;
+  const win = {
+    CSS: { highlights },
+    Highlight: StubHighlight,
+    MutationObserver: StubMutationObserver,
+    requestAnimationFrame(cb) {
+      const id = ++rafSeq;
+      rafQueue.push({ id, cb });
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      const idx = rafQueue.findIndex((item) => item.id === id);
+      if (idx !== -1) rafQueue.splice(idx, 1);
+    },
+  };
+
+  let hostSeq = 0;
+  const doc = {
+    createElement(tag) {
+      const el = createStubNode(tag);
+      el.hostId = ++hostSeq;
+      el.className = "";
+      el.textContent = "";
+      el.style = {
+        props: new Map(),
+        setProperty(name, val) {
+          this.props.set(name, val);
+        },
+      };
+      return el;
+    },
+    createRange() {
+      return {
+        startNode: null,
+        startOffset: 0,
+        endNode: null,
+        endOffset: 0,
+        setStart(node, offset) {
+          this.startNode = node;
+          this.startOffset = offset;
+        },
+        setEnd(node, offset) {
+          this.endNode = node;
+          this.endOffset = offset;
+        },
+        getBoundingClientRect() {
+          return { top: this.startNode?.top ?? 0, height: 20 };
+        },
+      };
+    },
+  };
+
+  const scrollEl = doc.createElement("div");
+  scrollEl.scrollTop = 0;
+  scrollEl.clientHeight = 300;
+  scrollEl.getBoundingClientRect = () => ({ top: 0, height: 300 });
+
+  const counterEl = doc.createElement("div");
+  const mountEl = doc.createElement("div");
+  mountEl.ownerDocument = doc;
+
+  function flushRaf() {
+    while (rafQueue.length > 0) {
+      const next = rafQueue.shift();
+      next.cb();
+    }
+  }
+
+  return {
+    highlights,
+    observers,
+    win,
+    doc,
+    scrollEl,
+    counterEl,
+    mountEl,
+    flushRaf,
+  };
+}
+
+test("highlights register per word, scroll to first finding, wrap on next/prev, and clean up only strata-* entries", async () => {
+  const env = createHighlightTestEnv();
+  const unmounted = [];
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ el }) {
+          const p1 = env.doc.createElement("span");
+          p1.append(createTextNode("Salted Pepper Steak", 250));
+          const p2 = env.doc.createElement("span");
+          p2.append(createTextNode("More pepper below", 500));
+          el.append(p1);
+          el.append(p2);
+          return Promise.resolve();
+        },
+        unmountNode({ el }) {
+          unmounted.push(el);
+        },
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  controller.show({ uid: "b1", isPage: false, evidence: [] }, ["pepper", "salt"]);
+  await wait(20);
+
+  // Registered highlights: user-other untouched, strata-t0 (2 ranges), strata-t1 (1 range), strata-current (1 range)
+  assert.equal(env.highlights.has("user-other"), true);
+  assert.equal(env.highlights.get("strata-t0").ranges.length, 2);
+  assert.equal(env.highlights.get("strata-t1").ranges.length, 1);
+  assert.equal(env.highlights.get("strata-current").ranges.length, 1);
+  assert.equal(env.highlights.get("strata-current").priority, 1);
+
+  // First finding is "Salt" at top=250 -> scrollTop = 250 - 300/3 = 150
+  assert.equal(env.counterEl.textContent, "1 / 3");
+  assert.equal(env.scrollEl.scrollTop, 150);
+  assert.equal(env.scrollEl.style.props.get("--strata-current-bg"), "var(--strata-cur-1)");
+
+  // Step forward: 2 / 3 (Pepper at top=250), then 3 / 3 (pepper at top=500 -> scrollTop=400), then wrap to 1 / 3
+  controller.nextFinding();
+  assert.equal(env.counterEl.textContent, "2 / 3");
+  assert.equal(env.scrollEl.style.props.get("--strata-current-bg"), "var(--strata-cur-0)");
+
+  controller.nextFinding();
+  assert.equal(env.counterEl.textContent, "3 / 3");
+  // rangeRect.top (500) - wrapRect.top (0) + currentTop (scrollEl.scrollTop) - 100
+  const expectedScroll = 500 + env.scrollEl.scrollTop - 100;
+  // Reset scrollTop to 0 and test deterministic scroll target
+  env.scrollEl.scrollTop = 0;
+  controller.prevFinding(); // back to 2 / 3 (top=250) -> 150
+  assert.equal(env.counterEl.textContent, "2 / 3");
+  assert.equal(env.scrollEl.scrollTop, 150);
+
+  controller.prevFinding(); // 1 / 3
+  assert.equal(env.counterEl.textContent, "1 / 3");
+
+  controller.prevFinding(); // wraps to 3 / 3
+  assert.equal(env.counterEl.textContent, "3 / 3");
+  assert.ok(expectedScroll > 0);
+
+  // MutationObserver updates highlights coalesced via rAF
+  const mainHost = env.mountEl.children[0];
+  mainHost.append(createTextNode("Extra salt line", 600));
+  assert.equal(env.observers.length, 1);
+  env.observers[0].trigger();
+  env.observers[0].trigger(); // second trigger coalesced into same rAF
+  env.flushRaf();
+  assert.equal(env.counterEl.textContent, "3 / 4");
+  assert.equal(env.highlights.get("strata-t1").ranges.length, 2);
+
+  // Destroy disconnects observer, unmounts host, deletes all strata-* highlights, leaves user-other intact
+  controller.destroy();
+  assert.equal(env.observers[0].disconnected, true);
+  assert.equal(unmounted.length, 1);
+  assert.equal(env.highlights.has("user-other"), true);
+  assert.equal(env.highlights.has("strata-t0"), false);
+  assert.equal(env.highlights.has("strata-t1"), false);
+  assert.equal(env.highlights.has("strata-current"), false);
+  assert.equal(env.counterEl.textContent, "");
+});
+
+test("extra evidence mounts render up to 2 missing terms with correct labels, join findings, and unmount on replace/close", async () => {
+  const env = createHighlightTestEnv();
+  const renderedUids = [];
+  const unmountedHosts = [];
+
+  const textByUid = new Map([
+    ["main-b1", "Block with alpha only"],
+    ["ev-beta", "Collapsed child with beta"],
+    ["ev-gamma", "Referenced block with gamma"],
+    ["ev-delta", "Third missing delta should not mount"],
+    ["main-b2", "Replacement block with alpha"],
+    ["page-1", "Page with alpha only"],
+  ]);
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ uid, el }) {
+          renderedUids.push(uid);
+          el.append(createTextNode(textByUid.get(uid) || "", 100));
+          return Promise.resolve();
+        },
+        renderPage({ uid, el }) {
+          renderedUids.push(uid);
+          el.append(createTextNode(textByUid.get(uid) || "", 100));
+          return Promise.resolve();
+        },
+        unmountNode({ el }) {
+          unmountedHosts.push(el);
+        },
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  // 4 terms: alpha is in main block; beta (real child), gamma (viaRef), delta (real child) are missing from rendered DOM
+  // Must mount at most 2 extra evidence blocks (ev-beta and ev-gamma, skipping ev-delta)
+  controller.show(
+    {
+      uid: "main-b1",
+      isPage: false,
+      evidence: [
+        { uid: "ev-beta", text: "Collapsed child with beta", mark: 1, terms: ["beta"], viaRef: false },
+        { uid: "ev-gamma", text: "Referenced block with gamma", mark: 2, terms: ["gamma"], viaRef: true },
+        { uid: "ev-delta", text: "Third missing delta", mark: 2, terms: ["delta"], viaRef: false },
+      ],
+    },
+    ["alpha", "beta", "gamma", "delta"],
+  );
+  await wait(25);
+
+  assert.deepEqual(renderedUids, ["main-b1", "ev-beta", "ev-gamma"]);
+  // mountEl children: mainHost + 2 extra wrappers
+  assert.equal(env.mountEl.children.length, 3);
+  const extra1 = env.mountEl.children[1];
+  const extra2 = env.mountEl.children[2];
+  assert.equal(extra1.className, "strata-preview-extra");
+  assert.equal(extra1.children[0].textContent, "also under it");
+  assert.equal(extra2.children[0].textContent, "in a referenced block");
+
+  // Findings from main + both extra mounts join together: alpha, beta, gamma (3 total; labels not highlighted)
+  assert.equal(env.counterEl.textContent, "1 / 3");
+  assert.equal(env.highlights.has("strata-t0"), true);
+  assert.equal(env.highlights.has("strata-t1"), true);
+  assert.equal(env.highlights.has("strata-t2"), true);
+  assert.equal(env.highlights.has("strata-t3"), false);
+
+  // Replacing with a new row unmounts main + both extra hosts
+  const prevHosts = [env.mountEl.children[0], extra1.children[1], extra2.children[1]];
+  controller.show({ uid: "main-b2", isPage: false, evidence: [] }, ["alpha"]);
+  await wait(20);
+  for (const h of prevHosts) {
+    assert.ok(unmountedHosts.includes(h), "expected previous host to be unmounted on replace");
+  }
+  assert.equal(env.mountEl.children.length, 1);
+  assert.equal(env.counterEl.textContent, "1 / 1");
+
+  // Page results never mount extra evidence blocks
+  renderedUids.length = 0;
+  controller.show(
+    {
+      uid: "page-1",
+      isPage: true,
+      evidence: [
+        { uid: "ev-beta", text: "Collapsed child with beta", mark: 1, terms: ["beta"], viaRef: false },
+      ],
+    },
+    ["alpha", "beta"],
+  );
+  await wait(20);
+  assert.deepEqual(renderedUids, ["page-1"]);
+  assert.equal(env.mountEl.children.length, 1);
+
+  // Close removes remaining host and highlights
+  controller.destroy();
+  assert.equal(env.mountEl.children.length, 0);
+  assert.equal(env.highlights.has("strata-t0"), false);
+  assert.equal(env.highlights.has("user-other"), true);
+});

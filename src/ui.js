@@ -5,7 +5,7 @@ const DEBOUNCE_MS = 200;
 const PAGE_JUMP = 8;
 const MAX_EVIDENCE_LINES = 3;
 const PLACEHOLDER = "Words in a block or in the blocks under it";
-const HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref';
+const HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match';
 
 function isTransparent(color) {
   return !color || color === "transparent" || color === "rgba(0, 0, 0, 0)";
@@ -138,18 +138,28 @@ export function createSearchWindow({
   const previewWrap = doc.createElement("div");
   previewWrap.className = settings.preview ? "strata-preview" : "strata-preview-hidden";
 
+  const previewCounter = doc.createElement("div");
+  previewCounter.className = "strata-preview-counter strata-preview-counter-hidden";
+
   const previewMount = doc.createElement("div");
   previewMount.className = "strata-preview-mount";
   previewMount.inert = true;
   previewMount.setAttribute("inert", "");
-  previewWrap.append(previewMount);
+  previewWrap.append(previewCounter, previewMount);
 
   body.append(listEl, previewWrap);
   shell.append(header, body);
   dialog.append(shell);
 
   const preview = settings.preview
-    ? createPreviewController({ roamApi, mountEl: previewMount, doc })
+    ? createPreviewController({
+      roamApi,
+      mountEl: previewMount,
+      scrollEl: previewWrap,
+      counterEl: previewCounter,
+      doc,
+      win,
+    })
     : null;
 
   let closed = false;
@@ -291,7 +301,7 @@ export function createSearchWindow({
     }
 
     if (selectedIndex < results.length) {
-      preview?.show(results[selectedIndex]);
+      preview?.show(results[selectedIndex], activeTerms);
     } else {
       preview?.clear();
     }
@@ -594,13 +604,21 @@ export function createSearchWindow({
 
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      updateSelection(selectedIndex + 1, { scroll: true });
+      if (event.altKey) {
+        preview?.nextFinding();
+      } else {
+        updateSelection(selectedIndex + 1, { scroll: true });
+      }
       return;
     }
 
     if (event.key === "ArrowUp") {
       event.preventDefault();
-      updateSelection(selectedIndex - 1, { scroll: true });
+      if (event.altKey) {
+        preview?.prevFinding();
+      } else {
+        updateSelection(selectedIndex - 1, { scroll: true });
+      }
       return;
     }
 

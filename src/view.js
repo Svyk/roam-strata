@@ -82,6 +82,64 @@ export function highlightSegments(text, terms) {
   return segments;
 }
 
+export const MAX_PREVIEW_RANGES_PER_TERM = 400;
+
+export function findTextMatches(texts, terms, maxPerTerm = MAX_PREVIEW_RANGES_PER_TERM) {
+  if (!Array.isArray(texts) || texts.length === 0) return [];
+  const rawTerms = terms || [];
+  const needles = [];
+  const seen = new Set();
+  for (let i = 0; i < rawTerms.length; i += 1) {
+    const raw = rawTerms[i];
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cleaned = cleanDisplayText(raw);
+    const fallback = cleaned.length > 0 && cleaned.toLowerCase() !== key ? cleaned : null;
+    needles.push({ raw, fallback, term: i });
+  }
+  if (needles.length === 0) return [];
+
+  const counts = new Map();
+  const out = [];
+
+  for (let nodeIdx = 0; nodeIdx < texts.length; nodeIdx += 1) {
+    const source = String(texts[nodeIdx] ?? "");
+    if (!source) continue;
+
+    const nodeRanges = [];
+    for (let t = 0; t < needles.length; t += 1) {
+      const { raw, fallback, term } = needles[t];
+      if ((counts.get(term) || 0) >= maxPerTerm) continue;
+
+      let termRanges = findAllMatchRanges(source, raw);
+      if (termRanges.length === 0 && fallback) {
+        termRanges = findAllMatchRanges(source, fallback);
+      }
+      for (let r = 0; r < termRanges.length; r += 1) {
+        nodeRanges.push([termRanges[r][0], termRanges[r][1], term]);
+      }
+    }
+
+    if (nodeRanges.length === 0) continue;
+
+    nodeRanges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]) || (a[2] - b[2]));
+    let lastEnd = -1;
+    for (let r = 0; r < nodeRanges.length; r += 1) {
+      const [start, end, term] = nodeRanges[r];
+      if (start < lastEnd) continue;
+      const used = counts.get(term) || 0;
+      if (used >= maxPerTerm) continue;
+      counts.set(term, used + 1);
+      out.push({ node: nodeIdx, start, end, term });
+      lastEnd = end;
+    }
+  }
+
+  return out;
+}
+
 const SNIPPET_SEP = " … ";
 const SNAP_LIMIT = 12;
 
