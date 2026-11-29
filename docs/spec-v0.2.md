@@ -48,7 +48,8 @@ rule on a container, `.x::highlight(name)`, styles text inside nested elements.
   Rules in `src/extension.css`:
   `.strata-preview::highlight(strata-t0) { background-color: <wash 0>; }` and so on, plus
   `.strata-preview::highlight(strata-current)` for the current finding (the same word color
-  at 85 % and an underline). Selectors stay single-class; no universal selector.
+  at 85 %, an underline, and dark text `#10161a` so it stays readable on link-colored
+  text). Selectors stay single-class; no universal selector.
 - On unmount and on close, delete every `strata-*` entry from `CSS.highlights`. Never
   touch entries that do not start with `strata-`.
 - The matching itself is a pure function in `src/view.js`, unit tested:
@@ -66,8 +67,8 @@ rule on a container, `.x::highlight(name)`, styles text inside nested elements.
 - `Alt+ArrowDown` / `Alt+ArrowUp` in the input move to the next / previous finding (wrap
   around), make it the `strata-current` highlight, and scroll it into view the same way.
   `preventDefault` both. Plain arrows still move between rows.
-- A quiet counter at the top right of the preview: `2 / 7`. Nothing when there are no
-  findings. The empty-input hint gains `⌥↓ next match`.
+- A quiet counter, `2 / 7`, in its own thin strip above the preview's scrolling area,
+  right-aligned, never on top of the rendered block. Nothing when there are no findings. The empty-input hint gains `⌥↓ next match`.
 
 ### 1.4 Findings the preview does not show
 
@@ -119,9 +120,11 @@ lifetime as the index.
   `a`, stop that branch, else set `maxBelow[a] = units` and go on. A result `P` is hidden
   when `maxBelow[P] > units(P)`.
   So a block that only references a full hit is hidden, and the full hit shows once.
-- `viaRef[i]` per result and term: true when `evidence[i]` is not in the result's real
-  subtree (walk `parentOf` from the evidence; it never reaches the result) and is not the
-  result itself.
+- `viaRef[i]` per result and term: true when walking `parentOf` (the real parent)
+  `marks[i]` steps up from `evidence[i]` does not land on the result. So it is false only
+  when the finding sits exactly `marks[i]` real levels under the result (or is the result
+  itself), and true whenever a reference made the path, including a reference that
+  shortcuts to a real descendant further down.
 - Return shape gains `viaRef: boolean[]` beside `marks` and `evidence`.
 - The brute-force reference in `test/engine.test.js` is rewritten for the graph (shortest
   distance by breadth-first search downward over children plus referenced blocks, same
