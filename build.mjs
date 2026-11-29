@@ -15,11 +15,25 @@ const rejectRemoteImports = {
   },
 };
 
+async function readPackageVersion(rootDirectory) {
+  try {
+    const metadata = JSON.parse(await readFile(resolve(rootDirectory, "package.json"), "utf8"));
+    return typeof metadata.version === "string" ? metadata.version : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function bundleEntry({
   rootDirectory = defaultRoot,
   entryPoint = "src/extension.js",
   banner = "",
+  version = undefined,
 } = {}) {
+  const resolvedVersion = version === undefined ? await readPackageVersion(rootDirectory) : version;
+  const define = resolvedVersion
+    ? { __STRATA_VERSION__: JSON.stringify(resolvedVersion) }
+    : undefined;
   const result = await esbuild({
     absWorkingDir: resolve(rootDirectory),
     entryPoints: [entryPoint],
@@ -35,6 +49,7 @@ export async function bundleEntry({
     sourcemap: false,
     treeShaking: true,
     logLevel: "silent",
+    define,
     plugins: [rejectRemoteImports],
     banner: banner ? { js: banner } : undefined,
   });

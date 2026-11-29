@@ -1,0 +1,184 @@
+import { LEVEL_MAX, LEVEL_MIN } from "./settings.js";
+
+export const EXTENSION_TOOLS_KEY = "roam-strata";
+
+export const MAX_GUIDE_LENGTH = 900;
+export const MAX_DESCRIPTION_LENGTH = 140;
+export const MAX_TEXT_LENGTH = 300;
+export const DEFAULT_TOOL_LIMIT = 10;
+export const MIN_TOOL_LIMIT = 1;
+export const MAX_TOOL_LIMIT = 25;
+
+const DESCRIPTION =
+  "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
+
+const TOOL_DESCRIPTION =
+  "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
+
+const GUIDE =
+  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it, ranked by outline distance (1000 per term at mark 0, 100 one level down, 10 two levels down). Use strata_search when concepts live in a parent and its children or in sibling branches under one heading. Supports \"exact phrases\" and -exclude terms. Returns each meeting point with its page, path, points, and the descendant evidence blocks (levels_down) that supplied each term. Depth defaults to the Levels setting (2 to 8); pass levels to override, and limit (1 to 25, default 10) to cap results.";
+
+const ALLOWED_PARAMS = new Set(["query", "levels", "limit"]);
+
+function clipText(value, maxLen = MAX_TEXT_LENGTH) {
+  const text = String(value ?? "");
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+
+function validateArgs(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return { ok: false, error: "Arguments must be an object." };
+  }
+
+  for (const key of Object.keys(args)) {
+    if (!ALLOWED_PARAMS.has(key)) {
+      return { ok: false, error: `Unknown parameter: ${key}` };
+    }
+  }
+
+  if (typeof args.query !== "string" || args.query.trim().length === 0) {
+    return { ok: false, error: "query must be a non-empty string." };
+  }
+
+  let levels = null;
+  if (args.levels !== undefined) {
+    if (
+      typeof args.levels !== "number"
+      || !Number.isInteger(args.levels)
+      || args.levels < LEVEL_MIN
+      || args.levels > LEVEL_MAX
+    ) {
+      return {
+        ok: false,
+        error: `levels must be an integer from ${LEVEL_MIN} to ${LEVEL_MAX}.`,
+      };
+    }
+    levels = args.levels;
+  }
+
+  let limit = DEFAULT_TOOL_LIMIT;
+  if (args.limit !== undefined) {
+    if (
+      typeof args.limit !== "number"
+      || !Number.isInteger(args.limit)
+      || args.limit < MIN_TOOL_LIMIT
+      || args.limit > MAX_TOOL_LIMIT
+    ) {
+      return {
+        ok: false,
+        error: `limit must be an integer from ${MIN_TOOL_LIMIT} to ${MAX_TOOL_LIMIT}.`,
+      };
+    }
+    limit = args.limit;
+  }
+
+  return { ok: true, query: args.query, levels, limit };
+}
+
+function formatResult(item) {
+  return {
+    uid: item.uid,
+    type: item.isPage ? "page" : "block",
+    page: clipText(item.pageTitle),
+    path: (item.path || []).map((step) => clipText(step.text)),
+    text: clipText(item.text),
+    points: item.points,
+    evidence: (item.evidence || []).map((ev) => ({
+      uid: ev.uid,
+      text: clipText(ev.text),
+      levels_down: ev.mark,
+      terms: [...ev.terms],
+    })),
+  };
+}
+
+function createSearchTool(runtime) {
+  return {
+    name: "strata_search",
+    description: TOOL_DESCRIPTION,
+    readOnly: true,
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: 'Search words, "exact phrases", and -excluded terms.',
+        },
+        levels: {
+          type: "integer",
+          minimum: LEVEL_MIN,
+          maximum: LEVEL_MAX,
+          description: "Maximum levels below a result to search (2 to 8). Defaults to the Levels setting.",
+        },
+        limit: {
+          type: "integer",
+          minimum: MIN_TOOL_LIMIT,
+          maximum: MAX_TOOL_LIMIT,
+          default: DEFAULT_TOOL_LIMIT,
+          description: "Maximum number of results to return (1 to 25, default 10).",
+        },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    async execute(args) {
+      const checked = validateArgs(args);
+      if (!checked.ok) return checked;
+
+      if (!runtime || typeof runtime.getSession !== "function") {
+        return { ok: false, error: "Strata is not running." };
+      }
+
+      try {
+        const settings = typeof runtime.getSettings === "function"
+          ? runtime.getSettings()
+          : { levels: 4, searchCode: false };
+        const levels = checked.levels ?? settings.levels;
+        const session = runtime.getSession();
+        const response = await session.search(checked.query, {
+          maxLevels: levels,
+          searchCode: settings.searchCode,
+          limit: checked.limit,
+          standalone: true,
+        });
+
+        return {
+          ok: true,
+          query: {
+            include: [...response.query.include],
+            exclude: [...response.query.exclude],
+            ignored: [...response.query.ignored],
+          },
+          levels,
+          total: response.total,
+          results: response.results.map(formatResult),
+        };
+      } catch (error) {
+        return { ok: false, error: String(error?.message || error) };
+      }
+    },
+  };
+}
+
+export function createStrataExtensionTools({ runtime, version }) {
+  return {
+    name: "Strata",
+    version,
+    description: DESCRIPTION,
+    group: "Search",
+    guide: GUIDE,
+    tools: [createSearchTool(runtime)],
+  };
+}
+
+export function installStrataExtensionTools(win, registration) {
+  if (!win) return () => {};
+  const registry = (win.RoamExtensionTools = win.RoamExtensionTools || {});
+  registry[EXTENSION_TOOLS_KEY] = registration;
+  return () => {
+    if (win.RoamExtensionTools?.[EXTENSION_TOOLS_KEY] === registration) {
+      delete win.RoamExtensionTools[EXTENSION_TOOLS_KEY];
+    }
+  };
+}

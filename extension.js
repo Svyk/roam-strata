@@ -1,86 +1,226 @@
 /* Strata v0.1.0 | MIT | generated; edit src/ */
 
-// src/lifecycle.js
-function isPromiseLike(value) {
-  return value != null && typeof value.then === "function";
+// src/settings.js
+var SETTING_IDS = Object.freeze({
+  levels: "levels",
+  searchCode: "search-code",
+  preview: "preview"
+});
+var SETTING_DEFAULTS = Object.freeze({
+  levels: 4,
+  searchCode: false,
+  preview: true
+});
+var LEVEL_MIN = 2;
+var LEVEL_MAX = 8;
+var LEVEL_ITEMS = Object.freeze(["2", "3", "4", "5", "6", "7", "8"]);
+function parseLevels(raw, fallback = SETTING_DEFAULTS.levels) {
+  if (raw == null || raw === "") return fallback;
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(LEVEL_MAX, Math.max(LEVEL_MIN, parsed));
 }
-async function callSafely(disposer) {
-  const result = disposer();
-  if (isPromiseLike(result)) await result;
-}
-function createLifecycle() {
-  let disposed = false;
-  const disposers = [];
-  const add = (disposer) => {
-    if (typeof disposer !== "function") throw new TypeError("A disposer must be a function");
-    if (disposed) {
-      void callSafely(disposer).catch((error) => console.error("[strata] Late cleanup failed", error));
-      return disposer;
-    }
-    disposers.push(disposer);
-    return disposer;
-  };
+function readSettings(extensionAPI) {
+  const get = (id) => extensionAPI?.settings?.get?.(id) ?? null;
+  const rawLevels = get(SETTING_IDS.levels);
+  const rawSearchCode = get(SETTING_IDS.searchCode);
+  const rawPreview = get(SETTING_IDS.preview);
   return {
-    get disposed() {
-      return disposed;
-    },
-    add,
-    async command(commandApi, config) {
-      if (!commandApi?.addCommand || !commandApi?.removeCommand) {
-        throw new TypeError("A command API with addCommand/removeCommand is required");
-      }
-      await commandApi.addCommand(config);
-      add(() => commandApi.removeCommand({ label: config.label }));
-    },
-    event(target, type, listener, options) {
-      target.addEventListener(type, listener, options);
-      add(() => target.removeEventListener(type, listener, options));
-      return listener;
-    },
-    interval(callback, delay, ...args) {
-      const id = globalThis.setInterval(callback, delay, ...args);
-      add(() => globalThis.clearInterval(id));
-      return id;
-    },
-    timeout(callback, delay, ...args) {
-      const id = globalThis.setTimeout(callback, delay, ...args);
-      add(() => globalThis.clearTimeout(id));
-      return id;
-    },
-    observer(observer, target, options) {
-      observer.observe(target, options);
-      add(() => observer.disconnect());
-      return observer;
-    },
-    node(node, parent = globalThis.document?.body) {
-      if (!parent) throw new Error("A parent node is required outside the browser");
-      parent.append(node);
-      add(() => node.remove());
-      return node;
-    },
-    pullWatch(dataApi, pattern, entity, callback) {
-      if (!dataApi?.addPullWatch || !dataApi?.removePullWatch) {
-        throw new TypeError("A Roam data API with addPullWatch/removePullWatch is required");
-      }
-      dataApi.addPullWatch(pattern, entity, callback);
-      add(() => dataApi.removePullWatch(pattern, entity, callback));
-      return callback;
-    },
-    async settingsPanel(extensionAPI, config) {
-      await extensionAPI.settings.panel.create(config);
-    },
-    async dispose() {
-      if (disposed) return;
-      disposed = true;
-      const errors = [];
-      for (const disposer of disposers.splice(0).reverse()) {
-        try {
-          await callSafely(disposer);
-        } catch (error) {
-          errors.push(error);
+    levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
+    searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
+    preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview)
+  };
+}
+async function initializeSettings(extensionAPI) {
+  if (extensionAPI.settings.canSet === false) return;
+  if (extensionAPI.settings.get(SETTING_IDS.levels) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.levels, String(SETTING_DEFAULTS.levels));
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchCode) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchCode, SETTING_DEFAULTS.searchCode);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.preview) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.preview, SETTING_DEFAULTS.preview);
+  }
+}
+function createSettingsPanel() {
+  return {
+    tabTitle: "Strata",
+    settings: [
+      {
+        id: SETTING_IDS.levels,
+        name: "Levels",
+        description: "Maximum depth below a result where search terms can meet (2 to 8).",
+        action: {
+          type: "select",
+          items: [...LEVEL_ITEMS]
+        }
+      },
+      {
+        id: SETTING_IDS.searchCode,
+        name: "Search code blocks",
+        description: "Include fenced code blocks in search results.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.preview,
+        name: "Preview",
+        description: "Show a read-only preview of the selected result.",
+        action: {
+          type: "switch"
         }
       }
-      if (errors.length) throw new AggregateError(errors, "One or more extension cleanups failed");
+    ]
+  };
+}
+
+// src/ai-tools.js
+var EXTENSION_TOOLS_KEY = "roam-strata";
+var MAX_TEXT_LENGTH = 300;
+var DEFAULT_TOOL_LIMIT = 10;
+var MIN_TOOL_LIMIT = 1;
+var MAX_TOOL_LIMIT = 25;
+var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
+var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
+var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it, ranked by outline distance (1000 per term at mark 0, 100 one level down, 10 two levels down). Use strata_search when concepts live in a parent and its children or in sibling branches under one heading. Supports "exact phrases" and -exclude terms. Returns each meeting point with its page, path, points, and the descendant evidence blocks (levels_down) that supplied each term. Depth defaults to the Levels setting (2 to 8); pass levels to override, and limit (1 to 25, default 10) to cap results.`;
+var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit"]);
+function clipText(value, maxLen = MAX_TEXT_LENGTH) {
+  const text = String(value ?? "");
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+function validateArgs(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return { ok: false, error: "Arguments must be an object." };
+  }
+  for (const key of Object.keys(args)) {
+    if (!ALLOWED_PARAMS.has(key)) {
+      return { ok: false, error: `Unknown parameter: ${key}` };
+    }
+  }
+  if (typeof args.query !== "string" || args.query.trim().length === 0) {
+    return { ok: false, error: "query must be a non-empty string." };
+  }
+  let levels = null;
+  if (args.levels !== void 0) {
+    if (typeof args.levels !== "number" || !Number.isInteger(args.levels) || args.levels < LEVEL_MIN || args.levels > LEVEL_MAX) {
+      return {
+        ok: false,
+        error: `levels must be an integer from ${LEVEL_MIN} to ${LEVEL_MAX}.`
+      };
+    }
+    levels = args.levels;
+  }
+  let limit = DEFAULT_TOOL_LIMIT;
+  if (args.limit !== void 0) {
+    if (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < MIN_TOOL_LIMIT || args.limit > MAX_TOOL_LIMIT) {
+      return {
+        ok: false,
+        error: `limit must be an integer from ${MIN_TOOL_LIMIT} to ${MAX_TOOL_LIMIT}.`
+      };
+    }
+    limit = args.limit;
+  }
+  return { ok: true, query: args.query, levels, limit };
+}
+function formatResult(item) {
+  return {
+    uid: item.uid,
+    type: item.isPage ? "page" : "block",
+    page: clipText(item.pageTitle),
+    path: (item.path || []).map((step) => clipText(step.text)),
+    text: clipText(item.text),
+    points: item.points,
+    evidence: (item.evidence || []).map((ev) => ({
+      uid: ev.uid,
+      text: clipText(ev.text),
+      levels_down: ev.mark,
+      terms: [...ev.terms]
+    }))
+  };
+}
+function createSearchTool(runtime) {
+  return {
+    name: "strata_search",
+    description: TOOL_DESCRIPTION,
+    readOnly: true,
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: 'Search words, "exact phrases", and -excluded terms.'
+        },
+        levels: {
+          type: "integer",
+          minimum: LEVEL_MIN,
+          maximum: LEVEL_MAX,
+          description: "Maximum levels below a result to search (2 to 8). Defaults to the Levels setting."
+        },
+        limit: {
+          type: "integer",
+          minimum: MIN_TOOL_LIMIT,
+          maximum: MAX_TOOL_LIMIT,
+          default: DEFAULT_TOOL_LIMIT,
+          description: "Maximum number of results to return (1 to 25, default 10)."
+        }
+      },
+      required: ["query"],
+      additionalProperties: false
+    },
+    async execute(args) {
+      const checked = validateArgs(args);
+      if (!checked.ok) return checked;
+      if (!runtime || typeof runtime.getSession !== "function") {
+        return { ok: false, error: "Strata is not running." };
+      }
+      try {
+        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : { levels: 4, searchCode: false };
+        const levels = checked.levels ?? settings.levels;
+        const session = runtime.getSession();
+        const response = await session.search(checked.query, {
+          maxLevels: levels,
+          searchCode: settings.searchCode,
+          limit: checked.limit,
+          standalone: true
+        });
+        return {
+          ok: true,
+          query: {
+            include: [...response.query.include],
+            exclude: [...response.query.exclude],
+            ignored: [...response.query.ignored]
+          },
+          levels,
+          total: response.total,
+          results: response.results.map(formatResult)
+        };
+      } catch (error) {
+        return { ok: false, error: String(error?.message || error) };
+      }
+    }
+  };
+}
+function createStrataExtensionTools({ runtime, version }) {
+  return {
+    name: "Strata",
+    version,
+    description: DESCRIPTION,
+    group: "Search",
+    guide: GUIDE,
+    tools: [createSearchTool(runtime)]
+  };
+}
+function installStrataExtensionTools(win, registration) {
+  if (!win) return () => {
+  };
+  const registry = win.RoamExtensionTools = win.RoamExtensionTools || {};
+  registry[EXTENSION_TOOLS_KEY] = registration;
+  return () => {
+    if (win.RoamExtensionTools?.[EXTENSION_TOOLS_KEY] === registration) {
+      delete win.RoamExtensionTools[EXTENSION_TOOLS_KEY];
     }
   };
 }
@@ -891,82 +1031,6 @@ function createSearchSession({
   };
 }
 
-// src/settings.js
-var SETTING_IDS = Object.freeze({
-  levels: "levels",
-  searchCode: "search-code",
-  preview: "preview"
-});
-var SETTING_DEFAULTS = Object.freeze({
-  levels: 4,
-  searchCode: false,
-  preview: true
-});
-var LEVEL_MIN = 2;
-var LEVEL_MAX = 8;
-var LEVEL_ITEMS = Object.freeze(["2", "3", "4", "5", "6", "7", "8"]);
-function parseLevels(raw, fallback = SETTING_DEFAULTS.levels) {
-  if (raw == null || raw === "") return fallback;
-  const parsed = Number.parseInt(String(raw), 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(LEVEL_MAX, Math.max(LEVEL_MIN, parsed));
-}
-function readSettings(extensionAPI) {
-  const get = (id) => extensionAPI?.settings?.get?.(id) ?? null;
-  const rawLevels = get(SETTING_IDS.levels);
-  const rawSearchCode = get(SETTING_IDS.searchCode);
-  const rawPreview = get(SETTING_IDS.preview);
-  return {
-    levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
-    searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
-    preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview)
-  };
-}
-async function initializeSettings(extensionAPI) {
-  if (extensionAPI.settings.canSet === false) return;
-  if (extensionAPI.settings.get(SETTING_IDS.levels) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.levels, String(SETTING_DEFAULTS.levels));
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.searchCode) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.searchCode, SETTING_DEFAULTS.searchCode);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.preview) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.preview, SETTING_DEFAULTS.preview);
-  }
-}
-function createSettingsPanel() {
-  return {
-    tabTitle: "Strata",
-    settings: [
-      {
-        id: SETTING_IDS.levels,
-        name: "Levels",
-        description: "Maximum depth below a result where search terms can meet (2 to 8).",
-        action: {
-          type: "select",
-          items: [...LEVEL_ITEMS]
-        }
-      },
-      {
-        id: SETTING_IDS.searchCode,
-        name: "Search code blocks",
-        description: "Include fenced code blocks in search results.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.preview,
-        name: "Preview",
-        description: "Show a read-only preview of the selected result.",
-        action: {
-          type: "switch"
-        }
-      }
-    ]
-  };
-}
-
 // src/preview.js
 var PREVIEW_DELAY_MS = 150;
 function clearChildren(el) {
@@ -1605,18 +1669,122 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
   };
 }
 
+// src/lifecycle.js
+function isPromiseLike(value) {
+  return value != null && typeof value.then === "function";
+}
+async function callSafely(disposer) {
+  const result = disposer();
+  if (isPromiseLike(result)) await result;
+}
+function createLifecycle() {
+  let disposed = false;
+  const disposers = [];
+  const add = (disposer) => {
+    if (typeof disposer !== "function") throw new TypeError("A disposer must be a function");
+    if (disposed) {
+      void callSafely(disposer).catch((error) => console.error("[strata] Late cleanup failed", error));
+      return disposer;
+    }
+    disposers.push(disposer);
+    return disposer;
+  };
+  return {
+    get disposed() {
+      return disposed;
+    },
+    add,
+    async command(commandApi, config) {
+      if (!commandApi?.addCommand || !commandApi?.removeCommand) {
+        throw new TypeError("A command API with addCommand/removeCommand is required");
+      }
+      await commandApi.addCommand(config);
+      add(() => commandApi.removeCommand({ label: config.label }));
+    },
+    event(target, type, listener, options) {
+      target.addEventListener(type, listener, options);
+      add(() => target.removeEventListener(type, listener, options));
+      return listener;
+    },
+    interval(callback, delay, ...args) {
+      const id = globalThis.setInterval(callback, delay, ...args);
+      add(() => globalThis.clearInterval(id));
+      return id;
+    },
+    timeout(callback, delay, ...args) {
+      const id = globalThis.setTimeout(callback, delay, ...args);
+      add(() => globalThis.clearTimeout(id));
+      return id;
+    },
+    observer(observer, target, options) {
+      observer.observe(target, options);
+      add(() => observer.disconnect());
+      return observer;
+    },
+    node(node, parent = globalThis.document?.body) {
+      if (!parent) throw new Error("A parent node is required outside the browser");
+      parent.append(node);
+      add(() => node.remove());
+      return node;
+    },
+    pullWatch(dataApi, pattern, entity, callback) {
+      if (!dataApi?.addPullWatch || !dataApi?.removePullWatch) {
+        throw new TypeError("A Roam data API with addPullWatch/removePullWatch is required");
+      }
+      dataApi.addPullWatch(pattern, entity, callback);
+      add(() => dataApi.removePullWatch(pattern, entity, callback));
+      return callback;
+    },
+    async settingsPanel(extensionAPI, config) {
+      await extensionAPI.settings.panel.create(config);
+    },
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
+      const errors = [];
+      for (const disposer of disposers.splice(0).reverse()) {
+        try {
+          await callSafely(disposer);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length) throw new AggregateError(errors, "One or more extension cleanups failed");
+    }
+  };
+}
+
 // src/extension.js
+var BUILD_VERSION = true ? "0.1.0" : null;
 var activeLifecycle = null;
+function resolveVersion(extension) {
+  return BUILD_VERSION || extension?.version || "development";
+}
+function installVersionFlag(win, version) {
+  if (!win) return () => {
+  };
+  win.__ROAM_STRATA_VERSION = version;
+  return () => {
+    if (win.__ROAM_STRATA_VERSION === version) {
+      delete win.__ROAM_STRATA_VERSION;
+    }
+  };
+}
 async function onload({ extensionAPI, extension }) {
   if (!extensionAPI) throw new TypeError("Roam did not provide extensionAPI");
   if (activeLifecycle) await activeLifecycle.dispose();
   const lifecycle = createLifecycle();
   activeLifecycle = lifecycle;
+  const version = resolveVersion(extension);
   try {
     await initializeSettings(extensionAPI);
     await lifecycle.settingsPanel(extensionAPI, createSettingsPanel());
-    await installStrataFeature({ extensionAPI, lifecycle });
-    console.info(`[strata] Loaded v${extension?.version || "development"}`);
+    const runtime = await installStrataFeature({ extensionAPI, lifecycle });
+    const win = globalThis.window;
+    const registration = createStrataExtensionTools({ runtime, version });
+    lifecycle.add(installStrataExtensionTools(win, registration));
+    lifecycle.add(installVersionFlag(win, version));
+    console.info(`[strata] Loaded v${version}`);
   } catch (error) {
     if (activeLifecycle === lifecycle) activeLifecycle = null;
     await lifecycle.dispose().catch((cleanupError) => console.error(cleanupError));

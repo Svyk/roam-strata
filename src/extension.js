@@ -1,8 +1,26 @@
-import { createLifecycle } from "./lifecycle.js";
+import { createStrataExtensionTools, installStrataExtensionTools } from "./ai-tools.js";
 import { installStrataFeature } from "./feature.js";
+import { createLifecycle } from "./lifecycle.js";
 import { createSettingsPanel, initializeSettings } from "./settings.js";
 
+/* global __STRATA_VERSION__ */
+const BUILD_VERSION = typeof __STRATA_VERSION__ === "string" ? __STRATA_VERSION__ : null;
+
 let activeLifecycle = null;
+
+function resolveVersion(extension) {
+  return BUILD_VERSION || extension?.version || "development";
+}
+
+function installVersionFlag(win, version) {
+  if (!win) return () => {};
+  win.__ROAM_STRATA_VERSION = version;
+  return () => {
+    if (win.__ROAM_STRATA_VERSION === version) {
+      delete win.__ROAM_STRATA_VERSION;
+    }
+  };
+}
 
 export async function onload({ extensionAPI, extension }) {
   if (!extensionAPI) throw new TypeError("Roam did not provide extensionAPI");
@@ -10,11 +28,19 @@ export async function onload({ extensionAPI, extension }) {
 
   const lifecycle = createLifecycle();
   activeLifecycle = lifecycle;
+  const version = resolveVersion(extension);
+
   try {
     await initializeSettings(extensionAPI);
     await lifecycle.settingsPanel(extensionAPI, createSettingsPanel());
-    await installStrataFeature({ extensionAPI, lifecycle });
-    console.info(`[strata] Loaded v${extension?.version || "development"}`);
+    const runtime = await installStrataFeature({ extensionAPI, lifecycle });
+
+    const win = globalThis.window;
+    const registration = createStrataExtensionTools({ runtime, version });
+    lifecycle.add(installStrataExtensionTools(win, registration));
+    lifecycle.add(installVersionFlag(win, version));
+
+    console.info(`[strata] Loaded v${version}`);
   } catch (error) {
     if (activeLifecycle === lifecycle) activeLifecycle = null;
     await lifecycle.dispose().catch((cleanupError) => console.error(cleanupError));
@@ -36,4 +62,3 @@ export async function onunload() {
 }
 
 export default { onload, onunload };
-

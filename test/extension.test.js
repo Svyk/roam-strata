@@ -79,4 +79,31 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
   assert.deepEqual(panel.settings[0].action.items, ["2", "3", "4", "5", "6", "7", "8"]);
 });
 
+test("load publishes the registry entry and version flag, and unload removes both", async () => {
+  const previousWindow = globalThis.window;
+  const fakeWindow = {};
+  globalThis.window = fakeWindow;
+
+  try {
+    const api = fakeExtensionApi();
+    const cleanup = await extension.onload({ extensionAPI: api, extension: { version: "0.1.0" } });
+
+    assert.equal(fakeWindow.__ROAM_STRATA_VERSION, "0.1.0");
+    assert.ok(fakeWindow.RoamExtensionTools);
+    assert.equal(fakeWindow.RoamExtensionTools["roam-strata"]?.name, "Strata");
+    assert.equal(fakeWindow.RoamExtensionTools["roam-strata"]?.group, "Search");
+    assert.equal(fakeWindow.RoamExtensionTools["roam-strata"]?.tools?.[0]?.name, "strata_search");
+
+    await cleanup();
+    await extension.onunload();
+
+    assert.equal("__ROAM_STRATA_VERSION" in fakeWindow, false);
+    assert.equal("roam-strata" in fakeWindow.RoamExtensionTools, false);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+
 
