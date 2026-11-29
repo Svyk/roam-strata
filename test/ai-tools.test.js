@@ -12,14 +12,19 @@ import {
 } from "../src/ai-tools.js";
 import { createSearchSession } from "../src/search.js";
 
-function makeRuntime(nodesList, settings = { levels: 4, searchCode: false }) {
+function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, followRefs: true }, refPairs = []) {
   const nodes = new Map();
   const parents = new Map();
+  const referrers = new Map();
   const codeBlocks = new Set();
   for (const n of nodesList) {
     nodes.set(n.id, n);
     if (n.parentId !== undefined) parents.set(n.id, n.parentId);
     if (n.isCode) codeBlocks.add(n.id);
+  }
+  for (const [r, x] of refPairs) {
+    if (!referrers.has(x)) referrers.set(x, []);
+    referrers.get(x).push(r);
   }
   const pageOf = (id) => {
     let cur = id;
@@ -29,7 +34,9 @@ function makeRuntime(nodesList, settings = { levels: 4, searchCode: false }) {
 
   const adapter = {
     async buildIndex() {
-      return { parents: new Map(parents), codeBlocks: new Set(codeBlocks) };
+      const clonedRefs = new Map();
+      for (const [k, v] of referrers) clonedRefs.set(k, [...v]);
+      return { parents: new Map(parents), referrers: clonedRefs, codeBlocks: new Set(codeBlocks) };
     },
     async scanTerm(term) {
       const needle = term.toLowerCase();
@@ -79,6 +86,8 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
   assert.ok(entry.description.length > 0 && entry.description.length <= MAX_DESCRIPTION_LENGTH);
   assert.ok(entry.guide.length > 0 && entry.guide.length <= MAX_GUIDE_LENGTH);
   assert.match(entry.guide, /blocks under it/i);
+  assert.match(entry.guide, /via_reference/);
+  assert.match(entry.guide, /closest/);
   assert.match(entry.description, /blocks under it/i);
 
   assert.equal(entry.tools.length, 1);
@@ -177,6 +186,8 @@ test("strata_search returns exact output shape, enforces default/custom limit, a
   assert.equal(hit.evidence[0].uid, "b4");
   assert.equal(hit.evidence[0].levels_down, 1);
   assert.deepEqual(hit.evidence[0].terms, ["salt"]);
+  assert.equal(hit.evidence[0].via_reference, false);
+  assert.equal("closest" in out, false);
   assert.equal(hit.evidence[0].text.length, MAX_TEXT_LENGTH);
   assert.ok(hit.evidence[0].text.endsWith("…"));
 });
@@ -286,4 +297,80 @@ test("strata_search uses the Levels and Search-code settings when levels is omit
   // Module must never call extensionAPI.ai.addTool
   const source = await readFile(new URL("../src/ai-tools.js", import.meta.url), "utf8");
   assert.doesNotMatch(source, /\baddTool\b/);
+});
+
+test("strata_search reports via_reference on reference evidence and honors followRefs setting", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Health", isPage: true },
+    { id: 2, uid: "b2", text: "Call the dentist", parentId: 1 },
+    { id: 10, uid: "pg2", text: "Daily", isPage: true },
+    { id: 11, uid: "b11", text: "Friday plan", parentId: 10 },
+    { id: 12, uid: "b12", text: "((b2))", parentId: 11 },
+  ];
+  const refs = [[12, 2]];
+
+  let currentSettings = { levels: 4, searchCode: false, followRefs: true };
+  const baseRuntime = makeRuntime(nodes, currentSettings, refs);
+  const runtime = {
+    getSession: () => baseRuntime.getSession(),
+    getSettings: () => currentSettings,
+  };
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.2.0" }).tools;
+
+  const withRefs = await tool.execute({ query: "dentist friday" });
+  assert.equal(withRefs.ok, true);
+  assert.equal(withRefs.total, 1);
+  assert.equal("closest" in withRefs, false);
+  assert.equal(withRefs.results[0].uid, "b11");
+  assert.deepEqual(withRefs.results[0].evidence, [
+    {
+      uid: "b2",
+      text: "Call the dentist",
+      levels_down: 2,
+      terms: ["dentist"],
+      via_reference: true,
+    },
+  ]);
+
+  currentSettings = { levels: 4, searchCode: false, followRefs: false };
+  const withoutRefs = await tool.execute({ query: "dentist friday" });
+  assert.equal(withoutRefs.ok, true);
+  assert.equal(withoutRefs.total, 0);
+  assert.deepEqual(withoutRefs.results, []);
+  assert.deepEqual(withoutRefs.closest, []);
+});
+
+test("strata_search returns closest with without when total is 0 and respects limit", async () => {
+  const runtime = makeRuntime([
+    { id: 1, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 2, uid: "b2", text: "alpha beta", parentId: 1 },
+    { id: 10, uid: "pg2", text: "Page 2", isPage: true },
+    { id: 11, uid: "b11", text: "beta gamma", parentId: 10 },
+    { id: 20, uid: "pg3", text: "Page 3", isPage: true },
+    { id: 21, uid: "b21", text: "alpha gamma", parentId: 20 },
+  ]);
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.2.0" }).tools;
+
+  const out = await tool.execute({ query: "alpha beta gamma", limit: 2 });
+  assert.equal(out.ok, true);
+  assert.equal(out.total, 0);
+  assert.deepEqual(out.results, []);
+  assert.deepEqual(out.missing, []);
+  assert.equal(out.closest.length, 2);
+  assert.deepEqual(
+    out.closest.map((r) => ({ uid: r.uid, without: r.without, points: r.points })),
+    [
+      { uid: "b21", without: "beta", points: 2000 },
+      { uid: "b11", without: "alpha", points: 2000 },
+    ],
+  );
+
+  const oneMissing = await tool.execute({ query: "alpha beta zzq" });
+  assert.equal(oneMissing.ok, true);
+  assert.equal(oneMissing.total, 0);
+  assert.deepEqual(oneMissing.results, []);
+  assert.deepEqual(oneMissing.missing, ["zzq"]);
+  assert.equal(oneMissing.closest.length, 1);
+  assert.equal(oneMissing.closest[0].uid, "b2");
+  assert.equal(oneMissing.closest[0].without, "zzq");
 });

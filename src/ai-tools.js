@@ -16,7 +16,7 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it, ranked by outline distance (1000 per term at mark 0, 100 one level down, 10 two levels down). Use strata_search when concepts live in a parent and its children or in sibling branches under one heading. Supports \"exact phrases\" and -exclude terms. Returns each meeting point with its page, path, points, and the descendant evidence blocks (levels_down) that supplied each term. Depth defaults to the Levels setting (2 to 8); pass levels to override, and limit (1 to 25, default 10) to cap results.";
+  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it, including referenced blocks as one level down (when Follow block references is on), ranked by outline distance (1000 per term at mark 0, 100 one level down, 10 two levels down). Use strata_search when concepts live across a parent, its children, sibling branches, or block references. Supports \"exact phrases\" and -exclude terms. Returns each meeting point with page, path, points, and evidence (levels_down, via_reference). When a 3+ word search has total 0, closest returns near misses each tagged with without. Depth defaults to Levels (2 to 8); limit caps results (1 to 25, default 10).";
 
 const ALLOWED_PARAMS = new Set(["query", "levels", "limit"]);
 
@@ -89,6 +89,7 @@ function formatResult(item) {
       text: clipText(ev.text),
       levels_down: ev.mark,
       terms: [...ev.terms],
+      via_reference: Boolean(ev.viaRef),
     })),
   };
 }
@@ -144,7 +145,9 @@ function createSearchTool(runtime) {
           standalone: true,
         });
 
-        return {
+        const isClosest = Boolean(response.closest);
+        const exactTotal = isClosest ? 0 : response.total;
+        const payload = {
           ok: true,
           query: {
             include: [...response.query.include],
@@ -152,10 +155,16 @@ function createSearchTool(runtime) {
             ignored: [...response.query.ignored],
           },
           levels,
-          total: response.total,
+          total: exactTotal,
           missing: [...(response.missingTerms || [])],
-          results: response.results.map(formatResult),
+          results: isClosest ? [] : response.results.map(formatResult),
         };
+        if (exactTotal === 0) {
+          payload.closest = isClosest
+            ? response.results.map((item) => ({ ...formatResult(item), without: item.without }))
+            : [];
+        }
+        return payload;
       } catch (error) {
         return { ok: false, error: String(error?.message || error) };
       }
