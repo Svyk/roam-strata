@@ -49,22 +49,27 @@ Worked examples (terms: pepper, salt, steak). These three are unit tests.
 Input: for each included term a list of hit node ids, for each excluded term the same, a
 `parentOf(id)` function (undefined for a page), `maxLevels`, and an optional `skip` set.
 
-1. Remove hits that are in `skip`.
+1. Remove hits that are in `skip`. `missing` is taken here, before page pruning: a term
+   that has hits only on other pages is not missing.
 2. Page pruning (speed only, must not change results): find each hit's page (walk
    `parentOf` to the root, memoized). Keep only hits on pages that have at least one hit of
    every included term.
 3. Buckets. For each term build `best: Map<node, mark>` and `source: Map<node, hitId>`.
    For each hit `h`: `node = h, m = 0`; while `node` is defined and `m <= maxLevels`:
    if `best` has `node` with a mark `<= m`, stop this walk; else set `best[node] = m`,
-   `source[node] = h`; then `node = parentOf(node)`, `m += 1`.
+   `source[node] = h`; then `node = parentOf(node)`, `m += 1`. Walk the hits in
+   descending id order, so among hits at the same smallest mark the largest id is the
+   evidence.
 4. Results are the nodes present in every included term's `best`. Iterate the smallest map.
 5. Exclusion: build the same `best` map for each excluded term. Drop a result that appears
    in any of them (the excluded text is in it or within `maxLevels` under it).
-6. Dominance pruning. A result `P` is dominated when one of its children `C` is also a
-   result and, for every included term, `mark(P, t) == mark(C, t) + 1`. Dominated results
-   are removed: they only repeat a better result one level down. Check each result against
-   its parent only. A parent that holds a term itself, or whose terms arrive through two
-   different children, is not dominated and stays.
+6. Hidden parents. A result `P` is hidden when some result below it, at any depth, has
+   more units than `P`. The better result is inside `P`, and `P` shows up in its path.
+   Equal units do not hide: with one term, a block and its child that both hold the term
+   are both listed. This also removes the chain of parents above a full hit (each one
+   scores a tenth of the one below). Compare against every result that survived step 5,
+   whether or not that one is hidden itself. Implementation: from each result walk
+   `parentOf` to the root and hide every result on the way that has fewer units.
 7. Sort by units, largest first. Ties: larger node id first (newer blocks first).
 
 A one-term search therefore returns every node containing the term, newest first.
@@ -77,7 +82,7 @@ missing: number[] }` where `missing` lists the indexes of included terms with ze
 
 `test/engine.test.js` includes a brute-force reference written straight from section 1
 (for every node, walk its whole subtree to depth `maxLevels`, take the min mark per term,
-then apply exclusion, dominance and the sort). Run both on at least 200 seeded random
+then apply exclusion, hidden parents and the sort). Run both on at least 200 seeded random
 forests (30 to 300 nodes, 1 to 4 terms, random `maxLevels` 1 to 5, some excluded terms,
 some title hits) and require identical output. Use a small seeded generator in the test
 file, not `Math.random()`.
@@ -91,6 +96,8 @@ file, not `Math.random()`.
 - Stop words are ignored unless quoted, and unless nothing else would be left:
   `a an and are as at be by for from in is it of on or that the this to was with`.
 - At most 8 included and 4 excluded terms; extra ones are ignored.
+- The length and stop-word rules also apply to unquoted excluded terms. An ignored
+  excluded term is listed in `ignored` with its leading `-`.
 - `parseQuery(text)` returns `{ include: string[], exclude: string[], ignored: string[] }`.
 
 ## 4. Roam data access
@@ -195,11 +202,16 @@ its input.
   else `These words never meet within 4 levels.`
 - Row, top to bottom:
   1. path, muted and small: `Page › parent › parent` (middle truncated),
-  2. the result's own text on one line, cut around the first matched term when long, the
-     matched terms marked,
+  2. the result's own text on one line, the matched terms marked. When the text is longer
+     than the line, show a short window around the first occurrence of each term the block
+     holds, in text order, overlapping windows merged, joined by ` … `, so every term the
+     block holds is visible,
   3. up to 3 evidence lines, nearest first, each indented one step per mark (at most 4)
      behind a quiet `↳`, matched terms marked; `+N more` when there are more.
   No scores, badges or pills in the row.
+- Row text (path, result line, evidence lines) is shown with Roam's emphasis markers
+  removed: `**`, `__`, `^^`, `~~`. Nothing else is rewritten. Matching still runs on the
+  stored text; marking runs on the cleaned text.
 - All graph text is put in the DOM with `textContent` or text nodes. Never `innerHTML`.
 - Keys, handled only while the window is open, on the dialog element (nothing on
   `document` or `window`): ↑/↓ move, PageUp/PageDown move by 8, Enter opens the result in
@@ -260,7 +272,8 @@ and to MCP with no change on its side. Do not also call `extensionAPI.ai.addTool
 
 - `strata_search`, read-only. Parameters: `query` (string, required), `levels` (integer
   2 to 8, optional), `limit` (integer 1 to 25, default 10).
-- Returns `{ ok, query: { include, exclude, ignored }, levels, total, results: [{ uid,
+- Returns `{ ok, query: { include, exclude, ignored }, levels, total, missing: [string]
+  (included terms no block or page has), results: [{ uid,
   type: "block" | "page", page, path: [string], text, points, evidence: [{ uid, text,
   levels_down, terms }] }] }`. Texts are cut at 300 characters. On failure
   `{ ok: false, error }`. Invalid parameters are refused, not coerced.
@@ -288,8 +301,9 @@ generated-artifact check). Tests use `node --test` only, no DOM library.
 
 - `test/query.test.js`: every rule in section 3.
 - `test/engine.test.js`: the three worked examples; level cap (a term at `maxLevels + 1`
-  gives no result); dominance (ancestors of a full hit are gone; a meeting point fed by two
-  children stays; a parent holding a term itself stays); page title as a hit; exclusion;
+  gives no result); hidden parents (ancestors of a full hit are gone; a page whose title
+  holds one term is gone when a block on it holds all terms; a meeting point with no
+  better result under it stays; equal units both stay); page title as a hit; exclusion;
   `skip`; one term; `missing`; the brute-force gate of section 2.2.
 - `test/search.test.js`: a fake adapter over an in-memory outline: view model shape, path
   order, evidence merge, paging, term cache reuse (scan called once per term), stale index
