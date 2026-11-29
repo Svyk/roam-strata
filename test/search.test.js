@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createRoamDataAdapter, escapeTermPattern } from "../src/roam-data.js";
-import { createSearchSession } from "../src/search.js";
+import { createSearchSession, mergeNearMissRuns } from "../src/search.js";
 
-function createFakeOutline(initialNodes) {
+function createFakeOutline(initialNodes, initialRefs = []) {
   const nodes = new Map();
   const parents = new Map();
+  const referrers = new Map();
   const codeBlocks = new Set();
 
   function addNode({ id, uid, text, isPage = false, parentId = undefined, isCode = false }) {
@@ -15,7 +16,13 @@ function createFakeOutline(initialNodes) {
     if (isCode) codeBlocks.add(id);
   }
 
+  function addRef(referrerId, targetId) {
+    if (!referrers.has(targetId)) referrers.set(targetId, []);
+    referrers.get(targetId).push(referrerId);
+  }
+
   for (const n of initialNodes) addNode(n);
+  for (const [r, x] of initialRefs) addRef(r, x);
 
   function pageOf(id) {
     let cur = id;
@@ -34,8 +41,11 @@ function createFakeOutline(initialNodes) {
   const adapter = {
     async buildIndex() {
       stats.buildIndexCalls += 1;
+      const clonedRefs = new Map();
+      for (const [k, v] of referrers) clonedRefs.set(k, [...v]);
       return {
         parents: new Map(parents),
+        referrers: clonedRefs,
         codeBlocks: new Set(codeBlocks),
       };
     },
@@ -79,6 +89,7 @@ function createFakeOutline(initialNodes) {
     adapter,
     stats,
     addNode,
+    addRef,
     setScanHook(fn) { scanHook = fn; },
   };
 }
@@ -101,6 +112,7 @@ test("search returns the spec view model shape, page-first path, and merged evid
   const res = await session.search("pepper salt steak", { maxLevels: 4 });
   assert.equal(res.cancelled, false);
   assert.equal(res.total, 1);
+  assert.equal(res.closest, false);
   assert.deepEqual(res.missing, []);
   assert.equal(outline.stats.pullCalls.length, 1);
 
@@ -117,9 +129,10 @@ test("search returns the spec view model shape, page-first path, and merged evid
     points: 210,
     marks: [1, 1, 2],
     evidence: [
-      { uid: "b4", text: "Salt and pepper the dressing", mark: 1, terms: ["pepper", "salt"] },
-      { uid: "b6", text: "Steak", mark: 2, terms: ["steak"] },
+      { uid: "b4", text: "Salt and pepper the dressing", mark: 1, terms: ["pepper", "salt"], viaRef: false },
+      { uid: "b6", text: "Steak", mark: 2, terms: ["steak"], viaRef: false },
     ],
+    without: null,
   });
 });
 
@@ -285,6 +298,9 @@ test("roam-data adapter escapes special terms, passes patterns as inputs, and co
             if (query.includes(":block/children")) {
               return makeReadOnlyProxy([makeReadOnlyProxy([2, 1])]);
             }
+            if (query.includes(":block/refs")) {
+              return makeReadOnlyProxy([makeReadOnlyProxy([3, 2]), makeReadOnlyProxy([4, 2])]);
+            }
             if (query.includes(":block/string") && inputs[0] === "^\\s*```") {
               return makeReadOnlyProxy([makeReadOnlyProxy([99])]);
             }
@@ -317,6 +333,7 @@ test("roam-data adapter escapes special terms, passes patterns as inputs, and co
   const adapter = createRoamDataAdapter(fakeRoamApi, { yieldTurn: () => Promise.resolve() });
   const index = await adapter.buildIndex();
   assert.equal(index.parents.get(2), 1);
+  assert.deepEqual(index.referrers.get(2), [3, 4]);
   assert.equal(index.codeBlocks.has(99), true);
 
   const scan = await adapter.scanTerm("c++");
@@ -604,6 +621,7 @@ test("roam-data adapter falls back to synchronous fast.q and pull_many when data
       fast: {
         q(query, ...inputs) {
           if (query.includes(":block/children")) return [[2, 1]];
+          if (query.includes(":block/refs")) return [[7, 2]];
           if (query.includes(":block/string") && inputs[0] === "^\\s*```") return [[50]];
           if (query.includes(":block/string")) return [[2]];
           if (query.includes(":node/title")) return [[1]];
@@ -628,6 +646,7 @@ test("roam-data adapter falls back to synchronous fast.q and pull_many when data
   const adapter = createRoamDataAdapter(syncRoamApi, { yieldTurn: () => Promise.resolve() });
   const index = await adapter.buildIndex();
   assert.equal(index.parents.get(2), 1);
+  assert.deepEqual(index.referrers.get(2), [7]);
   assert.equal(index.codeBlocks.has(50), true);
 
   const scan = await adapter.scanTerm("pepper");
@@ -636,4 +655,221 @@ test("roam-data adapter falls back to synchronous fast.q and pull_many when data
   const pulled = await adapter.pullNodes([1, 2]);
   assert.equal(pulled.get(1).text, "Sync Page");
   assert.equal(pulled.get(2).text, "sync pepper");
+});
+
+test("referrers reach the engine when followRefs is on, and are ignored when followRefs is off", async () => {
+  const outline = createFakeOutline(
+    [
+      { id: 1, uid: "pg1", text: "Health Project", isPage: true },
+      { id: 2, uid: "b2", text: "Call the dentist", parentId: 1 },
+      { id: 10, uid: "pg2", text: "Daily Notes", isPage: true },
+      { id: 11, uid: "b11", text: "Friday plan", parentId: 10 },
+      { id: 12, uid: "b12", text: "((b2))", parentId: 11 },
+    ],
+    [[12, 2]],
+  );
+
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  const onRes = await session.search("dentist friday", { followRefs: true });
+  assert.equal(onRes.total, 1);
+  assert.equal(onRes.closest, false);
+  assert.equal(onRes.results[0].uid, "b11");
+  assert.equal(onRes.results[0].points, 1010);
+  assert.deepEqual(onRes.results[0].evidence, [
+    { uid: "b2", text: "Call the dentist", mark: 2, terms: ["dentist"], viaRef: true },
+  ]);
+
+  const offRes = await session.search("dentist friday", { followRefs: false });
+  assert.equal(offRes.total, 0);
+  assert.equal(offRes.closest, false);
+  assert.deepEqual(offRes.results, []);
+});
+
+test("near misses: one absent term drops only that term and tags results with without", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Recipes", isPage: true },
+    { id: 2, uid: "b2", text: "Pepper Steak", parentId: 1 },
+    { id: 3, uid: "b3", text: "Add salt", parentId: 2 },
+  ]);
+
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  const res = await session.search("pepper salt zzq");
+  assert.equal(res.closest, true);
+  assert.equal(res.total, 1);
+  assert.deepEqual(res.missing, [2]);
+  assert.deepEqual(res.missingTerms, ["zzq"]);
+  assert.equal(res.results.length, 1);
+  assert.equal(res.results[0].uid, "b2");
+  assert.equal(res.results[0].without, "zzq");
+  assert.deepEqual(res.results[0].evidence, [
+    { uid: "b3", text: "Add salt", mark: 1, terms: ["salt"], viaRef: false },
+  ]);
+});
+
+test("near misses: merges each-term-dropped runs with higher units winning, then earlier dropped term on ties", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 2, uid: "b2", text: "alpha beta", parentId: 1 },        // without gamma -> 2000
+    { id: 10, uid: "pg2", text: "Page 2", isPage: true },
+    { id: 11, uid: "b11", text: "beta gamma", parentId: 10 },      // without alpha -> 2000 (higher id than b2)
+    { id: 20, uid: "pg3", text: "Page 3", isPage: true },
+    { id: 21, uid: "b21", text: "alpha only", parentId: 20 },      // without beta -> 1100
+    { id: 22, uid: "b22", text: "gamma child", parentId: 21 },
+  ]);
+
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  const res = await session.search("alpha beta gamma");
+  assert.equal(res.closest, true);
+  assert.equal(res.total, 3);
+  assert.deepEqual(res.missing, []);
+  assert.deepEqual(res.missingTerms, []);
+
+  assert.deepEqual(
+    res.results.map((r) => ({ uid: r.uid, without: r.without, points: r.points })),
+    [
+      { uid: "b11", without: "alpha", points: 2000 },
+      { uid: "b2", without: "gamma", points: 2000 },
+      { uid: "b21", without: "beta", points: 1100 },
+    ],
+  );
+  assert.deepEqual(res.results[2].evidence, [
+    { uid: "b22", text: "gamma child", mark: 1, terms: ["gamma"], viaRef: false },
+  ]);
+
+  // Direct merge tie-rule verification when the same node appears in multiple runs
+  const merged = mergeNearMissRuns([
+    {
+      dropIndex: 2,
+      without: "gamma",
+      terms: ["alpha", "beta"],
+      results: [
+        { id: 5, units: 110_000_000, points: 1100, marks: [0, 1], evidence: [5, 6], viaRef: [false, false] },
+        { id: 8, units: 200_000_000, points: 2000, marks: [0, 0], evidence: [8, 8], viaRef: [false, false] },
+      ],
+    },
+    {
+      dropIndex: 0,
+      without: "alpha",
+      terms: ["beta", "gamma"],
+      results: [
+        { id: 5, units: 200_000_000, points: 2000, marks: [0, 0], evidence: [5, 5], viaRef: [false, false] },
+        { id: 8, units: 200_000_000, points: 2000, marks: [0, 0], evidence: [8, 8], viaRef: [false, false] },
+      ],
+    },
+    {
+      dropIndex: 1,
+      without: "beta",
+      terms: ["alpha", "gamma"],
+      results: [
+        { id: 5, units: 200_000_000, points: 2000, marks: [0, 0], evidence: [5, 5], viaRef: [false, false] },
+      ],
+    },
+  ]);
+
+  assert.deepEqual(
+    merged.map((m) => ({ id: m.id, units: m.units, without: m.without })),
+    [
+      { id: 8, units: 200_000_000, without: "alpha" },
+      { id: 5, units: 200_000_000, without: "alpha" },
+    ],
+  );
+});
+
+test("near misses: two absent terms and 2-term queries produce no near misses", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 2, uid: "b2", text: "pepper note", parentId: 1 },
+    { id: 3, uid: "pg2", text: "Page 2", isPage: true },
+    { id: 4, uid: "b4", text: "salt note", parentId: 3 },
+  ]);
+
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  // Two absent terms -> no near misses
+  const twoMissing = await session.search("pepper zzq1 zzq2");
+  assert.equal(twoMissing.closest, false);
+  assert.equal(twoMissing.total, 0);
+  assert.deepEqual(twoMissing.missingTerms, ["zzq1", "zzq2"]);
+  assert.deepEqual(twoMissing.results, []);
+
+  // 2-term query with one absent term -> no near misses
+  const twoTermAbsent = await session.search("pepper zzq1");
+  assert.equal(twoTermAbsent.closest, false);
+  assert.equal(twoTermAbsent.total, 0);
+  assert.deepEqual(twoTermAbsent.missingTerms, ["zzq1"]);
+  assert.deepEqual(twoTermAbsent.results, []);
+
+  // 2-term query with both present separately -> no near misses
+  const twoTermSplit = await session.search("pepper salt");
+  assert.equal(twoTermSplit.closest, false);
+  assert.equal(twoTermSplit.total, 0);
+  assert.deepEqual(twoTermSplit.missingTerms, []);
+  assert.deepEqual(twoTermSplit.results, []);
+});
+
+test("near misses: paging works over the merged list", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 2, uid: "pg2", text: "Page 2", isPage: true },
+  ];
+  for (let i = 10; i < 14; i += 1) {
+    nodes.push({ id: i, uid: `ab${i}`, text: "alpha beta", parentId: 1 });
+  }
+  for (let i = 20; i < 23; i += 1) {
+    nodes.push({ id: i, uid: `bg${i}`, text: "beta gamma", parentId: 2 });
+  }
+  const outline = createFakeOutline(nodes);
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    yieldTurn: () => Promise.resolve(),
+    pageSize: 3,
+  });
+
+  const page1 = await session.search("alpha beta gamma", { limit: 3 });
+  assert.equal(page1.closest, true);
+  assert.equal(page1.total, 7);
+  assert.equal(page1.hasMore, true);
+  assert.deepEqual(
+    page1.results.map((r) => [r.uid, r.without]),
+    [
+      ["bg22", "alpha"],
+      ["bg21", "alpha"],
+      ["bg20", "alpha"],
+    ],
+  );
+
+  const page2 = await page1.loadMore(3);
+  assert.equal(page2.cancelled, false);
+  assert.equal(page2.total, 7);
+  assert.equal(page2.hasMore, true);
+  assert.deepEqual(
+    page2.results.map((r) => [r.uid, r.without]),
+    [
+      ["ab13", "gamma"],
+      ["ab12", "gamma"],
+      ["ab11", "gamma"],
+    ],
+  );
+
+  const page3 = await page1.loadMore(3);
+  assert.equal(page3.hasMore, false);
+  assert.deepEqual(
+    page3.results.map((r) => [r.uid, r.without]),
+    [["ab10", "gamma"]],
+  );
 });

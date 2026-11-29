@@ -1,5 +1,7 @@
 const EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
 
+const REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
+
 // Pattern is always passed as a query input, never spliced into query text.
 const BLOCK_TERM_QUERY =
   "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
@@ -71,9 +73,27 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
 
       await pause();
 
+      const refRows = await runQuery(REFS_QUERY);
+      const referrers = new Map();
+      if (refRows) {
+        for (let i = 0; i < refRows.length; i += 1) {
+          const row = refRows[i];
+          const referrer = row[0];
+          const target = row[1];
+          let list = referrers.get(target);
+          if (!list) {
+            list = [];
+            referrers.set(target, list);
+          }
+          list.push(referrer);
+        }
+      }
+
+      await pause();
+
       const codeRows = await runQuery(BLOCK_TERM_QUERY, CODE_BLOCKS_PATTERN);
       const codeBlocks = new Set(copyColumnZero(codeRows));
-      return { parents, codeBlocks };
+      return { parents, referrers, codeBlocks };
     },
 
     async scanTerm(term) {

@@ -174,14 +174,14 @@ test("mergeEvidence omits mark-0 hits, merges terms on the same block, and sorts
   ]);
 
   const evidence = mergeEvidence(
-    { id: 2, marks: [0, 2, 1, 1], evidence: [2, 5, 3, 3] },
+    { id: 2, marks: [0, 2, 1, 1], evidence: [2, 5, 3, 3], viaRef: [false, true, false, false] },
     ["salad", "steak", "pepper", "salt"],
     nodes,
   );
 
   assert.deepEqual(evidence, [
-    { uid: "b3", text: "Salt and pepper the dressing", mark: 1, terms: ["pepper", "salt"] },
-    { uid: "b5", text: "Steak", mark: 2, terms: ["steak"] },
+    { uid: "b3", text: "Salt and pepper the dressing", mark: 1, terms: ["pepper", "salt"], viaRef: false },
+    { uid: "b5", text: "Steak", mark: 2, terms: ["steak"], viaRef: true },
   ]);
 });
 

@@ -395,16 +395,18 @@ export function truncatePath(path, maxChars = 76) {
 
 export function mergeEvidence(rankedResult, terms, nodeById) {
   const byHitId = new Map();
-  const { marks, evidence } = rankedResult;
+  const { marks, evidence, viaRef } = rankedResult;
 
   for (let i = 0; i < terms.length; i += 1) {
     const mark = marks[i];
     if (mark === 0) continue;
     const hitId = evidence[i];
+    const isRef = Boolean(viaRef?.[i]);
     const existing = byHitId.get(hitId);
     if (existing) {
       existing.terms.push(terms[i]);
       if (mark < existing.mark) existing.mark = mark;
+      if (isRef) existing.viaRef = true;
     } else {
       const node = nodeById.get(hitId);
       if (!node || !node.uid) continue;
@@ -413,6 +415,7 @@ export function mergeEvidence(rankedResult, terms, nodeById) {
         text: node.text,
         mark,
         terms: [terms[i]],
+        viaRef: isRef,
         firstIndex: i,
       });
     }
@@ -421,10 +424,11 @@ export function mergeEvidence(rankedResult, terms, nodeById) {
   const merged = [...byHitId.values()];
   merged.sort((a, b) => (a.mark - b.mark) || (a.firstIndex - b.firstIndex));
 
-  return merged.map(({ uid, text, mark, terms: matchedTerms }) => ({
+  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef }) => ({
     uid,
     text,
     mark,
     terms: matchedTerms,
+    viaRef: isRef,
   }));
 }

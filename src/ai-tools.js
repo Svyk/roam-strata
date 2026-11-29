@@ -133,12 +133,13 @@ function createSearchTool(runtime) {
       try {
         const settings = typeof runtime.getSettings === "function"
           ? runtime.getSettings()
-          : { levels: 4, searchCode: false };
+          : { levels: 4, searchCode: false, followRefs: true };
         const levels = checked.levels ?? settings.levels;
         const session = runtime.getSession();
         const response = await session.search(checked.query, {
           maxLevels: levels,
           searchCode: settings.searchCode,
+          followRefs: settings.followRefs ?? true,
           limit: checked.limit,
           standalone: true,
         });

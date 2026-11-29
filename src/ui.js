@@ -464,6 +464,7 @@ export function createSearchWindow({
       const response = await searchSession.search(queryText, {
         maxLevels: currentSettings.levels,
         searchCode: currentSettings.searchCode,
+        followRefs: currentSettings.followRefs,
       });
       if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;

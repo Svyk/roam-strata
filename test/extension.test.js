@@ -44,10 +44,11 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
 
   assert.equal(api.calls.filter(([name]) => name === "command:add").length, 1);
   assert.equal(api.calls.filter(([name]) => name === "command:remove").length, 1);
-  assert.deepEqual(api.calls.slice(0, 5), [
+  assert.deepEqual(api.calls.slice(0, 6), [
     ["setting:set", "levels", "4"],
     ["setting:set", "search-code", false],
     ["setting:set", "preview", true],
+    ["setting:set", "follow-refs", true],
     ["panel:create", "Strata"],
     ["command:add", "Strata: Search across blocks"],
   ]);
@@ -71,7 +72,15 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
     levels: 4,
     searchCode: false,
     preview: true,
+    followRefs: true,
   });
+
+  const offApi = {
+    settings: {
+      get: (id) => (id === "follow-refs" ? false : null),
+    },
+  };
+  assert.equal(readSettings(offApi).followRefs, false);
 
   assert.equal(parseLevels("1"), 2);
   assert.equal(parseLevels("6"), 6);
@@ -80,7 +89,9 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
 
   const panel = createSettingsPanel();
   assert.equal(panel.tabTitle, "Strata");
-  assert.deepEqual(panel.settings.map((s) => s.id), ["levels", "search-code", "preview"]);
+  assert.deepEqual(panel.settings.map((s) => s.id), ["levels", "search-code", "preview", "follow-refs"]);
+  assert.equal(panel.settings[3].name, "Follow block references");
+  assert.equal(panel.settings[3].action.type, "switch");
   assert.deepEqual(panel.settings[0].action.items, ["2", "3", "4", "5", "6", "7", "8"]);
 });
 

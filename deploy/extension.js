@@ -4,12 +4,14 @@
 var SETTING_IDS = Object.freeze({
   levels: "levels",
   searchCode: "search-code",
-  preview: "preview"
+  preview: "preview",
+  followRefs: "follow-refs"
 });
 var SETTING_DEFAULTS = Object.freeze({
   levels: 4,
   searchCode: false,
-  preview: true
+  preview: true,
+  followRefs: true
 });
 var LEVEL_MIN = 2;
 var LEVEL_MAX = 8;
@@ -25,10 +27,12 @@ function readSettings(extensionAPI) {
   const rawLevels = get(SETTING_IDS.levels);
   const rawSearchCode = get(SETTING_IDS.searchCode);
   const rawPreview = get(SETTING_IDS.preview);
+  const rawFollowRefs = get(SETTING_IDS.followRefs);
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
     searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
-    preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview)
+    preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview),
+    followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs)
   };
 }
 async function initializeSettings(extensionAPI) {
@@ -41,6 +45,9 @@ async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.preview) == null) {
     await extensionAPI.settings.set(SETTING_IDS.preview, SETTING_DEFAULTS.preview);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.followRefs) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.followRefs, SETTING_DEFAULTS.followRefs);
   }
 }
 function createSettingsPanel() {
@@ -68,6 +75,14 @@ function createSettingsPanel() {
         id: SETTING_IDS.preview,
         name: "Preview",
         description: "Show a read-only preview of the selected result.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.followRefs,
+        name: "Follow block references",
+        description: "Count a referenced block as one level below the block that references it.",
         action: {
           type: "switch"
         }
@@ -177,12 +192,13 @@ function createSearchTool(runtime) {
         return { ok: false, error: "Strata is not running." };
       }
       try {
-        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : { levels: 4, searchCode: false };
+        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : { levels: 4, searchCode: false, followRefs: true };
         const levels = checked.levels ?? settings.levels;
         const session = runtime.getSession();
         const response = await session.search(checked.query, {
           maxLevels: levels,
           searchCode: settings.searchCode,
+          followRefs: settings.followRefs ?? true,
           limit: checked.limit,
           standalone: true
         });
@@ -228,6 +244,7 @@ function installStrataExtensionTools(win, registration) {
 
 // src/roam-data.js
 var EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
+var REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
 var BLOCK_TERM_QUERY = "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
 var PAGE_TERM_QUERY = "[:find ?p :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
 var CODE_BLOCKS_PATTERN = "^\\s*```";
@@ -283,9 +300,25 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
         }
       }
       await pause();
+      const refRows = await runQuery(REFS_QUERY);
+      const referrers = /* @__PURE__ */ new Map();
+      if (refRows) {
+        for (let i = 0; i < refRows.length; i += 1) {
+          const row = refRows[i];
+          const referrer = row[0];
+          const target = row[1];
+          let list = referrers.get(target);
+          if (!list) {
+            list = [];
+            referrers.set(target, list);
+          }
+          list.push(referrer);
+        }
+      }
+      await pause();
       const codeRows = await runQuery(BLOCK_TERM_QUERY, CODE_BLOCKS_PATTERN);
       const codeBlocks = new Set(copyColumnZero(codeRows));
-      return { parents, codeBlocks };
+      return { parents, referrers, codeBlocks };
     },
     async scanTerm(term) {
       const pattern = escapeTermPattern(term);
@@ -988,15 +1021,17 @@ function truncatePath(path, maxChars = 76) {
 }
 function mergeEvidence(rankedResult, terms, nodeById) {
   const byHitId = /* @__PURE__ */ new Map();
-  const { marks, evidence } = rankedResult;
+  const { marks, evidence, viaRef } = rankedResult;
   for (let i = 0; i < terms.length; i += 1) {
     const mark = marks[i];
     if (mark === 0) continue;
     const hitId = evidence[i];
+    const isRef = Boolean(viaRef?.[i]);
     const existing = byHitId.get(hitId);
     if (existing) {
       existing.terms.push(terms[i]);
       if (mark < existing.mark) existing.mark = mark;
+      if (isRef) existing.viaRef = true;
     } else {
       const node = nodeById.get(hitId);
       if (!node || !node.uid) continue;
@@ -1005,17 +1040,19 @@ function mergeEvidence(rankedResult, terms, nodeById) {
         text: node.text,
         mark,
         terms: [terms[i]],
+        viaRef: isRef,
         firstIndex: i
       });
     }
   }
   const merged = [...byHitId.values()];
   merged.sort((a, b) => a.mark - b.mark || a.firstIndex - b.firstIndex);
-  return merged.map(({ uid, text, mark, terms: matchedTerms }) => ({
+  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef }) => ({
     uid,
     text,
     mark,
-    terms: matchedTerms
+    terms: matchedTerms,
+    viaRef: isRef
   }));
 }
 
@@ -1045,6 +1082,25 @@ function collectIdsForSlice(slice, parents) {
   }
   return [...ids];
 }
+function mergeNearMissRuns(runs) {
+  const mergedById = /* @__PURE__ */ new Map();
+  for (const { dropIndex, without, terms, results } of runs) {
+    for (const item of results) {
+      const prev = mergedById.get(item.id);
+      if (!prev || item.units > prev.units || item.units === prev.units && dropIndex < prev.dropIndex) {
+        mergedById.set(item.id, {
+          ...item,
+          without,
+          dropIndex,
+          terms
+        });
+      }
+    }
+  }
+  return [...mergedById.values()].sort(
+    (a, b) => b.units - a.units || b.id - a.id
+  );
+}
 function buildViewModels(slice, terms, parents, nodeById) {
   const parentOf = (id) => parents.get(id);
   const models = [];
@@ -1052,7 +1108,8 @@ function buildViewModels(slice, terms, parents, nodeById) {
     const node = nodeById.get(item.id);
     if (!node || !node.uid) continue;
     const path = buildPath(item.id, parentOf, nodeById);
-    const evidence = mergeEvidence(item, terms, nodeById);
+    const itemTerms = item.terms || terms;
+    const evidence = mergeEvidence(item, itemTerms, nodeById);
     models.push({
       uid: node.uid,
       isPage: Boolean(node.isPage),
@@ -1062,7 +1119,8 @@ function buildViewModels(slice, terms, parents, nodeById) {
       path,
       points: item.points,
       marks: item.marks,
-      evidence
+      evidence,
+      without: item.without ?? null
     });
   }
   return models;
@@ -1090,6 +1148,7 @@ function createSearchSession({
     const built = await adapter.buildIndex();
     const builtIndex = {
       parents: built.parents,
+      referrers: built.referrers || /* @__PURE__ */ new Map(),
       codeBlocks: built.codeBlocks,
       knownRoots: /* @__PURE__ */ new Set(),
       builtAt: now()
@@ -1144,6 +1203,7 @@ function createSearchSession({
       const {
         maxLevels = 4,
         searchCode = false,
+        followRefs = true,
         limit = pageSize,
         standalone = false,
         isCancelled: externalCancelled = null
@@ -1163,6 +1223,7 @@ function createSearchSession({
             query: parsed,
             levels: maxLevels,
             total: 0,
+            closest: false,
             missing: [],
             missingTerms: [],
             results: [],
@@ -1212,26 +1273,65 @@ function createSearchSession({
           break;
         }
         const parentOf = (id) => index.parents.get(id);
+        const referrers = followRefs ? index.referrers : null;
+        const parentsOf = (id) => {
+          const real = index.parents.get(id);
+          const refs = referrers?.get(id);
+          if (real === void 0) return refs && refs.length > 0 ? refs : [];
+          if (!refs || refs.length === 0) return [real];
+          return [real, ...refs];
+        };
         const includeHits = includeScans.map((s) => [...s.blocks, ...s.pages]);
         const excludeHits = excludeScans.map((s) => [...s.blocks, ...s.pages]);
         const skip = searchCode ? null : index.codeBlocks;
         const ranked = rank({
           includeHits,
           excludeHits,
+          parentsOf,
           parentOf,
           maxLevels,
           skip
         });
+        let activeResults = ranked.results;
+        let isClosest = false;
+        if (ranked.total === 0 && parsed.include.length >= 3 && ranked.missing.length <= 1) {
+          const dropIndexes = ranked.missing.length === 1 ? [ranked.missing[0]] : parsed.include.map((_, idx) => idx);
+          const runs = [];
+          for (const dropIdx of dropIndexes) {
+            const subHits = includeHits.filter((_, idx) => idx !== dropIdx);
+            const subTerms = parsed.include.filter((_, idx) => idx !== dropIdx);
+            const subRanked = rank({
+              includeHits: subHits,
+              excludeHits,
+              parentsOf,
+              parentOf,
+              maxLevels,
+              skip
+            });
+            runs.push({
+              dropIndex: dropIdx,
+              without: parsed.include[dropIdx],
+              terms: subTerms,
+              results: subRanked.results
+            });
+          }
+          const merged = mergeNearMissRuns(runs);
+          if (merged.length > 0) {
+            activeResults = merged;
+            isClosest = true;
+          }
+        }
+        const activeRawTotal = activeResults.length;
         let cursor = 0;
         let dropped = 0;
         let loadingMore = false;
         const parentsSnapshot = index.parents;
         async function pullBatch(targetCount) {
           const collected = [];
-          while (collected.length < targetCount && cursor < ranked.results.length) {
+          while (collected.length < targetCount && cursor < activeResults.length) {
             const needed = targetCount - collected.length;
-            const nextEnd = Math.min(ranked.results.length, cursor + needed);
-            const slice = ranked.results.slice(cursor, nextEnd);
+            const nextEnd = Math.min(activeResults.length, cursor + needed);
+            const slice = activeResults.slice(cursor, nextEnd);
             const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
             const nodeById = await adapter.pullNodes(idsToPull);
             if (isCancelled()) return { cancelled: true, results: [] };
@@ -1246,45 +1346,47 @@ function createSearchSession({
         if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
         const loadMore = async (count = pageSize) => {
           if (isCancelled()) {
-            return { cancelled: true, results: [], hasMore: false, total: ranked.total - dropped };
+            return { cancelled: true, results: [], hasMore: false, total: activeRawTotal - dropped };
           }
           if (loadingMore) {
             return {
               cancelled: false,
               busy: true,
               results: [],
-              hasMore: cursor < ranked.results.length,
-              total: ranked.total - dropped
+              hasMore: cursor < activeResults.length,
+              total: activeRawTotal - dropped
             };
           }
-          if (cursor >= ranked.results.length) {
-            return { cancelled: false, results: [], hasMore: false, total: ranked.total - dropped };
+          if (cursor >= activeResults.length) {
+            return { cancelled: false, results: [], hasMore: false, total: activeRawTotal - dropped };
           }
           loadingMore = true;
           try {
             const batch = await pullBatch(count);
             if (batch.cancelled || isCancelled()) {
-              return { cancelled: true, results: [], hasMore: false, total: ranked.total - dropped };
+              return { cancelled: true, results: [], hasMore: false, total: activeRawTotal - dropped };
             }
             return {
               cancelled: false,
               results: batch.results,
-              hasMore: cursor < ranked.results.length,
-              total: ranked.total - dropped
+              hasMore: cursor < activeResults.length,
+              total: activeRawTotal - dropped
             };
           } finally {
             loadingMore = false;
           }
         };
+        const resolvedTotal = activeRawTotal - dropped;
         return {
           cancelled: false,
           query: parsed,
           levels: maxLevels,
-          total: ranked.total - dropped,
+          total: resolvedTotal,
+          closest: isClosest && resolvedTotal > 0,
           missing: ranked.missing,
           missingTerms: ranked.missing.map((i) => parsed.include[i]),
           results: firstBatch.results,
-          hasMore: cursor < ranked.results.length,
+          hasMore: cursor < activeResults.length,
           loadMore
         };
       } finally {
@@ -1836,7 +1938,8 @@ function createSearchWindow({
     try {
       const response = await searchSession.search(queryText, {
         maxLevels: currentSettings.levels,
-        searchCode: currentSettings.searchCode
+        searchCode: currentSettings.searchCode,
+        followRefs: currentSettings.followRefs
       });
       if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;
