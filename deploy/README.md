@@ -6,7 +6,7 @@ Strata is a Roam Research extension. It finds where the words of a search meet i
 
 Roam's built-in search matches each block on its own. Strata walks up from each matching block or page title and finds nodes that have every search term inside themselves or within `Levels` steps below them.
 
-Each term scores `1000 / 10^mark`, where `mark` is how many levels below the result the nearest hit sits (`0` in the node itself, `1` in a child, `2` in a grandchild). Results are sorted by total points, newest node first on ties. Ancestors that only repeat a child result one level further away are dropped.
+Each term scores `1000 / 10^mark`, where `mark` is how many levels below the result the nearest hit sits (`0` in the node itself, `1` in a child, `2` in a grandchild). Results are sorted by total points, newest node first on ties. A result is hidden when a result below it has more points (equal points both stay).
 
 Example for the search `pepper salt steak`:
 
@@ -36,7 +36,9 @@ Run **Strata: Search across blocks** from the Command Palette. There is no defau
 | `Alt+Enter` | Copy `((uid))` (or `[[Title]]` for a page) and keep the window open |
 | `Esc` | Close the window |
 
-Click a row to open it, or click an evidence line to open that evidence block. Click the backdrop to close.
+Click a row to open it, or click an evidence line to open that evidence block. Click the backdrop to close. Closing the window clears the outline and term caches.
+
+Long result lines show a short window around each matched term in the block, joined by ` … `. Row text is shown with Roam emphasis markers (`**`, `__`, `^^`, `~~`) removed.
 
 ## Settings
 
@@ -56,7 +58,7 @@ Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]
   - `query` (string, required): search terms, `"exact phrases"`, `-exclude`
   - `levels` (integer `2`–`8`, optional): overrides the Levels setting
   - `limit` (integer `1`–`25`, optional, default `10`): maximum results returned
-- Returns `{ ok, query, levels, total, results }`, where each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`). Texts are cut at 300 characters.
+- Returns `{ ok, query, levels, total, missing, results }`, where `missing` lists included terms no block or page holds, and each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`). Texts are cut at 300 characters.
 
 ## Not in v0.1
 
