@@ -1,8 +1,8 @@
 {
-  "name": "roam-extension-template",
+  "name": "roam-strata",
   "version": "0.1.0",
   "private": true,
-  "description": "Zero-runtime-dependency template for Roam Depot extensions",
+  "description": "Finds where the words of a search meet in the outline, when no single block has them all",
   "type": "module",
   "main": "extension.js",
   "scripts": {

@@ -13,16 +13,16 @@ export async function initializeSettings(extensionAPI) {
 
 export function createSettingsPanel() {
   return {
-    tabTitle: "Example Extension",
+    tabTitle: "Strata",
     settings: [
       {
         id: SETTING_IDS.includeTimestamp,
         name: "Include timestamp",
-        description: "Include the current time in the example command's console greeting.",
+        description: "Include the current time in the console greeting.",
         action: {
           type: "switch",
           onChange: (event) => {
-            console.info("[example-extension] Include timestamp:", event.target.checked);
+            console.info("[strata] Include timestamp:", event.target.checked);
           },
         },
       },

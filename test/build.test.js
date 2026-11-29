@@ -14,7 +14,7 @@ const root = new URL("../", import.meta.url);
 const rootPath = fileURLToPath(root);
 
 async function fixture(files) {
-  const directory = await mkdtemp(resolve(tmpdir(), "roam-template-bundle-"));
+  const directory = await mkdtemp(resolve(tmpdir(), "roam-strata-bundle-"));
   for (const [filename, content] of Object.entries(files)) {
     const target = resolve(directory, filename);
     await mkdir(resolve(target, ".."), { recursive: true });
@@ -39,7 +39,7 @@ test("build emits deterministic, matching browser ESM artifacts with a default e
   assert.match(rootJs, /export\s*\{[\s\S]*default/);
   const rebuilt = await bundleEntry({
     rootDirectory: rootPath,
-    banner: "/* Example Roam Extension v0.1.0 | MIT | generated; edit src/ */",
+    banner: "/* Strata v0.1.0 | MIT | generated; edit src/ */",
   });
   assert.equal(rebuilt, rootJs);
 
@@ -78,7 +78,7 @@ async function assertBundleFailure(source, expected) {
 
 test("browser bundle rejects an unresolved package hidden after same-line code", async () => {
   await assertBundleFailure(
-    'const marker = 1; import value from "definitely-not-installed-roam-template-package"; export default { marker, value };',
+    'const marker = 1; import value from "definitely-not-installed-roam-strata-package"; export default { marker, value };',
     /Could not resolve/,
   );
 });
@@ -98,7 +98,7 @@ test("browser bundle rejects a remote import hidden after a comment prefix", asy
 });
 
 test("build.sh performs a clean locked install and builds from another working directory", async () => {
-  const temporaryParent = await mkdtemp(resolve(tmpdir(), "roam-template-clean-"));
+  const temporaryParent = await mkdtemp(resolve(tmpdir(), "roam-strata-clean-"));
   const checkout = resolve(temporaryParent, "checkout");
   const elsewhere = resolve(temporaryParent, "elsewhere");
   try {
@@ -120,7 +120,7 @@ test("build.sh performs a clean locked install and builds from another working d
 });
 
 test("generated artifact verification detects drift", async () => {
-  const temporaryParent = await mkdtemp(resolve(tmpdir(), "roam-template-drift-"));
+  const temporaryParent = await mkdtemp(resolve(tmpdir(), "roam-strata-drift-"));
   const copyPath = resolve(temporaryParent, "repository");
   try {
     await cp(rootPath, copyPath, {

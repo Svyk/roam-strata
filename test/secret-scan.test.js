@@ -7,7 +7,7 @@ import test from "node:test";
 import { scanSecrets } from "../scripts/scan-secrets.mjs";
 
 test("secret scanner finds credentials and permits documented synthetic false positives", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "roam-template-secrets-"));
+  const root = await mkdtemp(resolve(tmpdir(), "roam-strata-secrets-"));
   const synthetic = ["sk", "-", "A".repeat(24)].join("");
   const fixture = resolve(root, "fixture.txt");
   try {

@@ -1,9 +1,4 @@
 /* Roam injects this stylesheet on load and removes it on unload. */
-:root {
-  --example-extension-accent: var(--roam-color-primary, #106ba3);
+.strata-root {
+  color: inherit;
 }
-
-.example-extension__accent {
-  color: var(--example-extension-accent);
-}
-

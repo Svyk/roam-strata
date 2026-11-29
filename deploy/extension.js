@@ -1,4 +1,4 @@
-/* Example Roam Extension v0.1.0 | MIT | generated; edit src/ */
+/* Strata v0.1.0 | MIT | generated; edit src/ */
 
 // src/lifecycle.js
 function isPromiseLike(value) {
@@ -14,7 +14,7 @@ function createLifecycle() {
   const add = (disposer) => {
     if (typeof disposer !== "function") throw new TypeError("A disposer must be a function");
     if (disposed) {
-      void callSafely(disposer).catch((error) => console.error("[example-extension] Late cleanup failed", error));
+      void callSafely(disposer).catch((error) => console.error("[strata] Late cleanup failed", error));
       return disposer;
     }
     disposers.push(disposer);
@@ -96,16 +96,16 @@ async function initializeSettings(extensionAPI) {
 }
 function createSettingsPanel() {
   return {
-    tabTitle: "Example Extension",
+    tabTitle: "Strata",
     settings: [
       {
         id: SETTING_IDS.includeTimestamp,
         name: "Include timestamp",
-        description: "Include the current time in the example command's console greeting.",
+        description: "Include the current time in the console greeting.",
         action: {
           type: "switch",
           onChange: (event) => {
-            console.info("[example-extension] Include timestamp:", event.target.checked);
+            console.info("[strata] Include timestamp:", event.target.checked);
           }
         }
       }
@@ -116,11 +116,11 @@ function createSettingsPanel() {
 // src/feature.js
 function greeting(extensionAPI, now = /* @__PURE__ */ new Date()) {
   const suffix = extensionAPI.settings.get(SETTING_IDS.includeTimestamp) ? ` at ${now.toLocaleTimeString()}` : "";
-  return `Hello from Example Extension${suffix}!`;
+  return `Hello from Strata${suffix}!`;
 }
 async function installExampleFeature({ extensionAPI, lifecycle }) {
   await lifecycle.command(extensionAPI.ui.commandPalette, {
-    label: "Example Extension: Say hello",
+    label: "Strata: Say hello",
     callback: () => console.info(greeting(extensionAPI))
   });
 }
@@ -136,7 +136,7 @@ async function onload({ extensionAPI, extension }) {
     await initializeSettings(extensionAPI);
     await lifecycle.settingsPanel(extensionAPI, createSettingsPanel());
     await installExampleFeature({ extensionAPI, lifecycle });
-    console.info(`[example-extension] Loaded v${extension?.version || "development"}`);
+    console.info(`[strata] Loaded v${extension?.version || "development"}`);
   } catch (error) {
     if (activeLifecycle === lifecycle) activeLifecycle = null;
     await lifecycle.dispose().catch((cleanupError) => console.error(cleanupError));
@@ -151,7 +151,7 @@ async function onunload() {
   const lifecycle = activeLifecycle;
   activeLifecycle = null;
   if (lifecycle) await lifecycle.dispose();
-  console.info("[example-extension] Unloaded");
+  console.info("[strata] Unloaded");
 }
 var extension_default = { onload, onunload };
 export {
