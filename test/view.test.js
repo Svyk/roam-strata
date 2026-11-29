@@ -10,33 +10,51 @@ import {
   truncatePath,
 } from "../src/view.js";
 
-test("highlightSegments matches case-insensitively without producing HTML", () => {
+test("highlightSegments matches case-insensitively with term indices and without producing HTML", () => {
   const segments = highlightSegments("<script>Salted Pepper Steak</script>", ["pepper", "salt"]);
   assert.deepEqual(segments, [
     { text: "<script>", match: false },
-    { text: "Salt", match: true },
+    { text: "Salt", match: true, term: 1 },
     { text: "ed ", match: false },
-    { text: "Pepper", match: true },
+    { text: "Pepper", match: true, term: 0 },
     { text: " Steak</script>", match: false },
   ]);
   assert.equal(segments.map((s) => s.text).join(""), "<script>Salted Pepper Steak</script>");
 });
 
-test("highlightSegments merges overlapping and adjacent terms cleanly", () => {
+test("highlightSegments resolves overlaps by earlier start then longer match, and keeps adjacent terms distinct", () => {
   const overlapping = highlightSegments("Fresh Black Peppercorns", ["black pepper", "pepper"]);
   assert.deepEqual(overlapping, [
     { text: "Fresh ", match: false },
-    { text: "Black Pepper", match: true },
+    { text: "Black Pepper", match: true, term: 0 },
     { text: "corns", match: false },
   ]);
 
+  // Earlier start wins even if its term index is larger
+  const earlierStart = highlightSegments("Fresh Black Peppercorns", ["pepper", "black pepper"]);
+  assert.deepEqual(earlierStart, [
+    { text: "Fresh ", match: false },
+    { text: "Black Pepper", match: true, term: 1 },
+    { text: "corns", match: false },
+  ]);
+
+  // Same start: longer match wins
+  const sameStart = highlightSegments("Salted", ["salt", "salted"]);
+  assert.deepEqual(sameStart, [
+    { text: "Salted", match: true, term: 1 },
+  ]);
+
+  // Adjacent terms keep their own term indices
   const adjacent = highlightSegments("Salted", ["salt", "ed"]);
-  assert.deepEqual(adjacent, [{ text: "Salted", match: true }]);
+  assert.deepEqual(adjacent, [
+    { text: "Salt", match: true, term: 0 },
+    { text: "ed", match: true, term: 1 },
+  ]);
 
   const punctuation = highlightSegments("Use c++ (b) at 50% for tri-o", ["c++", "(b)", "50%", "tri-o"]);
   assert.deepEqual(
-    punctuation.filter((s) => s.match).map((s) => s.text),
-    ["c++", "(b)", "50%", "tri-o"],
+    punctuation.filter((s) => s.match).map((s) => [s.text, s.term]),
+    [["c++", 0], ["(b)", 1], ["50%", 2], ["tri-o", 3]],
   );
 });
 
@@ -52,9 +70,9 @@ test("highlightSegments and snippetWindow preserve exact indices after length-ch
   const segments = highlightSegments(text, ["salt", "pepper"]);
   assert.deepEqual(segments, [
     { text: "İstanbul \u0130zmir ", match: false },
-    { text: "Salt", match: true },
+    { text: "Salt", match: true, term: 0 },
     { text: "ed ", match: false },
-    { text: "Pepper", match: true },
+    { text: "Pepper", match: true, term: 1 },
   ]);
   assert.equal(segments.map((s) => s.text).join(""), text);
 
@@ -289,4 +307,11 @@ test("snippetWindow snaps window edges to whitespace within 12 chars without cut
   const compoundSnippet = snippetWindow(compound, ["pepper"], 40);
   assert.ok(compoundSnippet.length <= 40);
   assert.ok(compoundSnippet.includes("special-pepper-term"), `expected intact token in "${compoundSnippet}"`);
+});
+
+test("snippetWindow defaults to the doubled 280-character budget", () => {
+  const longHighlight = `${"word ".repeat(40)}pepper${" context".repeat(40)}`;
+  const snippet = snippetWindow(longHighlight, ["pepper"]);
+  assert.ok(snippet.length > 140 && snippet.length <= 280, `expected 141..280, got ${snippet.length}`);
+  assert.ok(snippet.includes("pepper"));
 });

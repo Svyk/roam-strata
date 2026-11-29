@@ -5,7 +5,22 @@
   --strata-muted: color-mix(in srgb, var(--strata-fg, #182026) 60%, transparent);
   --strata-border: color-mix(in srgb, var(--strata-fg, #182026) 15%, transparent);
   --strata-selected: color-mix(in srgb, var(--strata-fg, #182026) 8%, transparent);
-  --strata-mark-bg: color-mix(in srgb, #f5c400 35%, transparent);
+  --strata-t0: #f5c400;
+  --strata-t1: #3ddc84;
+  --strata-t2: #ff6b9d;
+  --strata-t3: #5aa9ff;
+  --strata-t4: #ff9f43;
+  --strata-t5: #b388ff;
+  --strata-t6: #2ed9d9;
+  --strata-t7: #ff6b6b;
+  --strata-wash-0: color-mix(in srgb, var(--strata-t0) 42%, transparent);
+  --strata-wash-1: color-mix(in srgb, var(--strata-t1) 42%, transparent);
+  --strata-wash-2: color-mix(in srgb, var(--strata-t2) 42%, transparent);
+  --strata-wash-3: color-mix(in srgb, var(--strata-t3) 42%, transparent);
+  --strata-wash-4: color-mix(in srgb, var(--strata-t4) 42%, transparent);
+  --strata-wash-5: color-mix(in srgb, var(--strata-t5) 42%, transparent);
+  --strata-wash-6: color-mix(in srgb, var(--strata-t6) 42%, transparent);
+  --strata-wash-7: color-mix(in srgb, var(--strata-t7) 42%, transparent);
   width: min(1100px, 94vw);
   height: min(720px, 86vh);
   max-width: none;
@@ -106,6 +121,18 @@
   padding: 6px 0;
 }
 
+.strata-legend-exclude {
+  color: var(--strata-muted);
+}
+
+.strata-closest-heading {
+  padding: 6px 14px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--strata-muted);
+  border-bottom: 1px solid var(--strata-border);
+}
+
 .strata-empty {
   padding: 24px 16px;
   font-size: 13px;
@@ -128,19 +155,55 @@
   margin-bottom: 2px;
 }
 
+.strata-without {
+  color: var(--strata-muted);
+}
+
 .strata-line {
   font-size: 13.5px;
   line-height: 1.4;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .strata-mark {
-  background: var(--strata-mark-bg);
   color: inherit;
   border-radius: 2px;
   padding: 0 1px;
+}
+
+.strata-t0 {
+  background: var(--strata-wash-0);
+}
+
+.strata-t1 {
+  background: var(--strata-wash-1);
+}
+
+.strata-t2 {
+  background: var(--strata-wash-2);
+}
+
+.strata-t3 {
+  background: var(--strata-wash-3);
+}
+
+.strata-t4 {
+  background: var(--strata-wash-4);
+}
+
+.strata-t5 {
+  background: var(--strata-wash-5);
+}
+
+.strata-t6 {
+  background: var(--strata-wash-6);
+}
+
+.strata-t7 {
+  background: var(--strata-wash-7);
 }
 
 .strata-evidence {

@@ -156,6 +156,26 @@ function findByClass(root, className) {
   return out;
 }
 
+function findByTag(root, tag) {
+  const out = [];
+  const walk = (node) => {
+    if (!node || !node.children) return;
+    if (node.tag === tag) out.push(node);
+    for (const child of node.children) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+function textOf(node) {
+  if (!node) return "";
+  if (node.nodeType === 3) return node.textContent;
+  if (node.children && node.children.length > 0) {
+    return node.children.map(textOf).join("");
+  }
+  return node.textContent || "";
+}
+
 function makeItem(uid, text) {
   return {
     uid,
@@ -297,6 +317,178 @@ test("handleLoadMore selects the first new row when selection stayed on Show 50 
   assert.equal(selectedRows.length, 1);
   assert.equal(selectedRows[0], rowsAfter[2]);
   assert.equal(rowsAfter[2].getAttribute("aria-selected"), "true");
+
+  handle.close();
+});
+
+test("rows use span marks with per-word colors, render status legend, and mark reference evidence with ↗", async () => {
+  const { doc, win } = createStubDom();
+
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: { include: ["dentist", "friday", "clinic"], exclude: ["canceled"], ignored: ["the"] },
+        levels: 4,
+        total: 1,
+        closest: false,
+        missing: [],
+        missingTerms: [],
+        results: [
+          {
+            uid: "b11",
+            isPage: false,
+            pageTitle: "Daily",
+            pageUid: "pg1",
+            text: "Friday plan",
+            path: [{ uid: "pg1", text: "Daily" }],
+            points: 1020,
+            marks: [2, 0, 1],
+            evidence: [
+              { uid: "b12", text: "Downtown clinic", mark: 1, terms: ["clinic"], viaRef: false },
+              { uid: "b2", text: "Call the dentist", mark: 2, terms: ["dentist"], viaRef: true },
+            ],
+            without: null,
+          },
+        ],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 1 }),
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: {},
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true }),
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = "the dentist friday clinic -canceled";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  // Never uses <mark>
+  assert.equal(findByTag(handle.dialog, "mark").length, 0);
+
+  // Legend in status line
+  const statusEl = findByClass(handle.dialog, "strata-status")[0];
+  assert.equal(textOf(statusEl), "dentist friday clinic · 1 result · -canceled · ignored: the");
+  const legendMarks = findByClass(statusEl, "strata-mark");
+  assert.deepEqual(
+    legendMarks.map((el) => [el.tag, el.className, el.textContent]),
+    [
+      ["span", "strata-mark strata-t0", "dentist"],
+      ["span", "strata-mark strata-t1", "friday"],
+      ["span", "strata-mark strata-t2", "clinic"],
+    ],
+  );
+  const excludes = findByClass(statusEl, "strata-legend-exclude");
+  assert.deepEqual(excludes.map((el) => el.textContent), ["-canceled"]);
+
+  // Row result line marks "Friday" as term 1 (strata-t1)
+  const lineEl = findByClass(handle.dialog, "strata-line")[0];
+  const lineMarks = findByClass(lineEl, "strata-mark");
+  assert.deepEqual(
+    lineMarks.map((el) => [el.tag, el.className, el.textContent]),
+    [["span", "strata-mark strata-t1", "Friday"]],
+  );
+
+  // Evidence lines use ↳ for real child and ↗ for reference, with original query color indices
+  const arrows = findByClass(handle.dialog, "strata-evidence-arrow");
+  assert.deepEqual(arrows.map((el) => el.textContent), ["↳", "↗"]);
+
+  const evTexts = findByClass(handle.dialog, "strata-evidence-text");
+  assert.equal(findByClass(evTexts[0], "strata-t2")[0].textContent, "clinic");
+  assert.equal(findByClass(evTexts[1], "strata-t0")[0].textContent, "dentist");
+
+  handle.close();
+});
+
+test("near misses render the muted heading, · without word on path lines, and 0 results · N close in status", async () => {
+  const { doc, win } = createStubDom();
+  let nextResponse = null;
+
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return nextResponse;
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: {},
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true }),
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+
+  // Variant 1: all words exist, none gathers all 4
+  nextResponse = {
+    cancelled: false,
+    query: { include: ["pepper", "salt", "steak", "garlic"], exclude: [], ignored: [] },
+    levels: 4,
+    total: 2,
+    closest: true,
+    missing: [],
+    missingTerms: [],
+    results: [
+      { ...makeItem("b1", "pepper salt garlic"), without: "steak" },
+      { ...makeItem("b2", "pepper steak garlic"), path: [], without: "salt" },
+    ],
+    hasMore: false,
+    loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 2 }),
+  };
+
+  input.value = "pepper salt steak garlic";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  const status1 = findByClass(handle.dialog, "strata-status")[0];
+  assert.equal(textOf(status1), "pepper salt steak garlic · 0 results · 2 close");
+  const heading1 = findByClass(handle.dialog, "strata-closest-heading")[0];
+  assert.equal(heading1.textContent, "No block gathers all 4 words. Closest, each missing one:");
+  const paths1 = findByClass(handle.dialog, "strata-path");
+  assert.equal(textOf(paths1[0]), "Notes · without steak");
+  assert.equal(textOf(paths1[1]), "without salt");
+
+  // Variant 2: one word absent everywhere
+  nextResponse = {
+    cancelled: false,
+    query: { include: ["pepper", "salt", "zzq"], exclude: [], ignored: [] },
+    levels: 4,
+    total: 1,
+    closest: true,
+    missing: [2],
+    missingTerms: ["zzq"],
+    results: [
+      { ...makeItem("b3", "pepper salt"), without: "zzq" },
+    ],
+    hasMore: false,
+    loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 1 }),
+  };
+
+  input.value = "pepper salt zzq";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  const status2 = findByClass(handle.dialog, "strata-status")[0];
+  assert.equal(textOf(status2), "pepper salt zzq · 0 results · 1 close");
+  const heading2 = findByClass(handle.dialog, "strata-closest-heading")[0];
+  assert.equal(heading2.textContent, 'No block or page has "zzq". Without it:');
+  const paths2 = findByClass(handle.dialog, "strata-path");
+  assert.equal(textOf(paths2[0]), "Notes · without zzq");
 
   handle.close();
 });

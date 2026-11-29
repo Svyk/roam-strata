@@ -27,49 +27,52 @@ export function highlightSegments(text, terms) {
 
   const needles = [];
   const seen = new Set();
-  for (const raw of terms || []) {
+  const rawTerms = terms || [];
+  for (let i = 0; i < rawTerms.length; i += 1) {
+    const raw = rawTerms[i];
     if (typeof raw !== "string" || raw.length === 0) continue;
     const key = raw.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    needles.push(raw);
+    needles.push({ raw, term: i });
   }
 
   if (needles.length === 0) return [{ text: source, match: false }];
 
   const ranges = [];
-  for (const needle of needles) {
-    let termRanges = findAllMatchRanges(source, needle);
+  for (const { raw, term } of needles) {
+    let termRanges = findAllMatchRanges(source, raw);
     if (termRanges.length === 0) {
-      const cleaned = cleanDisplayText(needle);
-      if (cleaned.length > 0 && cleaned.toLowerCase() !== needle.toLowerCase()) {
+      const cleaned = cleanDisplayText(raw);
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
         termRanges = findAllMatchRanges(source, cleaned);
       }
     }
-    for (const r of termRanges) ranges.push(r);
+    for (const [start, end] of termRanges) {
+      ranges.push([start, end, term]);
+    }
   }
 
   if (ranges.length === 0) return [{ text: source, match: false }];
 
-  ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
-  const merged = [ranges[0]];
-  for (let i = 1; i < ranges.length; i += 1) {
-    const prev = merged[merged.length - 1];
+  // Earlier start wins, then longer match, then earlier term index.
+  ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]) || (a[2] - b[2]));
+  const chosen = [];
+  let lastEnd = -1;
+  for (let i = 0; i < ranges.length; i += 1) {
     const curr = ranges[i];
-    if (curr[0] <= prev[1]) {
-      if (curr[1] > prev[1]) prev[1] = curr[1];
-    } else {
-      merged.push(curr);
-    }
+    if (curr[0] < lastEnd) continue;
+    chosen.push(curr);
+    lastEnd = curr[1];
   }
 
   const segments = [];
   let cursor = 0;
-  for (const [start, end] of merged) {
+  for (const [start, end, term] of chosen) {
     if (start > cursor) {
       segments.push({ text: source.slice(cursor, start), match: false });
     }
-    segments.push({ text: source.slice(start, end), match: true });
+    segments.push({ text: source.slice(start, end), match: true, term });
     cursor = end;
   }
   if (cursor < source.length) {
@@ -273,7 +276,7 @@ function renderMergedWindows(flat, windows) {
   return `${prefix}${parts.join(SNIPPET_SEP)}${suffix}`;
 }
 
-export function snippetWindow(text, terms, maxLen = 140) {
+export function snippetWindow(text, terms, maxLen = 280) {
   const flat = cleanDisplayText(text);
   if (maxLen <= 0) return "";
   if (flat.length <= maxLen) return flat;

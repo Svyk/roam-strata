@@ -34,10 +34,10 @@ function appendHighlighted(doc, container, text, terms) {
   const segments = highlightSegments(text, terms);
   for (const seg of segments) {
     if (seg.match) {
-      const mark = doc.createElement("mark");
-      mark.className = "strata-mark";
-      mark.textContent = seg.text;
-      container.append(mark);
+      const span = doc.createElement("span");
+      span.className = `strata-mark strata-t${seg.term % 8}`;
+      span.textContent = seg.text;
+      container.append(span);
     } else {
       container.append(doc.createTextNode(seg.text));
     }
@@ -123,7 +123,7 @@ export function createSearchWindow({
   input.spellcheck = false;
 
   const statusEl = doc.createElement("div");
-  statusEl.className = "strata-status";
+  statusEl.className = "strata-hint";
   statusEl.textContent = HINT_TEXT;
 
   header.append(input, statusEl);
@@ -161,12 +161,11 @@ export function createSearchWindow({
   let results = [];
   let rowElements = [];
   let activeTerms = [];
-  let activeIgnoredSuffix = "";
   let hasMore = false;
   let loadMoreFn = null;
   let moreRowEl = null;
   let selectedIndex = -1;
-  let lastStatusText = HINT_TEXT;
+  let statusState = { kind: "hint", text: HINT_TEXT };
 
   function clearDebounce() {
     if (debounceTimer !== null) {
@@ -182,20 +181,80 @@ export function createSearchWindow({
     }
   }
 
+  function renderStatus() {
+    statusEl.replaceChildren();
+    if (statusState.kind === "hint") {
+      statusEl.className = "strata-hint";
+      statusEl.textContent = statusState.text;
+      return;
+    }
+    if (statusState.kind === "text") {
+      statusEl.className = "strata-status";
+      statusEl.textContent = statusState.text;
+      return;
+    }
+
+    statusEl.className = "strata-status";
+    statusEl.textContent = "";
+    const { include, exclude, ignored, total, closest } = statusState;
+
+    for (let i = 0; i < include.length; i += 1) {
+      if (i > 0) statusEl.append(doc.createTextNode(" "));
+      const span = doc.createElement("span");
+      span.className = `strata-mark strata-t${i % 8}`;
+      span.textContent = include[i];
+      statusEl.append(span);
+    }
+
+    const prefix = include.length > 0 ? " · " : "";
+    const countText = closest
+      ? `${prefix}0 results · ${total} close`
+      : `${prefix}${total} ${total === 1 ? "result" : "results"}`;
+    statusEl.append(doc.createTextNode(countText));
+
+    if (exclude.length > 0) {
+      statusEl.append(doc.createTextNode(" · "));
+      for (let i = 0; i < exclude.length; i += 1) {
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const ex = doc.createElement("span");
+        ex.className = "strata-legend-exclude";
+        ex.textContent = `-${exclude[i]}`;
+        statusEl.append(ex);
+      }
+    }
+
+    if (ignored.length > 0) {
+      statusEl.append(doc.createTextNode(` · ignored: ${ignored.join(", ")}`));
+    }
+  }
+
   function setStatus(text, isHint = false) {
     clearCopyTimer();
-    lastStatusText = text;
-    statusEl.className = isHint ? "strata-hint" : "strata-status";
-    statusEl.textContent = text;
+    statusState = { kind: isHint ? "hint" : "text", text };
+    renderStatus();
+  }
+
+  function setQueryStatus({ include, exclude, ignored, total, closest }) {
+    clearCopyTimer();
+    statusState = {
+      kind: "query",
+      include: [...include],
+      exclude: [...exclude],
+      ignored: [...ignored],
+      total,
+      closest: Boolean(closest),
+    };
+    renderStatus();
   }
 
   function flashCopied() {
     clearCopyTimer();
     statusEl.className = "strata-status";
+    statusEl.replaceChildren();
     statusEl.textContent = "Copied";
     copyTimer = globalThis.setTimeout(() => {
       copyTimer = null;
-      if (!closed) statusEl.textContent = lastStatusText;
+      if (!closed) renderStatus();
     }, 1500);
   }
 
@@ -244,14 +303,24 @@ export function createSearchWindow({
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", "false");
 
-    if (result.path && result.path.length > 0) {
+    const pathMax = result.without ? Math.max(24, 76 - result.without.length - 11) : 76;
+    const pathText = result.path && result.path.length > 0 ? truncatePath(result.path, pathMax) : "";
+    if (pathText || result.without) {
       const pathEl = doc.createElement("div");
       pathEl.className = "strata-path";
-      pathEl.textContent = truncatePath(result.path);
+      if (pathText) {
+        pathEl.append(doc.createTextNode(pathText));
+      }
+      if (result.without) {
+        const withoutEl = doc.createElement("span");
+        withoutEl.className = "strata-without";
+        withoutEl.textContent = pathText ? ` · without ${result.without}` : `without ${result.without}`;
+        pathEl.append(withoutEl);
+      }
       row.append(pathEl);
     }
 
-    const lineMaxLen = settings.preview ? 78 : 140;
+    const lineMaxLen = settings.preview ? 156 : 280;
     const evMaxLen = settings.preview ? 72 : 120;
 
     const lineEl = doc.createElement("div");
@@ -269,12 +338,12 @@ export function createSearchWindow({
 
         const arrow = doc.createElement("span");
         arrow.className = "strata-evidence-arrow";
-        arrow.textContent = "↳";
+        arrow.textContent = ev.viaRef ? "↗" : "↳";
 
         const evText = doc.createElement("span");
         evText.className = "strata-evidence-text";
         const evSnippet = snippetWindow(ev.text, ev.terms, evMaxLen);
-        appendHighlighted(doc, evText, evSnippet, ev.terms);
+        appendHighlighted(doc, evText, evSnippet, activeTerms);
 
         evEl.append(arrow, evText);
         evEl.addEventListener("click", (event) => {
@@ -353,9 +422,9 @@ export function createSearchWindow({
       }
       listEl.append(fragment);
       hasMore = next.hasMore;
-      if (typeof next.total === "number") {
-        const countText = `${next.total} ${next.total === 1 ? "result" : "results"}`;
-        setStatus(activeIgnoredSuffix ? `${countText} · ${activeIgnoredSuffix}` : countText);
+      if (typeof next.total === "number" && statusState.kind === "query") {
+        statusState.total = next.total;
+        renderStatus();
       }
       renderMoreRow();
 
@@ -401,11 +470,16 @@ export function createSearchWindow({
     const ignoredSuffix = response.query.ignored.length > 0
       ? `ignored: ${response.query.ignored.join(", ")}`
       : "";
-    activeIgnoredSuffix = ignoredSuffix;
 
     if (response.query.include.length === 0) {
       if (response.query.exclude.length > 0) {
-        setStatus(ignoredSuffix ? `0 results · ${ignoredSuffix}` : "0 results");
+        setQueryStatus({
+          include: [],
+          exclude: response.query.exclude,
+          ignored: response.query.ignored,
+          total: 0,
+          closest: false,
+        });
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
@@ -417,13 +491,24 @@ export function createSearchWindow({
       const reason = response.missingTerms.length > 0
         ? `No block or page has "${response.missingTerms[0]}".`
         : `These words never meet within ${response.levels} levels.`;
-      setStatus(ignoredSuffix ? `0 results · ${ignoredSuffix}` : "0 results");
+      setQueryStatus({
+        include: response.query.include,
+        exclude: response.query.exclude,
+        ignored: response.query.ignored,
+        total: 0,
+        closest: false,
+      });
       renderEmptyMessage(reason);
       return;
     }
 
-    const countText = `${response.total} ${response.total === 1 ? "result" : "results"}`;
-    setStatus(ignoredSuffix ? `${countText} · ${ignoredSuffix}` : countText);
+    setQueryStatus({
+      include: response.query.include,
+      exclude: response.query.exclude,
+      ignored: response.query.ignored,
+      total: response.total,
+      closest: Boolean(response.closest),
+    });
 
     listEl.replaceChildren();
     rowElements = [];
@@ -431,6 +516,15 @@ export function createSearchWindow({
     selectedIndex = -1;
 
     const fragment = doc.createDocumentFragment();
+    if (response.closest) {
+      const heading = doc.createElement("div");
+      heading.className = "strata-closest-heading";
+      heading.textContent = response.missingTerms.length === 1
+        ? `No block or page has "${response.missingTerms[0]}". Without it:`
+        : `No block gathers all ${response.query.include.length} words. Closest, each missing one:`;
+      fragment.append(heading);
+    }
+
     for (let i = 0; i < results.length; i += 1) {
       const rowEl = createRowElement(results[i], i);
       rowElements.push(rowEl);
@@ -452,7 +546,6 @@ export function createSearchWindow({
       results = [];
       hasMore = false;
       loadMoreFn = null;
-      activeIgnoredSuffix = "";
       setStatus(HINT_TEXT, true);
       renderEmptyMessage("");
       return;
