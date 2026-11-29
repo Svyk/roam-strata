@@ -73,7 +73,13 @@ Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]
 
 ## Install
 
-- GitHub Pages URL: not published yet.
+In Roam, open **Settings → Roam Depot**, turn on **Developer mode**, and under **Developer Extensions** add this URL:
+
+```
+https://svyk.github.io/roam-strata
+```
+
+Developer extensions are installed per client, not synced through the graph. Add the URL on every desktop, browser and mobile client that should run it. To pick up a new version, remove the URL and add it back. The running version is `window.__ROAM_STRATA_VERSION`.
 
 To build and verify locally (Node.js 20+):
 
