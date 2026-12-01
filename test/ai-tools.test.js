@@ -40,15 +40,44 @@ function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, follo
     },
     async scanTerm(term) {
       const needle = term.toLowerCase();
-      const blocks = [];
-      const pages = [];
+      const out = { blocks: [], blockTexts: [], blockTimes: [], pages: [], pageTexts: [], pageTimes: [] };
       for (const n of nodes.values()) {
         if (n.text.toLowerCase().includes(needle)) {
-          if (n.isPage) pages.push(n.id);
-          else blocks.push(n.id);
+          const side = n.isPage ? "page" : "block";
+          out[`${side}s`].push(n.id);
+          out[`${side}Texts`].push(n.text);
+          out[`${side}Times`].push(n.time ?? 0);
         }
       }
-      return { blocks, pages };
+      return out;
+    },
+    async scanRefs(pageId) {
+      const page = nodes.get(pageId);
+      const blocks = [];
+      const blockTimes = [];
+      for (const n of nodes.values()) {
+        if (n.refs?.includes(pageId)) {
+          blocks.push(n.id);
+          blockTimes.push(n.time ?? 0);
+        }
+      }
+      return { blocks, blockTimes, pages: [pageId], pageTimes: [page?.time ?? 0] };
+    },
+    async pageTitles() {
+      const exact = new Map();
+      const lower = new Map();
+      for (const n of nodes.values()) {
+        if (!n.isPage) continue;
+        exact.set(n.text, n.id);
+        lower.set(n.text.toLowerCase(), n.id);
+      }
+      return { exact, lower };
+    },
+    async pageCount() {
+      return [...nodes.values()].filter((n) => n.isPage).length;
+    },
+    async allBlockStrings() {
+      return [...nodes.values()].filter((n) => !n.isPage).map((n) => n.text);
     },
     async pullNodes(ids) {
       const map = new Map();
@@ -329,6 +358,7 @@ test("strata_search reports via_reference on reference evidence and honors follo
       levels_down: 2,
       terms: ["dentist"],
       via_reference: true,
+      quality: 3,
     },
   ]);
 
@@ -373,4 +403,98 @@ test("strata_search returns closest with without when total is 0 and respects li
   assert.equal(oneMissing.closest.length, 1);
   assert.equal(oneMissing.closest[0].uid, "b2");
   assert.equal(oneMissing.closest[0].without, "zzq");
+});
+
+test("v0.3 guide stays under 900 characters and names the new syntax and the 1-point mark", () => {
+  const { guide } = createStrataExtensionTools({ runtime: null, version: "0.3.0" });
+  assert.ok(guide.length <= MAX_GUIDE_LENGTH);
+  for (const needle of ["[[Page]]", "-[[Page]]", "in:[[Page]]", "mark 3 = 1 point"]) {
+    assert.ok(guide.includes(needle), `guide mentions ${needle}`);
+  }
+});
+
+test("v0.3 strata_search reports evidence quality, scopes, hidden branches and applies the Hidden branches setting", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Garden", isPage: true },
+    { id: 2, uid: "b2", text: "Compost", parentId: 1 },
+    { id: 3, uid: "b3", text: "peppercorn mulch", parentId: 2 },
+    { id: 4, uid: "b4", text: "salt bed", parentId: 2 },
+    { id: 10, uid: "pg2", text: "Private", isPage: true },
+    { id: 11, uid: "b11", text: "Compost pepper salt", parentId: 10 },
+  ];
+  const settings = { levels: 4, searchCode: false, followRefs: true, hiddenBranches: ["Private"] };
+  const runtime = makeRuntime(nodes, settings);
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.3.0" }).tools;
+
+  const out = await tool.execute({ query: "compost pepper salt" });
+  assert.equal(out.ok, true);
+  assert.equal(out.total, 1);
+  assert.equal(out.results[0].uid, "b2");
+  assert.deepEqual(out.hidden, ["Private"]);
+  assert.deepEqual(out.scopes, []);
+  assert.deepEqual(out.suggestions, {});
+  assert.deepEqual(
+    out.results[0].evidence.map((ev) => [ev.uid, ev.quality, ev.terms]),
+    [["b3", 2, ["pepper"]], ["b4", 3, ["salt"]]],
+  );
+
+  settings.hiddenBranches = [];
+  const open = await tool.execute({ query: "compost pepper salt" });
+  assert.equal(open.results[0].uid, "b11");
+  assert.deepEqual(open.hidden, []);
+});
+
+test("v0.3 strata_search reports the scope and an unresolved one without results", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Garden", isPage: true },
+    { id: 2, uid: "b2", text: "salt bed", parentId: 1 },
+    { id: 10, uid: "pg2", text: "Daily", isPage: true },
+    { id: 11, uid: "b11", text: "salt shaker", parentId: 10 },
+  ];
+  const runtime = makeRuntime(nodes);
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.3.0" }).tools;
+
+  const scoped = await tool.execute({ query: "salt in:[[Garden]]" });
+  assert.deepEqual(scoped.scopes, ["Garden"]);
+  assert.deepEqual(scoped.results.map((r) => r.uid), ["b2"]);
+  assert.equal("missing_scopes" in scoped, false);
+
+  const missing = await tool.execute({ query: "salt in:[[Nope]]" });
+  assert.equal(missing.total, 0);
+  assert.deepEqual(missing.missing_scopes, ["Nope"]);
+  assert.deepEqual(missing.results, []);
+});
+
+test("v0.3 strata_search returns did-you-mean suggestions and refs, and never uses frecency", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Recipes", isPage: true },
+    { id: 2, uid: "b2", text: "ezetimibe notes", parentId: 1 },
+    { id: 3, uid: "b3", text: "plain stew", parentId: 1 },
+  ];
+  const runtime = makeRuntime(nodes);
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.3.0" }).tools;
+
+  const base = runtime.getSession();
+  let seen = null;
+  const spied = {
+    getSettings: runtime.getSettings,
+    getSession: () => ({
+      search: (query, options) => {
+        seen = options;
+        return base.search(query, options);
+      },
+      suggest: (parsed, options) => base.suggest(parsed, options),
+    }),
+  };
+  const [spiedTool] = createStrataExtensionTools({ runtime: spied, version: "0.3.0" }).tools;
+  const typo = await spiedTool.execute({ query: "ezetimbe" });
+  assert.equal(seen.frecency, false);
+  assert.equal(seen.standalone, true);
+  assert.equal(typo.total, 0);
+  assert.deepEqual(typo.missing, ["ezetimbe"]);
+  assert.deepEqual(typo.suggestions, { ezetimbe: "ezetimibe" });
+
+  const refTypo = await tool.execute({ query: "stew [[Recipe]]" });
+  assert.deepEqual(refTypo.suggestions, { Recipe: "Recipes" });
+  assert.deepEqual(refTypo.query.refs, ["Recipe"]);
 });
