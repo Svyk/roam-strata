@@ -5,13 +5,17 @@ var SETTING_IDS = Object.freeze({
   levels: "levels",
   searchCode: "search-code",
   preview: "preview",
-  followRefs: "follow-refs"
+  followRefs: "follow-refs",
+  hiddenBranches: "hidden-branches",
+  reveal: "reveal"
 });
 var SETTING_DEFAULTS = Object.freeze({
   levels: 4,
   searchCode: false,
   preview: true,
-  followRefs: true
+  followRefs: true,
+  hiddenBranches: "",
+  reveal: true
 });
 var LEVEL_MIN = 2;
 var LEVEL_MAX = 8;
@@ -22,17 +26,63 @@ function parseLevels(raw, fallback = SETTING_DEFAULTS.levels) {
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(LEVEL_MAX, Math.max(LEVEL_MIN, parsed));
 }
+function parseHiddenBranches(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) return [];
+  const titles = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (title) => {
+    const clean = title.trim();
+    if (clean.length === 0 || seen.has(clean)) return;
+    seen.add(clean);
+    titles.push(clean);
+  };
+  let i = 0;
+  const length = raw.length;
+  while (i < length) {
+    while (i < length && (raw[i] === "," || /\s/.test(raw[i]))) i += 1;
+    if (i >= length) break;
+    if (raw.startsWith("[[", i)) {
+      let depth = 1;
+      let j2 = i + 2;
+      while (j2 < length && depth > 0) {
+        if (raw.startsWith("[[", j2)) {
+          depth += 1;
+          j2 += 2;
+        } else if (raw.startsWith("]]", j2)) {
+          depth -= 1;
+          j2 += 2;
+        } else {
+          j2 += 1;
+        }
+      }
+      if (depth === 0) {
+        add(raw.slice(i + 2, j2 - 2));
+        i = j2;
+        continue;
+      }
+    }
+    let j = i;
+    while (j < length && raw[j] !== ",") j += 1;
+    add(raw.slice(i, j));
+    i = j;
+  }
+  return titles;
+}
 function readSettings(extensionAPI) {
   const get = (id) => extensionAPI?.settings?.get?.(id) ?? null;
   const rawLevels = get(SETTING_IDS.levels);
   const rawSearchCode = get(SETTING_IDS.searchCode);
   const rawPreview = get(SETTING_IDS.preview);
   const rawFollowRefs = get(SETTING_IDS.followRefs);
+  const rawHiddenBranches = get(SETTING_IDS.hiddenBranches);
+  const rawReveal = get(SETTING_IDS.reveal);
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
     searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
     preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview),
-    followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs)
+    followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs),
+    hiddenBranches: parseHiddenBranches(rawHiddenBranches),
+    reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal)
   };
 }
 async function initializeSettings(extensionAPI) {
@@ -48,6 +98,12 @@ async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.followRefs) == null) {
     await extensionAPI.settings.set(SETTING_IDS.followRefs, SETTING_DEFAULTS.followRefs);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.hiddenBranches) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.hiddenBranches, SETTING_DEFAULTS.hiddenBranches);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.reveal) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.reveal, SETTING_DEFAULTS.reveal);
   }
 }
 function createSettingsPanel() {
@@ -86,6 +142,23 @@ function createSettingsPanel() {
         action: {
           type: "switch"
         }
+      },
+      {
+        id: SETTING_IDS.hiddenBranches,
+        name: "Hidden branches",
+        description: "Page titles whose blocks and the blocks that reference them stay out of results, separated by commas. Use [[Title, with comma]] for a comma in a title.",
+        action: {
+          type: "input",
+          placeholder: "Private, [[Journal, old]]"
+        }
+      },
+      {
+        id: SETTING_IDS.reveal,
+        name: "Unfold to show findings",
+        description: "When you open a result, unfold the blocks that hold the findings and flash each word.",
+        action: {
+          type: "switch"
+        }
       }
     ]
   };
@@ -99,7 +172,7 @@ var MIN_TOOL_LIMIT = 1;
 var MAX_TOOL_LIMIT = 25;
 var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
 var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
-var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it, including referenced blocks as one level down (when Follow block references is on), ranked by outline distance (1000 per term at mark 0, 100 one level down, 10 two levels down). Use strata_search when concepts live across a parent, its children, sibling branches, or block references. Supports "exact phrases" and -exclude terms. Returns each meeting point with page, path, points, and evidence (levels_down, via_reference). When a 3+ word search has total 0, closest returns near misses each tagged with without. Depth defaults to Levels (2 to 8); limit caps results (1 to 25, default 10).`;
+var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Zero total: closest lists near misses for 3+ words, suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10).`;
 var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit"]);
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
@@ -153,7 +226,8 @@ function formatResult(item) {
       text: clipText(ev.text),
       levels_down: ev.mark,
       terms: [...ev.terms],
-      via_reference: Boolean(ev.viaRef)
+      via_reference: Boolean(ev.viaRef),
+      quality: ev.quality ?? null
     }))
   };
 }
@@ -193,16 +267,23 @@ function createSearchTool(runtime) {
         return { ok: false, error: "Strata is not running." };
       }
       try {
-        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : { levels: 4, searchCode: false, followRefs: true };
+        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : { levels: 4, searchCode: false, followRefs: true, hiddenBranches: [] };
         const levels = checked.levels ?? settings.levels;
         const session = runtime.getSession();
         const response = await session.search(checked.query, {
           maxLevels: levels,
           searchCode: settings.searchCode,
           followRefs: settings.followRefs ?? true,
+          hiddenBranches: settings.hiddenBranches ?? [],
+          frecency: false,
           limit: checked.limit,
           standalone: true
         });
+        let suggestions = {};
+        if (typeof session.suggest === "function" && !response.cancelled) {
+          const suggested = await session.suggest(response.query, { standalone: true });
+          if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
+        }
         const isClosest = Boolean(response.closest);
         const exactTotal = isClosest ? 0 : response.total;
         const payload = {
@@ -215,8 +296,16 @@ function createSearchTool(runtime) {
           levels,
           total: exactTotal,
           missing: [...response.missingTerms || []],
+          scopes: [...response.scopes || []],
+          hidden: [...response.hidden || []],
+          suggestions,
           results: isClosest ? [] : response.results.map(formatResult)
         };
+        if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
+        if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
+        if (response.missingScopes?.length > 0) {
+          payload.missing_scopes = [...response.missingScopes];
+        }
         if (exactTotal === 0) {
           payload.closest = isClosest ? response.results.map((item) => ({ ...formatResult(item), without: item.without })) : [];
         }
@@ -253,7 +342,15 @@ function installStrataExtensionTools(win, registration) {
 var EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
 var REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
 var BLOCK_TERM_QUERY = "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
-var PAGE_TERM_QUERY = "[:find ?p :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
+var BLOCK_TERM_TEXT_QUERY = "[:find ?b ?s ?t :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?b :edit/time 0) ?t]]";
+var PAGE_TERM_TEXT_QUERY = "[:find ?p ?s ?t :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?p :edit/time 0) ?e] [(get-else $ ?p :create/time 0) ?c] [(max ?e ?c) ?t]]";
+var PAGE_TITLES_QUERY = "[:find ?p ?title :where [?p :node/title ?title]]";
+var PAGE_COUNT_QUERY = "[:find (count ?p) :where [?p :node/title]]";
+var REF_BLOCKS_QUERY = "[:find ?b ?t :in $ ?p :where [?b :block/refs ?p] [(get-else $ ?b :edit/time 0) ?t]]";
+var UIDS_TO_IDS_QUERY = "[:find ?u ?e :in $ [?u ...] :where [?e :block/uid ?u]]";
+var ALL_BLOCK_STRINGS_QUERY = "[:find ?b ?s :where [?b :block/string ?s]]";
+var PAGE_TIME_PATTERN = "[:db/id :edit/time :create/time]";
+var OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 var CODE_BLOCKS_PATTERN = "^\\s*```";
 var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
 function escapeTermPattern(term) {
@@ -288,6 +385,20 @@ function copyColumnZero(rows) {
     out.push(rows[i][0]);
   }
   return out;
+}
+function splitRows(rows) {
+  const ids = [];
+  const texts = [];
+  const times = [];
+  if (rows) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      ids.push(row[0]);
+      texts.push(row[1]);
+      times.push(Number(row[2]) || 0);
+    }
+  }
+  return { ids, texts, times };
 }
 function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
   if (!roamApi?.data) {
@@ -329,11 +440,108 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
     },
     async scanTerm(term) {
       const pattern = escapeTermPattern(term);
-      const blockRows = await runQuery(BLOCK_TERM_QUERY, pattern);
-      const blocks = copyColumnZero(blockRows);
-      const pageRows = await runQuery(PAGE_TERM_QUERY, pattern);
-      const pages = copyColumnZero(pageRows);
-      return { blocks, pages };
+      const blockRows = await runQuery(BLOCK_TERM_TEXT_QUERY, pattern);
+      const blockCols = splitRows(blockRows);
+      const pageRows = await runQuery(PAGE_TERM_TEXT_QUERY, pattern);
+      const pageCols = splitRows(pageRows);
+      return {
+        blocks: blockCols.ids,
+        blockTexts: blockCols.texts,
+        blockTimes: blockCols.times,
+        pages: pageCols.ids,
+        pageTexts: pageCols.texts,
+        pageTimes: pageCols.times
+      };
+    },
+    // Blocks that reference page `pageId`, plus the page itself as a page hit.
+    async scanRefs(pageId) {
+      const rows = await runQuery(REF_BLOCKS_QUERY, pageId);
+      const blocks = [];
+      const blockTimes = [];
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          blocks.push(rows[i][0]);
+          blockTimes.push(Number(rows[i][1]) || 0);
+        }
+      }
+      let pageTime = 0;
+      const pulled = await runPullMany(PAGE_TIME_PATTERN, [pageId]);
+      const raw = pulled?.[0];
+      if (raw) {
+        pageTime = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
+      }
+      return { blocks, blockTimes, pages: [pageId], pageTimes: [pageTime] };
+    },
+    async pageTitles() {
+      const rows = await runQuery(PAGE_TITLES_QUERY);
+      const exact = /* @__PURE__ */ new Map();
+      const seenLower = /* @__PURE__ */ new Map();
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          const id = rows[i][0];
+          const title = rows[i][1];
+          if (typeof title !== "string") continue;
+          exact.set(title, id);
+          const lower2 = title.toLowerCase();
+          seenLower.set(lower2, seenLower.has(lower2) ? null : id);
+        }
+      }
+      const lower = /* @__PURE__ */ new Map();
+      for (const [key, id] of seenLower) {
+        if (id !== null) lower.set(key, id);
+      }
+      return { exact, lower };
+    },
+    async pageCount() {
+      const rows = await runQuery(PAGE_COUNT_QUERY);
+      return Number(rows?.[0]?.[0]) || 0;
+    },
+    async allBlockStrings() {
+      const rows = await runQuery(ALL_BLOCK_STRINGS_QUERY);
+      const out = [];
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          if (typeof rows[i][1] === "string") out.push(rows[i][1]);
+        }
+      }
+      return out;
+    },
+    async uidsToIds(uids) {
+      const map = /* @__PURE__ */ new Map();
+      const unique = [...new Set((uids || []).filter((u) => typeof u === "string" && u.length > 0))];
+      if (unique.length === 0) return map;
+      const rows = await runQuery(UIDS_TO_IDS_QUERY, unique);
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) map.set(rows[i][0], rows[i][1]);
+      }
+      return map;
+    },
+    async pullOpenState(ids) {
+      const map = /* @__PURE__ */ new Map();
+      const unique = [...new Set(ids || [])];
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(OPEN_STATE_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        if (!raw) continue;
+        const id = raw[":db/id"] ?? unique[i];
+        map.set(id, {
+          id,
+          uid: raw[":block/uid"],
+          open: raw[":block/open"],
+          isPage: typeof raw[":node/title"] === "string"
+        });
+      }
+      return map;
+    },
+    async expandBlock(uid) {
+      try {
+        await roamApi.data?.block?.update?.({ block: { uid, open: true } });
+        return true;
+      } catch {
+        return false;
+      }
     },
     async pullNodes(ids) {
       const unique = [...new Set(ids)];
@@ -385,13 +593,64 @@ function unitsForMark(mark) {
   if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
   return Math.max(1, Math.round(10 ** (8 - mark)));
 }
-function buildBucket(hits, parentsOf, maxLevels) {
+var DEFAULT_ORDER = Object.freeze([
+  "units",
+  "quality",
+  "floorSignificance",
+  "frecency",
+  "significance",
+  "recency",
+  "id"
+]);
+function sortValue(item, key) {
+  if (key === "floorSignificance") return Math.floor(item.significance ?? 0);
+  return item[key] ?? 0;
+}
+function createComparator(order = DEFAULT_ORDER) {
+  const keys = order && order.length > 0 ? [...order] : [...DEFAULT_ORDER];
+  return (a, b) => {
+    for (let i = 0; i < keys.length; i += 1) {
+      const diff = sortValue(b, keys[i]) - sortValue(a, keys[i]);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  };
+}
+function qualityLookup(source) {
+  if (typeof source === "number") return () => source;
+  if (source && typeof source.get === "function") return (id) => source.get(id) ?? 1;
+  return () => 1;
+}
+function makeCounter(childrenOf, memo) {
+  const memos = memo || [];
+  const count = (node, levels) => {
+    if (levels <= 0 || typeof childrenOf !== "function") return 1;
+    let map = memos[levels];
+    if (!map) {
+      map = /* @__PURE__ */ new Map();
+      memos[levels] = map;
+    }
+    const cached = map.get(node);
+    if (cached !== void 0) return cached;
+    let total = 1;
+    const kids = childrenOf(node);
+    if (kids) {
+      for (let i = 0; i < kids.length; i += 1) total += count(kids[i], levels - 1);
+    }
+    map.set(node, total);
+    return total;
+  };
+  return count;
+}
+function buildBucket(hits, parentsOf, maxLevels, qualityOf) {
   const best = /* @__PURE__ */ new Map();
   const source = /* @__PURE__ */ new Map();
-  const ordered = [...hits].sort((a, b) => b - a);
+  const ordered = [...hits].sort((a, b) => qualityOf(b) - qualityOf(a) || b - a);
+  let hitCount = 0;
   for (let i = 0; i < ordered.length; i += 1) {
     const hit = ordered[i];
     if (i > 0 && hit === ordered[i - 1]) continue;
+    hitCount += 1;
     const existingHit = best.get(hit);
     if (existingHit !== void 0 && existingHit <= 0) continue;
     best.set(hit, 0);
@@ -417,7 +676,7 @@ function buildBucket(hits, parentsOf, maxLevels) {
       }
     }
   }
-  return { best, source };
+  return { best, source, hitCount };
 }
 function isViaRef(resultId, evidenceId, mark, parentOf) {
   let current = evidenceId;
@@ -433,7 +692,16 @@ function rank({
   parentsOf,
   parentOf,
   maxLevels = 4,
-  skip = null
+  skip = null,
+  excludedNodes = null,
+  scopeNodes = null,
+  includeQuality = null,
+  nodeCount = 0,
+  childrenOf = null,
+  countMemo = null,
+  timeOf = null,
+  frecencyById = null,
+  order = DEFAULT_ORDER
 }) {
   if (!includeHits || includeHits.length === 0) {
     return { results: [], total: 0, missing: [] };
@@ -445,21 +713,29 @@ function rank({
   };
   const termCount = includeHits.length;
   const hasSkip = skip && skip.size > 0;
+  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
+  const hasScope = Boolean(scopeNodes);
+  const dropHit = (id) => hasSkip && skip.has(id) || hasExcludedNodes && excludedNodes.has(id) || hasScope && !scopeNodes.has(id);
+  const hasDrop = hasSkip || hasExcludedNodes || hasScope;
   const cleanedInclude = [];
   const missing = [];
   for (let i = 0; i < termCount; i += 1) {
     const raw = includeHits[i] || [];
-    const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
     cleanedInclude.push(kept);
     if (kept.length === 0) missing.push(i);
   }
   if (missing.length > 0) {
     return { results: [], total: 0, missing };
   }
+  const qualityOfTerm = [];
+  for (let i = 0; i < termCount; i += 1) {
+    qualityOfTerm.push(qualityLookup(includeQuality?.[i]));
+  }
   const buckets = new Array(termCount);
   let smallestIndex = 0;
   for (let i = 0; i < termCount; i += 1) {
-    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels);
+    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels, qualityOfTerm[i]);
     if (buckets[i].best.size < buckets[smallestIndex].best.size) {
       smallestIndex = i;
     }
@@ -469,11 +745,20 @@ function rank({
     if (!raw || raw.length === 0) continue;
     const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
     if (kept.length > 0) {
-      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels).best);
+      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels, () => 0).best);
     }
   }
+  const universe = hasScope ? scopeNodes.size : nodeCount;
+  const logComplement = buckets.map((bucket) => {
+    if (!(universe > 0)) return 0;
+    const p = bucket.hitCount / universe;
+    return p > 0 && p < 1 ? Math.log1p(-p) : 0;
+  });
+  const count = makeCounter(childrenOf, countMemo);
   const candidates = [];
   for (const [nodeId] of buckets[smallestIndex].best) {
+    if (hasExcludedNodes && excludedNodes.has(nodeId)) continue;
+    if (hasScope && !scopeNodes.has(nodeId)) continue;
     let matchedAll = true;
     for (let i = 0; i < termCount; i += 1) {
       if (i === smallestIndex) continue;
@@ -493,25 +778,44 @@ function rank({
     if (excluded) continue;
     const marks = new Array(termCount);
     const evidence = new Array(termCount);
+    const qualities = new Array(termCount);
     let units = 0;
+    let quality = 0;
+    let significance = 0;
+    let recency = 0;
     for (let i = 0; i < termCount; i += 1) {
       const m = buckets[i].best.get(nodeId);
+      const evidenceId = buckets[i].source.get(nodeId);
       marks[i] = m;
-      evidence[i] = buckets[i].source.get(nodeId);
+      evidence[i] = evidenceId;
       units += unitsForMark(m);
+      qualities[i] = qualityOfTerm[i](evidenceId);
+      quality += qualities[i];
+      if (logComplement[i] !== 0) {
+        significance -= Math.log(-Math.expm1(count(nodeId, m) * logComplement[i]));
+      }
+      if (typeof timeOf === "function") {
+        const time = timeOf(evidenceId) || 0;
+        if (time > recency) recency = time;
+      }
     }
     candidates.push({
       id: nodeId,
       units,
       points: units / POINTS_DIVISOR,
       marks,
-      evidence
+      evidence,
+      qualities,
+      quality,
+      significance,
+      recency,
+      frecency: frecencyById?.get(nodeId) ?? 0
     });
   }
-  candidates.sort((a, b) => b.units - a.units || b.id - a.id);
+  const byUnits = [...candidates].sort((a, b) => b.units - a.units || b.id - a.id);
   const maxBelow = /* @__PURE__ */ new Map();
-  for (let i = 0; i < candidates.length; i += 1) {
-    const { id, units } = candidates[i];
+  for (let i = 0; i < byUnits.length; i += 1) {
+    const { id, units } = byUnits[i];
     const parents = resolveParents(id);
     if (!parents || parents.length === 0) continue;
     const stack = [];
@@ -533,6 +837,8 @@ function rank({
       }
     }
   }
+  const compare = createComparator(order);
+  candidates.sort(compare);
   const results = [];
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
@@ -553,6 +859,7 @@ function rank({
 // src/query.js
 var MAX_INCLUDE_TERMS = 8;
 var MAX_EXCLUDE_TERMS = 4;
+var MAX_SCOPES = 4;
 var STOP_WORDS = /* @__PURE__ */ new Set([
   "a",
   "an",
@@ -577,56 +884,151 @@ var STOP_WORDS = /* @__PURE__ */ new Set([
   "was",
   "with"
 ]);
+var TAG_TRAILING = ".,;:!?)";
+function isSpace(ch) {
+  return /\s/.test(ch);
+}
+function findClosingBrackets(text, open) {
+  let depth = 1;
+  let i = open + 2;
+  while (i < text.length) {
+    if (text.startsWith("[[", i)) {
+      depth += 1;
+      i += 2;
+    } else if (text.startsWith("]]", i)) {
+      depth -= 1;
+      i += 2;
+      if (depth === 0) return i;
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+function readRef(text, at) {
+  const length = text.length;
+  if (text.startsWith("#[[", at)) {
+    const close = findClosingBrackets(text, at + 1);
+    if (close < 0) return null;
+    const title = text.slice(at + 3, close - 2);
+    return title.trim().length === 0 ? null : { title, end: close };
+  }
+  if (text.startsWith("[[", at)) {
+    const close = findClosingBrackets(text, at);
+    if (close < 0) return null;
+    const title = text.slice(at + 2, close - 2);
+    return title.trim().length === 0 ? null : { title, end: close };
+  }
+  if (text[at] === "#" && at + 1 < length && !isSpace(text[at + 1])) {
+    let end = at + 1;
+    while (end < length && !isSpace(text[end])) end += 1;
+    let tagEnd = end;
+    while (tagEnd > at + 1 && TAG_TRAILING.includes(text[tagEnd - 1])) tagEnd -= 1;
+    const title = text.slice(at + 1, tagEnd);
+    return title.length === 0 ? null : { title, end };
+  }
+  return null;
+}
 function tokenize(text) {
   const tokens = [];
   const length = text.length;
   let i = 0;
   while (i < length) {
-    while (i < length && /\s/.test(text[i])) i += 1;
+    while (i < length && isSpace(text[i])) i += 1;
     if (i >= length) break;
+    const start = i;
     let excluded = false;
-    if (text[i] === "-" && i + 1 < length && !/\s/.test(text[i + 1])) {
+    if (text[i] === "-" && i + 1 < length && !isSpace(text[i + 1])) {
       excluded = true;
       i += 1;
+    }
+    const isScope = !excluded && text.slice(i, i + 3).toLowerCase() === "in:";
+    const refAt = isScope ? i + 3 : i;
+    const ref = readRef(text, refAt);
+    if (ref) {
+      tokens.push({
+        kind: isScope ? "scope" : "ref",
+        title: ref.title,
+        term: ref.title.toLowerCase(),
+        raw: text.slice(start, ref.end),
+        excluded,
+        quoted: false,
+        start,
+        end: ref.end
+      });
+      i = ref.end;
+      continue;
     }
     let quoted = false;
     let raw = "";
     if (text[i] === '"') {
       quoted = true;
       i += 1;
-      const start = i;
+      const phraseStart = i;
       while (i < length && text[i] !== '"') i += 1;
-      raw = text.slice(start, i);
+      raw = text.slice(phraseStart, i);
       if (i < length && text[i] === '"') i += 1;
     } else {
-      const start = i;
-      while (i < length && !/\s/.test(text[i])) i += 1;
-      raw = text.slice(start, i);
+      const wordStart = i;
+      while (i < length && !isSpace(text[i])) i += 1;
+      raw = text.slice(wordStart, i);
     }
     if (raw.trim().length === 0) continue;
-    tokens.push({ term: raw.toLowerCase(), excluded, quoted });
+    tokens.push({
+      kind: "word",
+      term: raw.toLowerCase(),
+      raw: text.slice(start, i),
+      excluded,
+      quoted,
+      start,
+      end: i
+    });
   }
   return tokens;
 }
-function dedupeBucket(tokens) {
+function dedupeWords(tokens) {
   const map = /* @__PURE__ */ new Map();
   for (const token of tokens) {
     const existing = map.get(token.term);
     if (existing) {
       if (token.quoted) existing.quoted = true;
     } else {
-      map.set(token.term, { term: token.term, quoted: token.quoted });
+      map.set(token.term, { term: token.term, quoted: token.quoted, start: token.start, raw: token.raw });
     }
   }
   return [...map.values()];
 }
+function dedupeRefs(tokens) {
+  const map = /* @__PURE__ */ new Map();
+  for (const token of tokens) {
+    if (!map.has(token.term)) {
+      map.set(token.term, { title: token.title, term: token.term, start: token.start, raw: token.raw });
+    }
+  }
+  return [...map.values()];
+}
+function emptyQuery() {
+  return {
+    include: [],
+    exclude: [],
+    refInclude: [],
+    refExclude: [],
+    scopes: [],
+    terms: [],
+    spans: [],
+    ignored: []
+  };
+}
 function parseQuery(text) {
   if (typeof text !== "string" || text.trim().length === 0) {
-    return { include: [], exclude: [], ignored: [] };
+    return emptyQuery();
   }
   const tokens = tokenize(text);
-  const rawInclude = dedupeBucket(tokens.filter((t) => !t.excluded));
-  const rawExclude = dedupeBucket(tokens.filter((t) => t.excluded));
+  const rawInclude = dedupeWords(tokens.filter((t) => t.kind === "word" && !t.excluded));
+  const rawExclude = dedupeWords(tokens.filter((t) => t.kind === "word" && t.excluded));
+  const rawRefInclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && !t.excluded));
+  const rawRefExclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && t.excluded));
+  const rawScopes = dedupeRefs(tokens.filter((t) => t.kind === "scope"));
   const ignored = [];
   const ignoredSet = /* @__PURE__ */ new Set();
   const addIgnored = (label) => {
@@ -643,7 +1045,7 @@ function parseQuery(text) {
       sizedInclude.push(item);
     }
   }
-  const hasNonStopInclude = sizedInclude.some(
+  const hasNonStopInclude = rawRefInclude.length > 0 || sizedInclude.some(
     (item) => item.quoted || !STOP_WORDS.has(item.term)
   );
   const filteredInclude = [];
@@ -651,26 +1053,186 @@ function parseQuery(text) {
     if (hasNonStopInclude && !item.quoted && STOP_WORDS.has(item.term)) {
       addIgnored(item.term);
     } else {
-      filteredInclude.push(item.term);
+      filteredInclude.push({ kind: "word", ...item });
     }
   }
-  const include = filteredInclude.slice(0, MAX_INCLUDE_TERMS);
-  for (const extra of filteredInclude.slice(MAX_INCLUDE_TERMS)) {
-    addIgnored(extra);
+  const combinedInclude = [
+    ...filteredInclude,
+    ...rawRefInclude.map((item) => ({ kind: "ref", ...item }))
+  ].sort((a, b) => a.start - b.start);
+  const keptInclude = combinedInclude.slice(0, MAX_INCLUDE_TERMS);
+  for (const extra of combinedInclude.slice(MAX_INCLUDE_TERMS)) {
+    addIgnored(extra.kind === "word" ? extra.term : extra.raw);
   }
   const filteredExclude = [];
   for (const item of rawExclude) {
     if (!item.quoted && (item.term.length < 2 || STOP_WORDS.has(item.term))) {
       addIgnored(`-${item.term}`);
     } else {
-      filteredExclude.push(item.term);
+      filteredExclude.push({ kind: "word", ...item });
     }
   }
-  const exclude = filteredExclude.slice(0, MAX_EXCLUDE_TERMS);
-  for (const extra of filteredExclude.slice(MAX_EXCLUDE_TERMS)) {
-    addIgnored(`-${extra}`);
+  const combinedExclude = [
+    ...filteredExclude,
+    ...rawRefExclude.map((item) => ({ kind: "ref", ...item }))
+  ].sort((a, b) => a.start - b.start);
+  const keptExclude = combinedExclude.slice(0, MAX_EXCLUDE_TERMS);
+  for (const extra of combinedExclude.slice(MAX_EXCLUDE_TERMS)) {
+    addIgnored(extra.kind === "word" ? `-${extra.term}` : extra.raw);
   }
-  return { include, exclude, ignored };
+  const keptScopes = rawScopes.slice(0, MAX_SCOPES);
+  for (const extra of rawScopes.slice(MAX_SCOPES)) {
+    addIgnored(extra.raw);
+  }
+  const terms = keptInclude.map((item) => item.kind === "word" ? { kind: "word", term: item.term, quoted: item.quoted } : { kind: "ref", term: item.title, title: item.title, raw: item.raw });
+  const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
+  const kept = /* @__PURE__ */ new Map();
+  keptInclude.forEach((item, index) => {
+    kept.set(keyOf(item.kind, false, item.kind === "word" ? item.term : item.title.toLowerCase()), index);
+  });
+  for (const item of keptExclude) {
+    kept.set(keyOf(item.kind, true, item.kind === "word" ? item.term : item.title.toLowerCase()), -1);
+  }
+  for (const item of keptScopes) {
+    kept.set(keyOf("scope", false, item.title.toLowerCase()), -1);
+  }
+  const spans = tokens.map((token) => {
+    const key = keyOf(token.kind, token.excluded, token.term);
+    const index = kept.get(key);
+    return {
+      start: token.start,
+      end: token.end,
+      kind: token.kind,
+      excluded: token.excluded,
+      quoted: token.quoted,
+      term: token.kind === "word" ? token.term : token.title,
+      index: index === void 0 ? -1 : index,
+      ignored: index === void 0
+    };
+  });
+  return {
+    include: keptInclude.filter((item) => item.kind === "word").map((item) => item.term),
+    exclude: keptExclude.filter((item) => item.kind === "word").map((item) => item.term),
+    refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
+    refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
+    scopes: keptScopes.map((item) => item.title),
+    terms,
+    spans,
+    ignored
+  };
+}
+
+// src/suggest.js
+var SUGGEST_CHUNK_SIZE = 5e3;
+var URL_PATTERN = /(?:https?:\/\/|www\.)\S+/giu;
+var BLOCK_REF_PATTERN = /\(\([^()]*\)\)/gu;
+var WORD_PATTERN = /\p{L}{3,}/gu;
+var SUGGESTIBLE_PATTERN = /^\p{L}{4,}$/u;
+function isSuggestibleWord(term) {
+  return typeof term === "string" && SUGGESTIBLE_PATTERN.test(term);
+}
+function maxDistanceFor(length) {
+  if (length < 4) return 0;
+  return length <= 5 ? 1 : 2;
+}
+function osaDistance(a, b, max) {
+  const n = a.length;
+  const m = b.length;
+  const over = max + 1;
+  if (Math.abs(n - m) > max) return over;
+  if (n === 0) return m <= max ? m : over;
+  if (m === 0) return n <= max ? n : over;
+  let prev2 = new Array(m + 1).fill(over);
+  let prev = new Array(m + 1).fill(over);
+  for (let j = 0; j <= m && j <= max; j += 1) prev[j] = j;
+  for (let i = 1; i <= n; i += 1) {
+    const cur = new Array(m + 1).fill(over);
+    cur[0] = i <= max ? i : over;
+    let rowMin = cur[0];
+    const lo = Math.max(1, i - max);
+    const hi = Math.min(m, i + max);
+    for (let j = lo; j <= hi; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let value = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        value = Math.min(value, prev2[j - 2] + 1);
+      }
+      if (value > over) value = over;
+      cur[j] = value;
+      if (value < rowMin) rowMin = value;
+    }
+    if (rowMin > max) return over;
+    prev2 = prev;
+    prev = cur;
+  }
+  return Math.min(prev[m], over);
+}
+function tokenizeWords(text) {
+  if (typeof text !== "string" || text.length === 0) return [];
+  const cleaned = text.replace(BLOCK_REF_PATTERN, " ").replace(URL_PATTERN, " ");
+  const matches = cleaned.match(WORD_PATTERN);
+  if (!matches) return [];
+  const out = [];
+  for (let i = 0; i < matches.length; i += 1) {
+    const word = matches[i].toLowerCase();
+    if (!STOP_WORDS.has(word)) out.push(word);
+  }
+  return out;
+}
+function countWordsInto(counts, texts, from = 0, to = texts.length) {
+  const end = Math.min(to, texts.length);
+  for (let i = from; i < end; i += 1) {
+    const words = tokenizeWords(texts[i]);
+    for (let w = 0; w < words.length; w += 1) {
+      counts.set(words[w], (counts.get(words[w]) || 0) + 1);
+    }
+  }
+}
+async function buildWordCounts(textLists, { yieldTurn, isCancelled = () => false, chunkSize = SUGGEST_CHUNK_SIZE } = {}) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const texts of textLists) {
+    for (let from = 0; from < texts.length; from += chunkSize) {
+      if (isCancelled()) return null;
+      countWordsInto(counts, texts, from, from + chunkSize);
+      if (typeof yieldTurn === "function") await yieldTurn();
+    }
+  }
+  if (isCancelled()) return null;
+  return counts;
+}
+function bestSuggestion(word, counts) {
+  if (!isSuggestibleWord(word) || !counts) return null;
+  const target = word.toLowerCase();
+  const max = maxDistanceFor(target.length);
+  let best = null;
+  for (const [candidate, count] of counts) {
+    if (candidate === target) continue;
+    if (Math.abs(candidate.length - target.length) > max) continue;
+    const distance = osaDistance(target, candidate, max);
+    if (distance > max) continue;
+    if (best === null || distance < best.distance || distance === best.distance && count > best.count || distance === best.distance && count === best.count && candidate < best.word) {
+      best = { word: candidate, distance, count };
+    }
+  }
+  return best;
+}
+function bestTitleSuggestion(typed, titles) {
+  if (typeof typed !== "string" || !titles) return null;
+  const target = typed.toLowerCase();
+  const max = maxDistanceFor(target.length);
+  if (max === 0) return null;
+  let best = null;
+  for (const title of titles) {
+    const lower = title.toLowerCase();
+    if (lower === target) continue;
+    if (Math.abs(lower.length - target.length) > max) continue;
+    const distance = osaDistance(target, lower, max);
+    if (distance > max) continue;
+    if (best === null || distance < best.distance || distance === best.distance && title.length < best.title.length || distance === best.distance && title.length === best.title.length && title < best.title) {
+      best = { title, distance };
+    }
+  }
+  return best;
 }
 
 // src/view.js
@@ -1076,17 +1638,19 @@ function truncatePath(path, maxChars = 76) {
 }
 function mergeEvidence(rankedResult, terms, nodeById) {
   const byHitId = /* @__PURE__ */ new Map();
-  const { marks, evidence, viaRef } = rankedResult;
+  const { marks, evidence, viaRef, qualities } = rankedResult;
   for (let i = 0; i < terms.length; i += 1) {
     const mark = marks[i];
     if (mark === 0) continue;
     const hitId = evidence[i];
     const isRef = Boolean(viaRef?.[i]);
     const existing = byHitId.get(hitId);
+    const quality = qualities ? qualities[i] : void 0;
     if (existing) {
       existing.terms.push(terms[i]);
       if (mark < existing.mark) existing.mark = mark;
       if (isRef) existing.viaRef = true;
+      if (quality !== void 0 && !(existing.quality >= quality)) existing.quality = quality;
     } else {
       const node = nodeById.get(hitId);
       if (!node || !node.uid) continue;
@@ -1096,18 +1660,20 @@ function mergeEvidence(rankedResult, terms, nodeById) {
         mark,
         terms: [terms[i]],
         viaRef: isRef,
+        quality,
         firstIndex: i
       });
     }
   }
   const merged = [...byHitId.values()];
   merged.sort((a, b) => a.mark - b.mark || a.firstIndex - b.firstIndex);
-  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef }) => ({
+  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef, quality }) => ({
     uid,
     text,
     mark,
     terms: matchedTerms,
-    viaRef: isRef
+    viaRef: isRef,
+    ...quality === void 0 ? {} : { quality }
   }));
 }
 
@@ -1115,6 +1681,36 @@ function mergeEvidence(rankedResult, terms, nodeById) {
 var DEFAULT_INDEX_TTL_MS = 6e4;
 var DEFAULT_TERM_TTL_MS = 3e4;
 var DEFAULT_PAGE_SIZE = 50;
+var DEFAULT_ROW_BUDGET = 15e4;
+var WORD_START = /^[\p{L}\p{N}]/u;
+var WORD_END = /[\p{L}\p{N}]$/u;
+function escapeRegExp2(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function matchQuality(text, term) {
+  const source = String(text ?? "");
+  const needle = String(term ?? "");
+  if (needle.length === 0 || source.length === 0) return 1;
+  const startsWithWord = WORD_START.test(needle);
+  const endsWithWord = WORD_END.test(needle);
+  const re = new RegExp(escapeRegExp2(needle), "giu");
+  let best = 1;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    const end = match.index + match[0].length;
+    const insideBefore = startsWithWord && WORD_END.test(source.slice(Math.max(0, match.index - 2), match.index));
+    const insideAfter = endsWithWord && WORD_START.test(source.slice(end, end + 2));
+    const quality = insideBefore ? 1 : insideAfter ? 2 : 3;
+    if (quality > best) best = quality;
+    if (best === 3) break;
+    re.lastIndex = match.index + 1;
+  }
+  return best;
+}
 function defaultYield() {
   return new Promise((resolve) => {
     globalThis.setTimeout(resolve, 0);
@@ -1137,24 +1733,23 @@ function collectIdsForSlice(slice, parents) {
   }
   return [...ids];
 }
-function mergeNearMissRuns(runs) {
+function mergeNearMissRuns(runs, order = DEFAULT_ORDER) {
+  const compare = createComparator(order);
   const mergedById = /* @__PURE__ */ new Map();
   for (const { dropIndex, without, terms, results } of runs) {
     for (const item of results) {
       const prev = mergedById.get(item.id);
-      if (!prev || item.units > prev.units || item.units === prev.units && dropIndex < prev.dropIndex) {
-        mergedById.set(item.id, {
-          ...item,
-          without,
-          dropIndex,
-          terms
-        });
+      if (!prev) {
+        mergedById.set(item.id, { ...item, without, dropIndex, terms });
+        continue;
+      }
+      const diff = compare(item, prev);
+      if (diff < 0 || diff === 0 && dropIndex < prev.dropIndex) {
+        mergedById.set(item.id, { ...item, without, dropIndex, terms });
       }
     }
   }
-  return [...mergedById.values()].sort(
-    (a, b) => b.units - a.units || b.id - a.id
-  );
+  return [...mergedById.values()].sort(compare);
 }
 function buildViewModels(slice, terms, parents, nodeById) {
   const parentOf = (id) => parents.get(id);
@@ -1180,6 +1775,124 @@ function buildViewModels(slice, terms, parents, nodeById) {
   }
   return models;
 }
+function emptyEntry() {
+  return {
+    blocks: [],
+    blockTexts: [],
+    blockTimes: [],
+    pages: [],
+    pageTexts: [],
+    pageTimes: [],
+    hasTexts: true
+  };
+}
+function entryRows(entry) {
+  return entry.blocks.length + entry.pages.length;
+}
+function lowerCaseIncludes(term) {
+  return (text) => String(text ?? "").toLowerCase().includes(term);
+}
+function filterEntry(source, term) {
+  const test = lowerCaseIncludes(term);
+  const out = emptyEntry();
+  for (let i = 0; i < source.blocks.length; i += 1) {
+    if (!test(source.blockTexts[i])) continue;
+    out.blocks.push(source.blocks[i]);
+    out.blockTexts.push(source.blockTexts[i]);
+    out.blockTimes.push(source.blockTimes[i]);
+  }
+  for (let i = 0; i < source.pages.length; i += 1) {
+    if (!test(source.pageTexts[i])) continue;
+    out.pages.push(source.pages[i]);
+    out.pageTexts.push(source.pageTexts[i]);
+    out.pageTimes.push(source.pageTimes[i]);
+  }
+  return out;
+}
+function normalizeScan(scanned) {
+  const blocks = scanned.blocks || [];
+  const pages = scanned.pages || [];
+  const hasTexts = Array.isArray(scanned.blockTexts) && Array.isArray(scanned.pageTexts) && scanned.blockTexts.length === blocks.length && scanned.pageTexts.length === pages.length;
+  const hasTimes = Array.isArray(scanned.blockTimes) && Array.isArray(scanned.pageTimes) && scanned.blockTimes.length === blocks.length && scanned.pageTimes.length === pages.length;
+  return {
+    blocks,
+    blockTexts: hasTexts ? scanned.blockTexts : [],
+    blockTimes: hasTimes ? scanned.blockTimes : new Array(blocks.length).fill(0),
+    pages,
+    pageTexts: hasTexts ? scanned.pageTexts : [],
+    pageTimes: hasTimes ? scanned.pageTimes : new Array(pages.length).fill(0),
+    hasTexts
+  };
+}
+function qualityMapFor(entry, term) {
+  if (!entry.hasTexts) return null;
+  if (entry.quality && entry.qualityTerm === term) return entry.quality;
+  const map = /* @__PURE__ */ new Map();
+  for (let i = 0; i < entry.blocks.length; i += 1) {
+    map.set(entry.blocks[i], matchQuality(entry.blockTexts[i], term));
+  }
+  for (let i = 0; i < entry.pages.length; i += 1) {
+    map.set(entry.pages[i], matchQuality(entry.pageTexts[i], term));
+  }
+  entry.quality = map;
+  entry.qualityTerm = term;
+  return map;
+}
+function timeMapFor(entry) {
+  if (entry.timeMap) return entry.timeMap;
+  const map = /* @__PURE__ */ new Map();
+  for (let i = 0; i < entry.blocks.length; i += 1) map.set(entry.blocks[i], entry.blockTimes[i]);
+  for (let i = 0; i < entry.pages.length; i += 1) map.set(entry.pages[i], entry.pageTimes[i]);
+  entry.timeMap = map;
+  return map;
+}
+function resolveTitle(titles, title) {
+  if (!titles) return null;
+  const exact = titles.exact.get(title);
+  if (exact !== void 0) return exact;
+  const lower = titles.lower.get(String(title).toLowerCase());
+  return lower === void 0 ? null : lower;
+}
+function getChildren(index) {
+  if (!index.children) {
+    const children = /* @__PURE__ */ new Map();
+    for (const [child, parent] of index.parents) {
+      let list = children.get(parent);
+      if (!list) {
+        list = [];
+        children.set(parent, list);
+      }
+      list.push(child);
+    }
+    index.children = children;
+  }
+  return index.children;
+}
+function branchSetFor(pageId, refEntry, index) {
+  if (refEntry.branch) return refEntry.branch;
+  const children = getChildren(index);
+  const set = /* @__PURE__ */ new Set();
+  const stack = [pageId, ...refEntry.blocks];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (set.has(id)) continue;
+    set.add(id);
+    const kids = children.get(id);
+    if (kids) {
+      for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+    }
+  }
+  refEntry.branch = set;
+  return set;
+}
+function anyInSet(hitLists, set, scopeNodes) {
+  for (const hits of hitLists) {
+    for (let i = 0; i < hits.length; i += 1) {
+      if (set.has(hits[i]) && (!scopeNodes || scopeNodes.has(hits[i]))) return true;
+    }
+  }
+  return false;
+}
 function createSearchSession({
   adapter,
   now = () => Date.now(),
@@ -1187,14 +1900,66 @@ function createSearchSession({
   indexTtlMs = DEFAULT_INDEX_TTL_MS,
   termTtlMs = DEFAULT_TERM_TTL_MS,
   pageSize = DEFAULT_PAGE_SIZE,
-  isWindowOpen = () => false
+  rowBudget = DEFAULT_ROW_BUDGET,
+  isWindowOpen = () => false,
+  getFrecency = () => null
 }) {
   if (!adapter) throw new TypeError("A search data adapter is required");
   let indexCache = null;
   const termCache = /* @__PURE__ */ new Map();
+  const refCache = /* @__PURE__ */ new Map();
+  let titlesCache = null;
+  let wordCounts = null;
+  let wordBuild = null;
+  let lastSearch = null;
   let activeRunId = 0;
   let cacheEpoch = 0;
   let activeStandalone = 0;
+  let useTick = 0;
+  function touch(entry) {
+    useTick += 1;
+    entry.lastUsed = useTick;
+  }
+  function enforceBudget(keep) {
+    let total = 0;
+    for (const entry of termCache.values()) total += entryRows(entry);
+    for (const entry of refCache.values()) total += entryRows(entry);
+    while (total > rowBudget) {
+      let oldest = null;
+      let oldestMap = null;
+      let oldestKey = null;
+      for (const [key, entry] of termCache) {
+        if (entry === keep) continue;
+        if (!oldest || entry.lastUsed < oldest.lastUsed) {
+          oldest = entry;
+          oldestMap = termCache;
+          oldestKey = key;
+        }
+      }
+      for (const [key, entry] of refCache) {
+        if (entry === keep) continue;
+        if (!oldest || entry.lastUsed < oldest.lastUsed) {
+          oldest = entry;
+          oldestMap = refCache;
+          oldestKey = key;
+        }
+      }
+      if (!oldest) break;
+      total -= entryRows(oldest);
+      oldestMap.delete(oldestKey);
+    }
+  }
+  function resetSearchCaches() {
+    cacheEpoch += 1;
+    termCache.clear();
+    refCache.clear();
+    indexCache = null;
+  }
+  function resetSuggestCaches() {
+    wordBuild = null;
+    wordCounts = null;
+    titlesCache = null;
+  }
   async function loadIndex(forceRebuild) {
     if (!forceRebuild && indexCache && now() - indexCache.builtAt < indexTtlMs) {
       return { index: indexCache, rebuilt: false };
@@ -1206,6 +1971,10 @@ function createSearchSession({
       referrers: built.referrers || /* @__PURE__ */ new Map(),
       codeBlocks: built.codeBlocks,
       knownRoots: /* @__PURE__ */ new Set(),
+      children: null,
+      countMemo: [],
+      uidIds: /* @__PURE__ */ new Map(),
+      pageCount: null,
       builtAt: now()
     };
     if (buildEpoch === cacheEpoch) {
@@ -1213,21 +1982,91 @@ function createSearchSession({
     }
     return { index: builtIndex, rebuilt: true };
   }
+  async function loadTitles(index) {
+    if (titlesCache && (index === null || titlesCache.index === index || titlesCache.index === null)) {
+      return titlesCache.value;
+    }
+    if (typeof adapter.pageTitles !== "function") return null;
+    const epoch = cacheEpoch;
+    const value = await adapter.pageTitles();
+    if (epoch === cacheEpoch) titlesCache = { index, value };
+    return value;
+  }
+  async function loadPageCount(index) {
+    if (index.pageCount !== null) return index.pageCount;
+    let count = 0;
+    if (typeof adapter.pageCount === "function") {
+      count = Number(await adapter.pageCount()) || 0;
+    } else if (titlesCache?.value) {
+      count = titlesCache.value.exact.size;
+    }
+    index.pageCount = count;
+    return count;
+  }
+  function deriveEntry(term) {
+    let source = null;
+    for (const [cachedTerm, entry] of termCache) {
+      if (cachedTerm === term || !term.includes(cachedTerm)) continue;
+      if (!entry.hasTexts || now() - entry.fetchedAt >= termTtlMs) continue;
+      if (!source || entryRows(entry) < entryRows(source)) source = entry;
+    }
+    if (!source) return null;
+    const derived = { ...filterEntry(source, term), fetchedAt: source.fetchedAt, hasTexts: true };
+    return derived;
+  }
   async function scanWithCache(term, isCancelled) {
     const cached = termCache.get(term);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
+      touch(cached);
       return cached;
+    }
+    const derived = deriveEntry(term);
+    if (derived) {
+      touch(derived);
+      termCache.set(term, derived);
+      enforceBudget(derived);
+      return derived;
     }
     const scanEpoch = cacheEpoch;
     const scanned = await adapter.scanTerm(term);
     if (isCancelled()) return null;
-    const entry = {
-      blocks: scanned.blocks || [],
-      pages: scanned.pages || [],
-      fetchedAt: now()
-    };
+    const entry = { ...normalizeScan(scanned), fetchedAt: now() };
+    touch(entry);
     if (scanEpoch === cacheEpoch) {
       termCache.set(term, entry);
+      enforceBudget(entry);
+    }
+    await yieldTurn();
+    return entry;
+  }
+  async function scanRefsWithCache(pageId, isCancelled) {
+    const cached = refCache.get(pageId);
+    if (cached && now() - cached.fetchedAt < termTtlMs) {
+      touch(cached);
+      return cached;
+    }
+    if (typeof adapter.scanRefs !== "function") {
+      return { ...emptyEntry(), fetchedAt: now(), hasTexts: false };
+    }
+    const scanEpoch = cacheEpoch;
+    const scanned = await adapter.scanRefs(pageId);
+    if (isCancelled()) return null;
+    const blocks = scanned.blocks || [];
+    const pages = scanned.pages || [];
+    const entry = {
+      blocks,
+      blockTexts: [],
+      blockTimes: scanned.blockTimes || new Array(blocks.length).fill(0),
+      pages,
+      pageTexts: [],
+      pageTimes: scanned.pageTimes || new Array(pages.length).fill(0),
+      hasTexts: false,
+      fetchedAt: now()
+    };
+    touch(entry);
+    if (scanEpoch === cacheEpoch) {
+      refCache.set(pageId, entry);
+      enforceBudget(entry);
     }
     await yieldTurn();
     return entry;
@@ -1244,15 +2083,94 @@ function createSearchSession({
     }
     return missing;
   }
+  async function frecencyMapFor(index, isCancelled) {
+    let scores = null;
+    try {
+      scores = getFrecency();
+    } catch {
+      scores = null;
+    }
+    if (!scores) return null;
+    const uids = Object.keys(scores);
+    if (uids.length === 0) return null;
+    const unresolved = uids.filter((uid) => !index.uidIds.has(uid));
+    if (unresolved.length > 0) {
+      let found = /* @__PURE__ */ new Map();
+      if (typeof adapter.uidsToIds === "function") {
+        found = await adapter.uidsToIds(unresolved);
+      }
+      if (isCancelled()) return null;
+      for (const uid of unresolved) index.uidIds.set(uid, found.get(uid) ?? null);
+    }
+    const out = /* @__PURE__ */ new Map();
+    for (const uid of uids) {
+      const id = index.uidIds.get(uid);
+      if (id !== null && id !== void 0) out.set(id, scores[uid]);
+    }
+    return out;
+  }
+  function emptyResponse(parsed, maxLevels, extra = {}) {
+    return {
+      cancelled: false,
+      query: parsed,
+      levels: maxLevels,
+      total: 0,
+      closest: false,
+      missing: [],
+      missingTerms: [],
+      missingScopes: [],
+      scopes: [],
+      hidden: [],
+      terms: [],
+      results: [],
+      hasMore: false,
+      loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 0 }),
+      ...extra
+    };
+  }
+  async function ensureWordCounts(isCancelled) {
+    for (; ; ) {
+      if (wordCounts) return wordCounts;
+      if (!wordBuild) {
+        const build = (async () => {
+          const epoch = cacheEpoch;
+          const blockTexts = typeof adapter.allBlockStrings === "function" ? await adapter.allBlockStrings() : [];
+          if (isCancelled()) return null;
+          const titles = await loadTitles(null);
+          if (isCancelled()) return null;
+          const pageTexts = titles ? [...titles.exact.keys()] : [];
+          const counts = await buildWordCounts([blockTexts, pageTexts], { yieldTurn, isCancelled });
+          if (!counts || epoch !== cacheEpoch) return null;
+          return counts;
+        })();
+        wordBuild = build;
+        build.then((counts) => {
+          if (wordBuild === build) {
+            wordBuild = null;
+            if (counts) wordCounts = counts;
+          }
+        }, () => {
+          if (wordBuild === build) wordBuild = null;
+        });
+      }
+      const result = await wordBuild;
+      if (result) return result;
+      if (isCancelled()) return null;
+    }
+  }
   return {
     cancel() {
       activeRunId += 1;
     },
     clearAllCaches() {
       activeRunId += 1;
-      cacheEpoch += 1;
-      termCache.clear();
-      indexCache = null;
+      resetSearchCaches();
+      resetSuggestCaches();
+      lastSearch = null;
+    },
+    uidsToIds(uids) {
+      if (typeof adapter.uidsToIds !== "function") return Promise.resolve(/* @__PURE__ */ new Map());
+      return adapter.uidsToIds(uids);
     },
     async search(queryText, options = {}) {
       const {
@@ -1261,6 +2179,9 @@ function createSearchSession({
         followRefs = true,
         limit = pageSize,
         standalone = false,
+        hiddenBranches = [],
+        frecency = true,
+        order = DEFAULT_ORDER,
         isCancelled: externalCancelled = null
       } = options;
       let myRunId = null;
@@ -1272,24 +2193,26 @@ function createSearchSession({
       if (standalone) activeStandalone += 1;
       try {
         const parsed = parseQuery(queryText);
-        if (parsed.include.length === 0) {
-          return {
-            cancelled: false,
-            query: parsed,
-            levels: maxLevels,
-            total: 0,
-            closest: false,
-            missing: [],
-            missingTerms: [],
-            results: [],
-            hasMore: false,
-            loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 0 })
-          };
+        if (parsed.terms.length === 0) {
+          return emptyResponse(parsed, maxLevels);
         }
+        const terms = parsed.terms;
+        const needles = terms.map((t) => t.term);
+        const hiddenTitles = Array.isArray(hiddenBranches) ? hiddenBranches : [];
+        const needsTitles = parsed.refInclude.length > 0 || parsed.refExclude.length > 0 || parsed.scopes.length > 0 || hiddenTitles.length > 0;
         let rebuiltInCall = false;
         let index;
+        let titles = null;
+        let termIds;
         let includeScans;
         let excludeScans;
+        let refExcludeEntries;
+        let scopeEntries;
+        let hiddenEntries;
+        let missingScopes;
+        let ignoredExtra;
+        let scopeIds;
+        let refExcludeIds;
         while (true) {
           const loaded = await loadIndex(rebuiltInCall);
           index = loaded.index;
@@ -1299,9 +2222,33 @@ function createSearchSession({
             await yieldTurn();
             if (isCancelled()) return { cancelled: true };
           }
+          titles = needsTitles ? await loadTitles(index) : null;
+          if (isCancelled()) return { cancelled: true };
+          termIds = terms.map((t) => t.kind === "ref" ? resolveTitle(titles, t.title) : null);
+          scopeIds = parsed.scopes.map((title) => resolveTitle(titles, title));
+          missingScopes = parsed.scopes.filter((_, i) => scopeIds[i] === null);
+          if (missingScopes.length > 0) {
+            return emptyResponse(parsed, maxLevels, {
+              missingScopes,
+              scopes: [...parsed.scopes],
+              terms: needles
+            });
+          }
+          refExcludeIds = [];
+          ignoredExtra = [];
+          for (const title of parsed.refExclude) {
+            const id = resolveTitle(titles, title);
+            if (id === null) ignoredExtra.push(`-[[${title}]]`);
+            else refExcludeIds.push(id);
+          }
           includeScans = [];
-          for (const term of parsed.include) {
-            const scan = await scanWithCache(term, isCancelled);
+          for (let i = 0; i < terms.length; i += 1) {
+            let scan;
+            if (terms[i].kind === "ref") {
+              scan = termIds[i] === null ? { ...emptyEntry(), hasTexts: false } : await scanRefsWithCache(termIds[i], isCancelled);
+            } else {
+              scan = await scanWithCache(terms[i].term, isCancelled);
+            }
             if (isCancelled() || !scan) return { cancelled: true };
             includeScans.push(scan);
           }
@@ -1311,12 +2258,36 @@ function createSearchSession({
             if (isCancelled() || !scan) return { cancelled: true };
             excludeScans.push(scan);
           }
+          const includedRefIds = /* @__PURE__ */ new Set([...termIds.filter((id) => id !== null), ...scopeIds]);
+          refExcludeEntries = [];
+          for (const id of refExcludeIds) {
+            const entry = await scanRefsWithCache(id, isCancelled);
+            if (isCancelled() || !entry) return { cancelled: true };
+            refExcludeEntries.push({ id, entry });
+          }
+          scopeEntries = [];
+          for (const id of scopeIds) {
+            const entry = await scanRefsWithCache(id, isCancelled);
+            if (isCancelled() || !entry) return { cancelled: true };
+            scopeEntries.push({ id, entry });
+          }
+          hiddenEntries = [];
+          const seenHidden = /* @__PURE__ */ new Set();
+          for (const title of hiddenTitles) {
+            const id = resolveTitle(titles, title);
+            if (id === null || includedRefIds.has(id) || seenHidden.has(id)) continue;
+            seenHidden.add(id);
+            const entry = await scanRefsWithCache(id, isCancelled);
+            if (isCancelled() || !entry) return { cancelled: true };
+            hiddenEntries.push({ id, title, entry });
+          }
           const allScans = [...includeScans, ...excludeScans];
           const unknownMissing = findUnknownMissingParents(allScans, index);
           if (unknownMissing.length > 0) {
             if (!rebuiltInCall) {
               rebuiltInCall = true;
               termCache.clear();
+              refCache.clear();
               await yieldTurn();
               if (isCancelled()) return { cancelled: true };
               continue;
@@ -1336,41 +2307,79 @@ function createSearchSession({
           if (!refs || refs.length === 0) return [real];
           return [real, ...refs];
         };
+        const children = getChildren(index);
+        const childrenOf = (id) => children.get(id);
         const includeHits = includeScans.map((s) => [...s.blocks, ...s.pages]);
         const excludeHits = excludeScans.map((s) => [...s.blocks, ...s.pages]);
         const skip = searchCode ? null : index.codeBlocks;
-        const ranked = rank({
-          includeHits,
+        let scopeNodes = null;
+        if (scopeEntries.length > 0) {
+          scopeNodes = /* @__PURE__ */ new Set();
+          for (const { id, entry } of scopeEntries) {
+            for (const node of branchSetFor(id, entry, index)) scopeNodes.add(node);
+          }
+        }
+        const excludedNodes = /* @__PURE__ */ new Set();
+        for (const { id, entry } of refExcludeEntries) {
+          for (const node of branchSetFor(id, entry, index)) excludedNodes.add(node);
+        }
+        const hiddenUsed = [];
+        for (const { id, title, entry } of hiddenEntries) {
+          const set = branchSetFor(id, entry, index);
+          if (anyInSet(includeHits, set, scopeNodes)) hiddenUsed.push(title);
+          for (const node of set) excludedNodes.add(node);
+        }
+        const includeQuality = includeScans.map((scan, i) => terms[i].kind === "ref" ? 3 : qualityMapFor(scan, terms[i].term));
+        const timeMaps = includeScans.map((scan) => timeMapFor(scan));
+        const timeOf = (id) => {
+          let best = 0;
+          for (let i = 0; i < timeMaps.length; i += 1) {
+            const t = timeMaps[i].get(id);
+            if (t !== void 0 && t > best) best = t;
+          }
+          return best;
+        };
+        const pageCount = await loadPageCount(index);
+        if (isCancelled()) return { cancelled: true };
+        const nodeCount = index.parents.size + pageCount;
+        const frecencyById = frecency ? await frecencyMapFor(index, isCancelled) : null;
+        if (isCancelled()) return { cancelled: true };
+        const rankArgs = {
           excludeHits,
           parentsOf,
           parentOf,
           maxLevels,
-          skip
-        });
+          skip,
+          excludedNodes,
+          scopeNodes,
+          nodeCount,
+          childrenOf,
+          countMemo: index.countMemo,
+          timeOf,
+          frecencyById,
+          order
+        };
+        const ranked = rank({ ...rankArgs, includeHits, includeQuality });
         let activeResults = ranked.results;
         let isClosest = false;
-        if (ranked.total === 0 && parsed.include.length >= 3 && ranked.missing.length <= 1) {
-          const dropIndexes = ranked.missing.length === 1 ? [ranked.missing[0]] : parsed.include.map((_, idx) => idx);
+        if (ranked.total === 0 && terms.length >= 3 && ranked.missing.length <= 1) {
+          const dropIndexes = ranked.missing.length === 1 ? [ranked.missing[0]] : terms.map((_, idx) => idx);
           const runs = [];
           for (const dropIdx of dropIndexes) {
-            const subHits = includeHits.filter((_, idx) => idx !== dropIdx);
-            const subTerms = parsed.include.filter((_, idx) => idx !== dropIdx);
+            const keep = (_, idx) => idx !== dropIdx;
             const subRanked = rank({
-              includeHits: subHits,
-              excludeHits,
-              parentsOf,
-              parentOf,
-              maxLevels,
-              skip
+              ...rankArgs,
+              includeHits: includeHits.filter(keep),
+              includeQuality: includeQuality.filter(keep)
             });
             runs.push({
               dropIndex: dropIdx,
-              without: parsed.include[dropIdx],
-              terms: subTerms,
+              without: needles[dropIdx],
+              terms: needles.filter(keep),
               results: subRanked.results
             });
           }
-          const merged = mergeNearMissRuns(runs);
+          const merged = mergeNearMissRuns(runs, order);
           if (merged.length > 0) {
             activeResults = merged;
             isClosest = true;
@@ -1390,7 +2399,7 @@ function createSearchSession({
             const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
             const nodeById = await adapter.pullNodes(idsToPull);
             if (isCancelled()) return { cancelled: true, results: [] };
-            const models = buildViewModels(slice, parsed.include, parentsSnapshot, nodeById);
+            const models = buildViewModels(slice, needles, parentsSnapshot, nodeById);
             dropped += slice.length - models.length;
             cursor = nextEnd;
             for (const m of models) collected.push(m);
@@ -1432,14 +2441,29 @@ function createSearchSession({
           }
         };
         const resolvedTotal = activeRawTotal - dropped;
+        const query = ignoredExtra.length > 0 ? { ...parsed, ignored: [...parsed.ignored, ...ignoredExtra] } : parsed;
+        lastSearch = {
+          parsed: query,
+          targets: ranked.missing.map((i) => ({
+            index: i,
+            kind: terms[i].kind,
+            term: terms[i].term,
+            quoted: Boolean(terms[i].quoted),
+            unresolved: terms[i].kind === "ref" && termIds[i] === null
+          }))
+        };
         return {
           cancelled: false,
-          query: parsed,
+          query,
           levels: maxLevels,
           total: resolvedTotal,
           closest: isClosest && resolvedTotal > 0,
           missing: ranked.missing,
-          missingTerms: ranked.missing.map((i) => parsed.include[i]),
+          missingTerms: ranked.missing.map((i) => needles[i]),
+          missingScopes: [],
+          scopes: [...parsed.scopes],
+          hidden: hiddenUsed,
+          terms: needles,
           results: firstBatch.results,
           hasMore: cursor < activeResults.length,
           loadMore
@@ -1448,10 +2472,54 @@ function createSearchSession({
         if (standalone) {
           activeStandalone -= 1;
           if (activeStandalone === 0 && !isWindowOpen()) {
-            cacheEpoch += 1;
-            termCache.clear();
-            indexCache = null;
+            resetSearchCaches();
+            if (!lastSearch?.targets.some((t) => t.unresolved)) titlesCache = null;
           }
+        }
+      }
+    },
+    // Did-you-mean for the terms the last search of `parsed` found nothing for.
+    async suggest(parsed, options = {}) {
+      const { isCancelled = () => false, standalone = false } = options;
+      if (standalone) activeStandalone += 1;
+      try {
+        const last = lastSearch && lastSearch.parsed === parsed ? lastSearch : null;
+        const suggestions = {};
+        const items = [];
+        if (!last) return { cancelled: false, suggestions, items };
+        const wordTargets = last.targets.filter(
+          (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
+        );
+        const refTargets = last.targets.filter((t) => t.kind === "ref" && t.unresolved);
+        if (refTargets.length > 0) {
+          const titles = await loadTitles(null);
+          if (isCancelled()) return { cancelled: true };
+          if (titles) {
+            for (const target of refTargets) {
+              const best = bestTitleSuggestion(target.term, titles.exact.keys());
+              if (best) {
+                suggestions[target.term] = best.title;
+                items.push({ term: target.term, suggestion: best.title, kind: "ref" });
+              }
+            }
+          }
+        }
+        if (wordTargets.length > 0) {
+          const counts = await ensureWordCounts(isCancelled);
+          if (!counts || isCancelled()) return { cancelled: true };
+          for (const target of wordTargets) {
+            const best = bestSuggestion(target.term, counts);
+            if (best) {
+              suggestions[target.term] = best.word;
+              items.push({ term: target.term, suggestion: best.word, kind: "word" });
+            }
+          }
+        }
+        return { cancelled: false, suggestions, items };
+      } finally {
+        if (standalone) {
+          activeStandalone -= 1;
+          if (activeStandalone === 0 && !isWindowOpen()) resetSuggestCaches();
         }
       }
     }
