@@ -194,7 +194,7 @@ export function rank({
   const excludeBuckets = [];
   for (const raw of excludeHits) {
     if (!raw || raw.length === 0) continue;
-    const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
     if (kept.length > 0) {
       excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels, () => 0).best);
     }

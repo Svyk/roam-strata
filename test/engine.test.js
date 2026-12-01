@@ -626,7 +626,7 @@ function bruteForceRankGraph({
     (hasSkip && skip.has(id)) || excludedNodes.has(id) || (scopeNodes !== null && !scopeNodes.has(id))
   );
   const incSets = includeHits.map((list) => new Set(list.filter((id) => !dropped(id))));
-  const excSets = excludeHits.map((list) => new Set(hasSkip ? list.filter((id) => !skip.has(id)) : list));
+  const excSets = excludeHits.map((list) => new Set(list.filter((id) => !dropped(id))));
   const qualityOf = (i, id) => {
     const source = includeQuality[i];
     return typeof source === "number" ? source : (source.get(id) ?? 1);
@@ -1185,25 +1185,33 @@ test("v0.3 default order: units, quality, floor significance, frecency, signific
   assert.deepEqual(sorted, [8, 7, 6, 4, 5, 3, 2, 1]);
 });
 
-test("v0.3 order option reorders results and the units-only hidden rule stays", () => {
-  const { parentOf, parentsOf } = makeGraph([[2, 1], [3, 1]]);
+test("v0.3 order option reorders a parent and child with equal units; the units-only hidden rule keeps both", () => {
+  // Parent 5 holds term 0 itself and term 1 one level down; child 2 holds term 1 itself and term 0 one level down.
+  const { parentOf, parentsOf } = makeGraph([[2, 5], [3, 2]]);
   const args = {
-    includeHits: [[2, 3]],
-    includeQuality: [new Map([[2, 1], [3, 3]])],
+    includeHits: [[5, 3], [2]],
+    includeQuality: [new Map([[5, 1], [3, 3]]), 3],
     parentsOf,
     parentOf,
     maxLevels: 1,
   };
-  assert.deepEqual(rank(args).results.map((r) => r.id), [3, 2]);
-  assert.deepEqual(rank({ ...args, order: ["units", "id"] }).results.map((r) => r.id), [3, 2]);
+  const byDefault = rank(args);
+  assert.deepEqual(byDefault.results.map((r) => r.id), [2, 5], "the higher-quality child leads, and equal units hide neither");
+  assert.equal(byDefault.results[0].units, byDefault.results[1].units);
+  assert.deepEqual(rank({ ...args, order: ["units", "id"] }).results.map((r) => r.id), [5, 2]);
   const flipped = rank({
     ...args,
-    includeQuality: [new Map([[2, 3], [3, 1]])],
-    order: ["units", "id"],
+    includeQuality: [new Map([[5, 3], [3, 1]]), 3],
   });
-  assert.deepEqual(flipped.results.map((r) => r.id), [3, 2]);
-  assert.deepEqual(
-    rank({ ...args, includeQuality: [new Map([[2, 3], [3, 1]])] }).results.map((r) => r.id),
-    [2, 3],
-  );
+  assert.deepEqual(flipped.results.map((r) => r.id), [5, 2]);
+});
+
+test("v0.3 an exclude hit outside the scope, in an excluded branch or in code does not exclude anything", () => {
+  // Block 2 references block 9, so an exclude hit on 9 reaches 2 and 1 through the reference.
+  const { parentOf, parentsOf } = makeGraph([[2, 1], [3, 1]], [[2, 9]]);
+  const base = { includeHits: [[2]], excludeHits: [[9]], parentsOf, parentOf, maxLevels: 2 };
+  assert.deepEqual(rank(base).results.map((r) => r.id), []);
+  assert.deepEqual(rank({ ...base, scopeNodes: new Set([1, 2, 3]) }).results.map((r) => r.id), [2]);
+  assert.deepEqual(rank({ ...base, excludedNodes: new Set([9]) }).results.map((r) => r.id), [2]);
+  assert.deepEqual(rank({ ...base, skip: new Set([9]) }).results.map((r) => r.id), [2]);
 });
