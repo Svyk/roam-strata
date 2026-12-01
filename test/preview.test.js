@@ -404,6 +404,46 @@ test("highlights register per word, scroll to first finding, wrap on next/prev, 
   assert.equal(env.counterEl.textContent, "");
 });
 
+test("the preview never deletes the reveal flash highlights (strata-flash-*)", async () => {
+  const env = createHighlightTestEnv();
+  const flash = { ranges: [] };
+  env.highlights.set("strata-flash-t0", flash);
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ el }) {
+          const p1 = env.doc.createElement("span");
+          p1.append(createTextNode("Salted Pepper Steak", 250));
+          el.append(p1);
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  controller.show({ uid: "b1", isPage: false, evidence: [] }, ["pepper"]);
+  await wait(20);
+  assert.equal(env.highlights.has("strata-t0"), true);
+  assert.equal(env.highlights.get("strata-flash-t0"), flash);
+
+  controller.show({ uid: "b2", isPage: false, evidence: [] }, ["salt"]);
+  await wait(20);
+  controller.destroy();
+  assert.equal(env.highlights.has("strata-t0"), false);
+  assert.equal(env.highlights.get("strata-flash-t0"), flash, "still there after the preview is destroyed");
+});
+
 test("extra evidence mounts render up to 2 missing terms with correct labels, join findings, and unmount on replace/close", async () => {
   const env = createHighlightTestEnv();
   const renderedUids = [];

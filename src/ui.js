@@ -1,11 +1,36 @@
+import {
+  frecencyKey,
+  loadFrecency,
+  recordOpen as recordFrecencyOpen,
+  saveFrecency,
+} from "./frecency.js";
 import { createPreviewController } from "./preview.js";
+import { parseQuery } from "./query.js";
+import {
+  buildSavedRows,
+  canPin,
+  countNew,
+  formatSavedMeta,
+  loadPinned,
+  loadRecent,
+  markPinnedOpened,
+  PINNED_MAX,
+  pinSearch,
+  recentKey,
+  recordRecent,
+  SEEN_MAX,
+  savePinned,
+  unpinSearch,
+} from "./saved.js";
 import { highlightSegments, snippetWindow, truncatePath } from "./view.js";
 
 const DEBOUNCE_MS = 200;
+const REFRESH_DELAY_MS = 450;
+const FLASH_STATUS_MS = 1500;
 const PAGE_JUMP = 8;
 const MAX_EVIDENCE_LINES = 3;
 const PLACEHOLDER = "Words in a block or in the blocks under it";
-const HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match';
+const HINT_TEXT = '"phrase"  ·  -exclude  ·  [[page]]  ·  in:[[page]]  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match  ·  ⌥P pin';
 
 function isTransparent(color) {
   return !color || color === "transparent" || color === "rgba(0, 0, 0, 0)";
@@ -91,6 +116,44 @@ function openTarget(roamApi, target, sidebar) {
   }
 }
 
+function refToken(original, title) {
+  if (original.startsWith("#[[")) return `#[[${title}]]`;
+  if (original.startsWith("#")) {
+    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
+  }
+  return `[[${title}]]`;
+}
+
+// Replaces the exact span of every suggested token in `text` and returns the new text.
+// items: [{ term, suggestion, kind }] as returned by session.suggest().
+export function applySuggestions(text, items) {
+  const words = new Map();
+  const refs = new Map();
+  for (const item of items || []) {
+    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
+    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
+    else words.set(item.term, item.suggestion);
+  }
+  const edits = [];
+  for (const span of parseQuery(text).spans) {
+    if (span.excluded || span.ignored) continue;
+    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
+      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
+    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
+      edits.push({
+        start: span.start,
+        end: span.end,
+        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase())),
+      });
+    }
+  }
+  let out = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
+  }
+  return out;
+}
+
 export function createSearchWindow({
   doc = globalThis.document,
   win = globalThis.window,
@@ -98,8 +161,14 @@ export function createSearchWindow({
   searchSession,
   getSettings,
   onClose,
+  storage = null,
+  settingsApi = null,
+  graphName = "",
+  reveal = null,
 }) {
   const settings = getSettings();
+  const recentStorageKey = recentKey(graphName);
+  const opensStorageKey = frecencyKey(graphName);
 
   const dialog = doc.createElement("dialog");
   dialog.className = "strata-root";
@@ -181,6 +250,14 @@ export function createSearchWindow({
   let moreRowEl = null;
   let selectedIndex = -1;
   let statusState = { kind: "hint", text: HINT_TEXT };
+  let mode = "results";
+  let savedRows = [];
+  let lastRendered = null;
+  let pendingPinnedOpen = null;
+  let suggestionItems = [];
+  let refreshTimer = null;
+  let refreshToken = 0;
+  let opening = false;
 
   function clearDebounce() {
     if (debounceTimer !== null) {
@@ -194,6 +271,14 @@ export function createSearchWindow({
       globalThis.clearTimeout(copyTimer);
       copyTimer = null;
     }
+  }
+
+  function cancelRefresh() {
+    if (refreshTimer !== null) {
+      globalThis.clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    refreshToken += 1;
   }
 
   function renderStatus() {
@@ -211,24 +296,47 @@ export function createSearchWindow({
 
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { include, exclude, ignored, total, closest } = statusState;
+    const { legend, exclude, scopes, hidden, ignored, total, closest, suggestions } = statusState;
 
-    for (let i = 0; i < include.length; i += 1) {
+    for (let i = 0; i < legend.length; i += 1) {
       if (i > 0) statusEl.append(doc.createTextNode(" "));
       const span = doc.createElement("span");
       span.className = `strata-mark strata-t${i % 8}`;
-      span.textContent = include[i];
+      span.textContent = legend[i];
       statusEl.append(span);
     }
 
-    const prefix = include.length > 0 ? " · " : "";
+    const prefix = legend.length > 0 ? " · " : "";
     const countText = closest
       ? `${prefix}0 results · ${total} close`
       : `${prefix}${total} ${total === 1 ? "result" : "results"}`;
     statusEl.append(doc.createTextNode(countText));
 
+    if (suggestions.length > 0) {
+      const missing = suggestions.map((item) => (item.kind === "ref" ? `[[${item.term}]]` : `"${item.term}"`));
+      const wanted = suggestions.map((item) => (item.kind === "ref" ? `[[${item.suggestion}]]` : item.suggestion));
+      statusEl.append(doc.createTextNode(` · no ${missing.join(", ")} · `));
+      const link = doc.createElement("span");
+      link.className = "strata-suggest";
+      link.setAttribute("title", "Tab or click to use");
+      link.textContent = `did you mean ${wanted.join(", ")}?`;
+      link.addEventListener("click", (event) => {
+        event.stopPropagation?.();
+        acceptSuggestions();
+      });
+      statusEl.append(link);
+    }
+
+    if (scopes.length > 0) {
+      statusEl.append(doc.createTextNode(` · in ${scopes.map((title) => `[[${title}]]`).join(" ")}`));
+    }
+
     if (exclude.length > 0) {
-      statusEl.append(doc.createTextNode(` · ${exclude.map((word) => `-${word}`).join(" ")}`));
+      statusEl.append(doc.createTextNode(` · ${exclude.join(" ")}`));
+    }
+
+    if (hidden.length > 0) {
+      statusEl.append(doc.createTextNode(` · hidden: ${hidden.join(", ")}`));
     }
 
     if (ignored.length > 0) {
@@ -242,32 +350,49 @@ export function createSearchWindow({
     renderStatus();
   }
 
-  function setQueryStatus({ include, exclude, ignored, total, closest }) {
+  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, closest }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
-      include: [...include],
+      legend: [...legend],
       exclude: [...exclude],
+      scopes: [...scopes],
+      hidden: [...hidden],
       ignored: [...ignored],
       total,
       closest: Boolean(closest),
+      suggestions: [],
     };
     renderStatus();
   }
 
-  function flashCopied() {
+  function flashMessage(text) {
     clearCopyTimer();
     statusEl.className = "strata-status";
     statusEl.replaceChildren();
-    statusEl.textContent = "Copied";
+    statusEl.textContent = text;
     copyTimer = globalThis.setTimeout(() => {
       copyTimer = null;
       if (!closed) renderStatus();
-    }, 1500);
+    }, FLASH_STATUS_MS);
+  }
+
+  function noteOpen(uid) {
+    if (!storage || typeof uid !== "string" || uid.length === 0) return;
+    saveFrecency(storage, opensStorageKey, recordFrecencyOpen(loadFrecency(storage, opensStorageKey), uid, Date.now()));
+  }
+
+  function noteRecent() {
+    if (!storage || !lastRendered) return;
+    recordRecent(storage, recentStorageKey, {
+      query: lastRendered.text,
+      total: lastRendered.total,
+      at: Date.now(),
+    });
   }
 
   function totalSelectableRows() {
-    return results.length + (hasMore ? 1 : 0);
+    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0);
   }
 
   function updateSelection(nextIndex, { scroll = false } = {}) {
@@ -279,6 +404,7 @@ export function createSearchWindow({
     }
     const clamped = Math.max(0, Math.min(count - 1, nextIndex));
     if (clamped === selectedIndex) return;
+    cancelRefresh();
 
     if (selectedIndex >= 0) {
       const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
@@ -303,6 +429,58 @@ export function createSearchWindow({
     } else {
       preview?.clear();
     }
+  }
+
+  function revealEnabled() {
+    return Boolean(reveal) && getSettings().reveal !== false;
+  }
+
+  function evidenceUidsOf(result) {
+    const uids = [];
+    if (!result.isPage && Array.isArray(result.marks) && result.marks.includes(0)) uids.push(result.uid);
+    const real = (result.evidence || []).filter((ev) => ev?.uid && !ev.viaRef);
+    real.sort((a, b) => (a.mark ?? 0) - (b.mark ?? 0));
+    for (const ev of real) uids.push(ev.uid);
+    return uids;
+  }
+
+  function openEvidence(ev, sidebar) {
+    noteOpen(ev.uid);
+    noteRecent();
+    const terms = [...activeTerms];
+    openTarget(roamApi, { uid: ev.uid, isPage: false }, sidebar);
+    const flash = !sidebar && revealEnabled();
+    close();
+    if (flash) reveal.start({ resultUid: ev.uid, evidenceUids: [ev.uid], terms });
+  }
+
+  // Unfold plan and flash run only for the main window. The unfold path is computed
+  // before close() because closing clears the outline caches it walks.
+  async function openResult(result, sidebar) {
+    if (opening) return;
+    noteOpen(result.uid);
+    noteRecent();
+    const plan = !sidebar && revealEnabled()
+      ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...activeTerms] }
+      : null;
+    const needsUnfold = Boolean(plan)
+      && typeof searchSession.revealPlan === "function"
+      && (result.evidence || []).some((ev) => ev?.uid && !ev.viaRef);
+    if (needsUnfold) {
+      opening = true;
+      try {
+        const path = await searchSession.revealPlan(result.uid, result.evidence, { isCancelled: () => closed });
+        if (!closed && path.toExpand.length > 0) await searchSession.expandBlocks(path.toExpand);
+      } catch {
+        // Unfolding is a convenience; open the result either way.
+      } finally {
+        opening = false;
+      }
+      if (closed) return;
+    }
+    openTarget(roamApi, result, sidebar);
+    close();
+    if (plan) reveal.start(plan);
   }
 
   function createRowElement(result, index) {
@@ -357,8 +535,7 @@ export function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openTarget(roamApi, { uid: ev.uid, isPage: false }, event.shiftKey);
-          close();
+          openEvidence(ev, event.shiftKey);
         });
         row.append(evEl);
       }
@@ -377,8 +554,7 @@ export function createSearchWindow({
 
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      openTarget(roamApi, result, event.shiftKey);
-      close();
+      void openResult(result, event.shiftKey);
     });
 
     return row;
@@ -432,6 +608,7 @@ export function createSearchWindow({
       hasMore = next.hasMore;
       if (typeof next.total === "number" && statusState.kind === "query") {
         statusState.total = next.total;
+        if (lastRendered) lastRendered.total = next.total;
         renderStatus();
       }
       renderMoreRow();
@@ -469,25 +646,67 @@ export function createSearchWindow({
     }
   }
 
-  function renderResults(response) {
+  function queryStatusFor(response, total, closest) {
+    const query = response.query;
+    return {
+      legend: (query.terms || []).map((term) => (term.kind === "ref" ? term.raw : term.term)),
+      exclude: [
+        ...(query.exclude || []).map((word) => `-${word}`),
+        ...(query.refExclude || []).map((title) => `-[[${title}]]`),
+      ],
+      scopes: query.scopes || [],
+      hidden: response.hidden || [],
+      ignored: query.ignored || [],
+      total,
+      closest,
+    };
+  }
+
+  function missingReason(response) {
+    const first = (response.missing || [])[0];
+    const term = first === undefined ? undefined : response.query.terms?.[first];
+    if (term?.kind === "ref" && (response.unresolvedRefs || []).includes(term.title)) {
+      return `No page named "${term.title}".`;
+    }
+    const word = (response.missingTerms || [])[0];
+    if (first !== undefined && word !== undefined && (response.missingFiltered || []).includes(first)) {
+      return (response.scopes || []).length > 0
+        ? `No "${word}" inside the scope.`
+        : `No "${word}" outside the excluded branches.`;
+    }
+    if ((response.missingTerms || []).length > 0) return `No block or page has "${response.missingTerms[0]}".`;
+    return `These words never meet within ${response.levels} levels.`;
+  }
+
+  function renderResults(response, queryText) {
+    mode = "results";
+    cancelRefresh();
     results = [...response.results];
-    activeTerms = response.query.include;
+    activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
+    suggestionItems = [];
+    lastRendered = { text: queryText, total: response.total, uids: results.slice(0, SEEN_MAX).map((item) => item.uid) };
+
+    if ((response.missingScopes || []).length > 0) {
+      lastRendered = null;
+      setStatus(response.missingScopes.map((title) => `No page named "${title}"`).join(" · "));
+      renderEmptyMessage("");
+      return;
+    }
 
     const ignoredSuffix = response.query.ignored.length > 0
       ? `ignored: ${response.query.ignored.join(", ")}`
       : "";
 
-    if (response.query.include.length === 0) {
-      if (response.query.exclude.length > 0) {
-        setQueryStatus({
-          include: [],
-          exclude: response.query.exclude,
-          ignored: response.query.ignored,
-          total: 0,
-          closest: false,
-        });
+    if (activeTerms.length === 0) {
+      lastRendered = null;
+      if (
+        response.query.exclude.length > 0
+        || (response.query.refExclude || []).length > 0
+        || (response.query.scopes || []).length > 0
+      ) {
+        setQueryStatus(queryStatusFor(response, 0, false));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
@@ -496,27 +715,12 @@ export function createSearchWindow({
     }
 
     if (response.total === 0) {
-      const reason = response.missingTerms.length > 0
-        ? `No block or page has "${response.missingTerms[0]}".`
-        : `These words never meet within ${response.levels} levels.`;
-      setQueryStatus({
-        include: response.query.include,
-        exclude: response.query.exclude,
-        ignored: response.query.ignored,
-        total: 0,
-        closest: false,
-      });
-      renderEmptyMessage(reason);
+      setQueryStatus(queryStatusFor(response, 0, false));
+      renderEmptyMessage(missingReason(response));
       return;
     }
 
-    setQueryStatus({
-      include: response.query.include,
-      exclude: response.query.exclude,
-      ignored: response.query.ignored,
-      total: response.total,
-      closest: Boolean(response.closest),
-    });
+    setQueryStatus(queryStatusFor(response, response.total, Boolean(response.closest)));
 
     listEl.replaceChildren();
     rowElements = [];
@@ -528,8 +732,8 @@ export function createSearchWindow({
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
       heading.textContent = response.missingTerms.length === 1
-        ? `No block or page has "${response.missingTerms[0]}". Without it:`
-        : `No block gathers all ${response.query.include.length} words. Closest, each missing one:`;
+        ? `${missingReason(response)} Without it:`
+        : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
       fragment.append(heading);
     }
 
@@ -543,33 +747,98 @@ export function createSearchWindow({
     updateSelection(0, { scroll: false });
   }
 
+  function searchOptions(currentSettings) {
+    return {
+      maxLevels: currentSettings.levels,
+      searchCode: currentSettings.searchCode,
+      followRefs: currentSettings.followRefs,
+      hiddenBranches: currentSettings.hiddenBranches ?? [],
+    };
+  }
+
+  async function loadSuggestions(response, myRunId) {
+    if (typeof searchSession.suggest !== "function") return;
+    try {
+      const out = await searchSession.suggest(response.query, {
+        isCancelled: () => closed || myRunId !== searchRunId,
+      });
+      if (closed || myRunId !== searchRunId || !out || out.cancelled) return;
+      const items = (out.items || []).filter((item) => item && item.suggestion);
+      if (items.length === 0 || statusState.kind !== "query") return;
+      suggestionItems = items;
+      statusState.suggestions = items;
+      renderStatus();
+    } catch {
+      // A failed suggestion lookup leaves the status line as it was.
+    }
+  }
+
+  function acceptSuggestions() {
+    if (suggestionItems.length === 0) return false;
+    const next = applySuggestions(input.value, suggestionItems);
+    suggestionItems = [];
+    if (next === input.value) return true;
+    input.value = next;
+    void runSearch(next);
+    input.focus();
+    return true;
+  }
+
+  // Seen uids and refreshed uids are both ranked without frecency, so "N new" compares like with like.
+  async function topUidsWithoutFrecency(text) {
+    try {
+      const out = await searchSession.search(text, {
+        ...searchOptions(getSettings()),
+        limit: SEEN_MAX,
+        uidsOnly: true,
+        frecency: false,
+        standalone: true,
+        isCancelled: () => closed,
+      });
+      if (!out || out.cancelled || !Array.isArray(out.topUids)) return null;
+      return out.topUids;
+    } catch {
+      return null;
+    }
+  }
+
+  async function completePinnedOpen(text, response) {
+    if (pendingPinnedOpen === null || pendingPinnedOpen !== text) return;
+    pendingPinnedOpen = null;
+    if (!canPin(settingsApi)) return;
+    const uids = await topUidsWithoutFrecency(text);
+    if (closed || uids === null) return;
+    const next = markPinnedOpened(loadPinned(settingsApi), text, {
+      uids,
+      total: response.total,
+      now: Date.now(),
+    });
+    void savePinned(settingsApi, next);
+  }
+
   async function runSearch(queryText) {
     clearDebounce();
+    cancelRefresh();
     const myRunId = ++searchRunId;
     loadingMore = false;
+    suggestionItems = [];
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
       inFlight = false;
-      results = [];
-      hasMore = false;
-      loadMoreFn = null;
-      setStatus(HINT_TEXT, true);
-      renderEmptyMessage("");
+      showSaved();
       return;
     }
 
     inFlight = true;
     const currentSettings = getSettings();
     try {
-      const response = await searchSession.search(queryText, {
-        maxLevels: currentSettings.levels,
-        searchCode: currentSettings.searchCode,
-        followRefs: currentSettings.followRefs,
-      });
+      const response = await searchSession.search(queryText, searchOptions(currentSettings));
       if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;
-      renderResults(response);
+      renderResults(response, trimmed);
+      void completePinnedOpen(trimmed, response);
+      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId);
     } catch (error) {
       if (closed || myRunId !== searchRunId) return;
       inFlight = false;
@@ -578,8 +847,160 @@ export function createSearchWindow({
     }
   }
 
+  function createSavedRow(row, index) {
+    const el = doc.createElement("div");
+    el.className = "strata-row strata-saved-row";
+    el.setAttribute("role", "option");
+    el.setAttribute("aria-selected", "false");
+
+    const queryEl = doc.createElement("span");
+    queryEl.className = "strata-saved-query";
+    queryEl.textContent = row.query;
+    const metaEl = doc.createElement("span");
+    metaEl.className = "strata-saved-meta";
+    metaEl.textContent = formatSavedMeta(row);
+    row.metaEl = metaEl;
+    el.append(queryEl, metaEl);
+
+    el.addEventListener("mouseenter", () => {
+      updateSelection(index, { scroll: false });
+    });
+    el.addEventListener("click", () => {
+      runSavedRow(index);
+    });
+    return el;
+  }
+
+  function appendSavedHeading(fragment, text) {
+    const heading = doc.createElement("div");
+    heading.className = "strata-saved-heading";
+    heading.textContent = text;
+    fragment.append(heading);
+  }
+
+  // Empty input: pinned rows, then recent rows, with last-known counts. Pinned counts refresh later.
+  function showSaved(keepIndex = 0) {
+    cancelRefresh();
+    mode = "saved";
+    results = [];
+    hasMore = false;
+    loadMoreFn = null;
+    activeTerms = [];
+    lastRendered = null;
+    suggestionItems = [];
+    savedRows = buildSavedRows(
+      settingsApi ? loadPinned(settingsApi) : [],
+      storage ? loadRecent(storage, recentStorageKey) : [],
+    );
+    setStatus(HINT_TEXT, true);
+    renderEmptyMessage("");
+    if (savedRows.length === 0) return;
+
+    const fragment = doc.createDocumentFragment();
+    let lastKind = null;
+    savedRows.forEach((row, index) => {
+      if (row.kind !== lastKind) {
+        appendSavedHeading(fragment, row.kind === "pinned" ? "Pinned" : "Recent");
+        lastKind = row.kind;
+      }
+      const el = createSavedRow(row, index);
+      rowElements.push(el);
+      fragment.append(el);
+    });
+    listEl.append(fragment);
+    updateSelection(Math.min(keepIndex, savedRows.length - 1), { scroll: false });
+    scheduleRefresh();
+  }
+
+  function scheduleRefresh() {
+    cancelRefresh();
+    if (mode !== "saved" || !savedRows.some((row) => row.kind === "pinned")) return;
+    const token = refreshToken;
+    refreshTimer = globalThis.setTimeout(() => {
+      refreshTimer = null;
+      void runRefresh(token);
+    }, REFRESH_DELAY_MS);
+  }
+
+  // Pinned rows refresh one by one. Only the uids of the top results are pulled.
+  async function runRefresh(token) {
+    const currentSettings = getSettings();
+    for (const row of savedRows) {
+      if (row.kind !== "pinned") continue;
+      if (closed || token !== refreshToken) return;
+      let response;
+      try {
+        response = await searchSession.search(row.query, {
+          ...searchOptions(currentSettings),
+          limit: SEEN_MAX,
+          uidsOnly: true,
+          frecency: false,
+          isCancelled: () => closed || token !== refreshToken,
+        });
+      } catch {
+        return;
+      }
+      if (closed || token !== refreshToken || !response || response.cancelled) return;
+      row.total = response.total;
+      row.newCount = countNew(row, response.topUids);
+      if (row.metaEl) row.metaEl.textContent = formatSavedMeta(row);
+    }
+  }
+
+  function runSavedRow(index) {
+    const row = savedRows[index];
+    if (!row) return;
+    pendingPinnedOpen = row.kind === "pinned" ? row.query : null;
+    input.value = row.query;
+    void runSearch(row.query);
+    input.focus();
+  }
+
+  async function handlePinKey() {
+    if (!canPin(settingsApi)) {
+      flashMessage("Pinning is off for this graph");
+      return;
+    }
+    const text = input.value.trim();
+    if (!text) {
+      const row = mode === "saved" ? savedRows[selectedIndex] : null;
+      if (!row || row.kind !== "pinned") return;
+      const index = selectedIndex;
+      const removed = await savePinned(settingsApi, unpinSearch(loadPinned(settingsApi), row.query));
+      if (closed) return;
+      if (!input.value.trim()) showSaved(index);
+      flashMessage(removed ? "Unpinned" : "Could not save");
+      return;
+    }
+    if (mode !== "results" || !lastRendered || lastRendered.text !== text) {
+      flashMessage("Search first, then pin");
+      return;
+    }
+    const pinArgs = { query: text, uids: lastRendered.uids, total: lastRendered.total, now: Date.now() };
+    const first = pinSearch(loadPinned(settingsApi), pinArgs);
+    if (first.status === "full") {
+      flashMessage(`Pinned searches are full (${PINNED_MAX})`);
+      return;
+    }
+    if (first.status === "exists") {
+      flashMessage("Already pinned");
+      return;
+    }
+    const seeded = await topUidsWithoutFrecency(text);
+    if (closed) return;
+    const outcome = pinSearch(loadPinned(settingsApi), seeded === null ? pinArgs : { ...pinArgs, uids: seeded });
+    if (outcome.status !== "pinned") {
+      flashMessage(outcome.status === "full" ? `Pinned searches are full (${PINNED_MAX})` : "Already pinned");
+      return;
+    }
+    const saved = await savePinned(settingsApi, outcome.list);
+    if (!closed) flashMessage(saved ? "Pinned" : "Could not save the pin");
+  }
+
   function scheduleSearch() {
     clearDebounce();
+    cancelRefresh();
+    pendingPinnedOpen = null;
     const text = input.value;
     if (!text.trim()) {
       void runSearch("");
@@ -592,11 +1013,24 @@ export function createSearchWindow({
   }
 
   function handleKeydown(event) {
+    cancelRefresh();
     if (event.isComposing || event.keyCode === 229) return;
 
     if (event.key === "Escape") {
       event.preventDefault();
       close();
+      return;
+    }
+
+    if (event.altKey && event.code === "KeyP" && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      void handlePinKey();
+      return;
+    }
+
+    if (event.key === "Tab" && !event.shiftKey && suggestionItems.length > 0) {
+      event.preventDefault();
+      acceptSuggestions();
       return;
     }
 
@@ -640,6 +1074,11 @@ export function createSearchWindow({
       }
       if (inFlight) return;
 
+      if (mode === "saved") {
+        if (!event.shiftKey && !event.altKey) runSavedRow(selectedIndex);
+        return;
+      }
+
       if (selectedIndex === results.length && hasMore) {
         void handleLoadMore();
         return;
@@ -650,14 +1089,15 @@ export function createSearchWindow({
 
       if (event.altKey) {
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
+        noteOpen(selected.uid);
+        noteRecent();
         void copyText(doc, win, ref, () => closed).then((ok) => {
-          if (ok && !closed) flashCopied();
+          if (ok && !closed) flashMessage("Copied");
         });
         return;
       }
 
-      openTarget(roamApi, selected, event.shiftKey);
-      close();
+      void openResult(selected, event.shiftKey);
     }
   }
 
@@ -667,6 +1107,7 @@ export function createSearchWindow({
     searchRunId += 1;
     clearDebounce();
     clearCopyTimer();
+    cancelRefresh();
     searchSession.clearAllCaches();
     preview?.destroy();
     dialog.remove();
@@ -695,6 +1136,7 @@ export function createSearchWindow({
   } else {
     dialog.setAttribute("open", "");
   }
+  showSaved();
   input.focus();
 
   return {

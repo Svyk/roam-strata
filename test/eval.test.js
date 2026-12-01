@@ -1,0 +1,537 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import test from "node:test";
+
+import { STOP_WORDS } from "../src/query.js";
+import {
+  exportGraph,
+  pickPageTarget,
+  requireWebSocket,
+  writeSnapshotFile,
+} from "../scripts/eval/export.mjs";
+import {
+  ORDER_VARIANTS,
+  buildSnapshotGraph,
+  cleanupSnapshot,
+  computeMetrics,
+  createSnapshotAdapter,
+  evaluateSnapshot,
+  formatTable,
+  generateQueries,
+  hasProperDescendantWithAllWords,
+  median,
+  outlineLca,
+  summarizeOutcomes,
+  supportsOrderOption,
+} from "../scripts/eval/run.mjs";
+
+const runExec = promisify(execFile);
+const rootPath = fileURLToPath(new URL("../", import.meta.url));
+const fixturePath = resolve(rootPath, "test/fixtures/eval-snapshot.json");
+const fixtureSnapshot = JSON.parse(await readFile(fixturePath, "utf8"));
+
+test("snapshot adapter implements the full spec §2 contract accurately", async () => {
+  const adapter = createSnapshotAdapter(fixtureSnapshot);
+  const index = await adapter.buildIndex();
+
+  assert.ok(index.parents instanceof Map);
+  assert.ok(index.referrers instanceof Map);
+  assert.ok(index.codeBlocks instanceof Set);
+
+  // Code blocks include both plain and leading-whitespace fenced blocks.
+  const uidMap = await adapter.uidsToIds([
+    "p-botany",
+    "p-marine",
+    "b-ceramics-0",
+    "b-cross-pageref",
+    "b-cross-blockref",
+    "b-cross-code1",
+    "b-cross-code2",
+    "b-botany-0-0-sub",
+    "does-not-exist",
+  ]);
+  assert.equal(uidMap.has("does-not-exist"), false);
+  assert.equal(index.codeBlocks.has(uidMap.get("b-cross-code1")), true);
+  assert.equal(index.codeBlocks.has(uidMap.get("b-cross-code2")), true);
+  assert.equal(index.codeBlocks.has(uidMap.get("b-cross-pageref")), false);
+
+  // buildIndex().referrers includes ONLY block-to-block refs (not page refs).
+  assert.deepEqual(
+    index.referrers.get(uidMap.get("b-ceramics-0")),
+    [uidMap.get("b-cross-blockref")],
+  );
+  assert.equal(index.referrers.has(uidMap.get("p-botany")), false);
+
+  // scanRefs(pageId) returns referencing blocks plus the page itself with parallel times.
+  const botanyRef = await adapter.scanRefs(uidMap.get("p-botany"));
+  assert.deepEqual(botanyRef.blocks, [uidMap.get("b-cross-pageref")]);
+  assert.equal(botanyRef.blockTimes.length, botanyRef.blocks.length);
+  assert.deepEqual(botanyRef.pages, [uidMap.get("p-botany")]);
+  assert.equal(botanyRef.pageTimes.length, 1);
+  assert.ok(botanyRef.pageTimes[0] > 0);
+
+  // pageTitles returns { exact, lower } maps from title to page id, like roam-data.js.
+  const titles = await adapter.pageTitles();
+  assert.ok(titles.exact.size >= 10);
+  assert.equal(titles.exact.get("Botanical Archive"), uidMap.get("p-botany"));
+  assert.equal(titles.lower.get("botanical archive"), uidMap.get("p-botany"));
+  assert.equal(await adapter.pageCount(), titles.exact.size);
+
+  // scanTerm returns parallel arrays and performs case-insensitive literal substring match.
+  const scan = await adapter.scanTerm("LANTERN");
+  assert.equal(scan.blocks.length, scan.blockTexts.length);
+  assert.equal(scan.blocks.length, scan.blockTimes.length);
+  assert.equal(scan.pages.length, scan.pageTexts.length);
+  assert.equal(scan.pages.length, scan.pageTimes.length);
+  assert.ok(scan.blocks.length >= 3);
+  for (const text of scan.blockTexts) {
+    assert.ok(text.toLowerCase().includes("lantern"));
+  }
+
+  // Regex metacharacters in scanTerm are matched literally.
+  const bracketScan = await adapter.scanTerm("[[Botanical");
+  assert.deepEqual(bracketScan.blocks, [uidMap.get("b-cross-pageref")]);
+
+  // pullNodes resolves pageTitle/pageUid up the outline tree and deduplicates ids.
+  const deepId = uidMap.get("b-botany-0-0-sub");
+  const pageId = uidMap.get("p-botany");
+  const pulled = await adapter.pullNodes([deepId, deepId, pageId, 999_999]);
+  assert.equal(pulled.size, 2);
+  assert.deepEqual(pulled.get(deepId), {
+    id: deepId,
+    uid: "b-botany-0-0-sub",
+    isPage: false,
+    text: "Subnote verifying botanyfield calibration sample",
+    pageTitle: "Botanical Archive",
+    pageUid: "p-botany",
+  });
+  assert.deepEqual(pulled.get(pageId), {
+    id: pageId,
+    uid: "p-botany",
+    isPage: true,
+    text: "Botanical Archive",
+    pageTitle: "Botanical Archive",
+    pageUid: "p-botany",
+  });
+});
+
+test("outlineLca finds the lowest common outline ancestor and handles edge cases", () => {
+  const parents = new Map([
+    [2, 1],
+    [3, 1],
+    [4, 2],
+    [5, 2],
+    [6, 4],
+    [7, 3],
+    [20, 10],
+  ]);
+
+  assert.equal(outlineLca([4, 5], parents), 2);
+  assert.equal(outlineLca([6, 7], parents), 1);
+  assert.equal(outlineLca([2, 6], parents), 2);
+  assert.equal(outlineLca([1, 6, 7], parents), 1);
+  assert.equal(outlineLca([6], parents), 6);
+  assert.equal(outlineLca([6, 20], parents), null);
+  assert.equal(outlineLca([], parents), null);
+});
+
+test("rejection rule detects proper descendants holding all k words within maxLevels", () => {
+  const miniSnapshot = {
+    nodes: [
+      { id: 1, uid: "t", parent: null, text: "Target Root", isPage: true, time: 1, refs: [] },
+      { id: 2, uid: "a", parent: 1, text: "Branch with olivine sample", isPage: false, time: 1, refs: [] },
+      { id: 3, uid: "b", parent: 1, text: "Branch with garnet matrix", isPage: false, time: 1, refs: [] },
+      { id: 4, uid: "a1", parent: 2, text: "Nested garnetite substring", isPage: false, time: 1, refs: [] },
+      { id: 5, uid: "b1", parent: 3, text: "Level two spacer", isPage: false, time: 1, refs: [] },
+      { id: 6, uid: "b2", parent: 5, text: "Level three spacer", isPage: false, time: 1, refs: [] },
+      { id: 7, uid: "b3", parent: 6, text: "Level four spacer", isPage: false, time: 1, refs: [] },
+      { id: 8, uid: "b4", parent: 7, text: "Level five spacer", isPage: false, time: 1, refs: [] },
+      { id: 9, uid: "b5", parent: 8, text: "Deep zircon far below", isPage: false, time: 1, refs: [] },
+      { id: 10, uid: "c", parent: 1, text: "Branch with topaz prism", isPage: false, time: 1, refs: [] },
+      { id: 11, uid: "c1", parent: 10, text: "```js\nconst garnet = 1;\n```", isPage: false, time: 1, refs: [] },
+    ],
+  };
+
+  const graph = buildSnapshotGraph(miniSnapshot, { maxDfRatio: 1 });
+
+  // Node 2 (proper descendant of 1) has "olivine" at depth 0 and "garnet" (substring of garnetite) at depth 1 -> REJECT.
+  assert.equal(
+    hasProperDescendantWithAllWords(1, ["olivine", "garnet"], {
+      children: graph.children,
+      nodeById: graph.nodeById,
+      codeBlocks: graph.codeBlocks,
+      maxLevels: 4,
+    }),
+    true,
+  );
+
+  // "olivine" is only under 2 and "topaz" is only under 10 -> no proper descendant holds both -> ACCEPT.
+  assert.equal(
+    hasProperDescendantWithAllWords(1, ["olivine", "topaz"], {
+      children: graph.children,
+      nodeById: graph.nodeById,
+      codeBlocks: graph.codeBlocks,
+      maxLevels: 4,
+    }),
+    false,
+  );
+
+  // "garnet" is in 3 and "zircon" is 5 levels below 3 (> maxLevels=4) -> 3 cannot match within 4 levels -> ACCEPT.
+  assert.equal(
+    hasProperDescendantWithAllWords(1, ["garnet", "zircon"], {
+      children: graph.children,
+      nodeById: graph.nodeById,
+      codeBlocks: graph.codeBlocks,
+      maxLevels: 4,
+    }),
+    false,
+  );
+  // With maxLevels=5, node 3 holds both -> REJECT.
+  assert.equal(
+    hasProperDescendantWithAllWords(1, ["garnet", "zircon"], {
+      children: graph.children,
+      nodeById: graph.nodeById,
+      codeBlocks: graph.codeBlocks,
+      maxLevels: 5,
+    }),
+    true,
+  );
+
+  // Code block under node 10 mentioning "garnet" must be ignored -> ACCEPT.
+  assert.equal(
+    hasProperDescendantWithAllWords(1, ["topaz", "garnet"], {
+      children: graph.children,
+      nodeById: graph.nodeById,
+      codeBlocks: graph.codeBlocks,
+      maxLevels: 4,
+    }),
+    false,
+  );
+});
+
+test("generateQueries is deterministic and enforces all spec §7 constraints on the fixture", () => {
+  const maxLevels = 4;
+  const runA = generateQueries(fixtureSnapshot, { count: 45, seed: 7, maxLevels });
+  const runB = generateQueries(fixtureSnapshot, { count: 45, seed: 7, maxLevels });
+  const runC = generateQueries(fixtureSnapshot, { count: 45, seed: 99, maxLevels });
+
+  assert.equal(runA.length, 45);
+  assert.deepEqual(runA, runB);
+  assert.notDeepEqual(
+    runA.map((q) => q.query),
+    runC.map((q) => q.query),
+  );
+
+  const graph = buildSnapshotGraph(fixtureSnapshot, { maxDfRatio: 0.01 });
+  const seenKs = new Set();
+
+  for (const item of runA) {
+    seenKs.add(item.k);
+    assert.ok([2, 3, 4].includes(item.k));
+    assert.equal(item.words.length, item.k);
+    assert.equal(item.blockIds.length, item.k);
+    assert.equal(new Set(item.words).size, item.k);
+    assert.equal(new Set(item.blockIds).size, item.k);
+
+    // Every word matches [\p{L}\p{N}]{4,}, is not a stop word, and obeys df <= 1% of nodes.
+    for (const word of item.words) {
+      assert.match(word, /^[\p{L}\p{N}]{4,}$/u);
+      assert.equal(STOP_WORDS.has(word), false);
+      assert.ok((graph.df.get(word) || 0) <= graph.maxDf);
+    }
+
+    // Every chosen block is non-code and within maxLevels below targetId.
+    for (const bid of item.blockIds) {
+      assert.equal(graph.codeBlocks.has(bid), false);
+      let depth = 0;
+      let cur = bid;
+      while (cur !== item.targetId && cur !== undefined) {
+        cur = graph.parents.get(cur);
+        depth += 1;
+      }
+      assert.equal(cur, item.targetId);
+      assert.ok(depth <= maxLevels);
+    }
+
+    // Outline LCA of chosen blocks is exactly targetId.
+    assert.equal(outlineLca(item.blockIds, graph.parents), item.targetId);
+
+    // Rejection rule: no proper descendant of targetId holds all k words within maxLevels.
+    assert.equal(
+      hasProperDescendantWithAllWords(item.targetId, item.words, {
+        children: graph.children,
+        nodeById: graph.nodeById,
+        codeBlocks: graph.codeBlocks,
+        maxLevels,
+      }),
+      false,
+    );
+  }
+
+  assert.deepEqual([...seenKs].sort(), [2, 3, 4]);
+});
+
+test("computeMetrics, summarizeOutcomes, median, and formatTable compute exact statistics", () => {
+  assert.equal(median([]), 0);
+  assert.equal(median([9, 1, 5]), 5);
+  assert.equal(median([10, 2, 8, 4]), 6);
+
+  const outcomes = [
+    { k: 2, rank: 1, latencyMs: 1.0 },
+    { k: 2, rank: 2, latencyMs: 3.0 },
+    { k: 3, rank: 10, latencyMs: 5.0 },
+    { k: 4, rank: 20, latencyMs: 7.0 },
+    { k: 4, rank: null, latencyMs: 9.0 },
+  ];
+
+  const overall = computeMetrics(outcomes);
+  assert.equal(overall.count, 5);
+  assert.ok(Math.abs(overall.mrr - (1 + 0.5 + 0.1 + 0.05 + 0) / 5) < 1e-12);
+  assert.equal(overall.successAt1, 1 / 5);
+  assert.equal(overall.successAt10, 3 / 5);
+  assert.equal(overall.foundRate, 4 / 5);
+  assert.equal(overall.medianLatencyMs, 5.0);
+
+  const summary = summarizeOutcomes(outcomes);
+  assert.equal(summary.byK["2"].count, 2);
+  assert.equal(summary.byK["2"].mrr, 0.75);
+  assert.equal(summary.byK["3"].successAt10, 1);
+  assert.equal(summary.byK["4"].successAt10, 0);
+
+  const table = formatTable({
+    snapshot: { graph: "DemoGraph", nodes: 161 },
+    config: { queriesRequested: 5, queriesGenerated: 5, seed: 1, levels: 4 },
+    orderSupported: true,
+    variants: [
+      {
+        name: "default",
+        order: ORDER_VARIANTS[1].order,
+        overall: summary.overall,
+        byK: summary.byK,
+      },
+    ],
+  });
+  assert.match(table, /DemoGraph/);
+  assert.match(table, /default\s+overall\s+5\s+0\.3300\s+20\.0%\s+60\.0%\s+5\.00/);
+  assert.match(table, /k=2/);
+  assert.match(table, /k=3/);
+  assert.match(table, /k=4/);
+});
+
+test("export helpers pick matching page target, require global WebSocket, and enforce 0o700/0o600 permissions", async () => {
+  const targets = [
+    { type: "service_worker", title: "Svy worker", webSocketDebuggerUrl: "ws://127.0.0.1:9223/sw" },
+    { type: "page", title: "Readwisenotes - Daily Notes", webSocketDebuggerUrl: "ws://127.0.0.1:9223/p1" },
+    { type: "page", title: "Svy - Roam Research", webSocketDebuggerUrl: "ws://127.0.0.1:9223/p2" },
+  ];
+
+  const picked = pickPageTarget(targets, "Svy");
+  assert.equal(picked.webSocketDebuggerUrl, "ws://127.0.0.1:9223/p2");
+
+  assert.throws(
+    () => pickPageTarget(targets, "MissingGraph"),
+    /Available pages:.*Readwisenotes.*Svy/,
+  );
+
+  assert.throws(
+    () => requireWebSocket(null),
+    /Node >= 22/,
+  );
+
+  const scratchTmp = await mkdtemp(resolve(tmpdir(), "strata-eval-test-root-"));
+  try {
+    const written = await writeSnapshotFile(JSON.stringify({ nodes: [] }), {
+      graphName: "Svy",
+      baseTmpDir: scratchTmp,
+    });
+    const dirStat = await stat(dirname(written.filePath));
+    const fileStat = await stat(written.filePath);
+    assert.equal(dirStat.mode & 0o777, 0o700);
+    assert.equal(fileStat.mode & 0o777, 0o600);
+
+    await cleanupSnapshot(written.filePath, { baseTmpDir: scratchTmp });
+    await assert.rejects(access(written.filePath));
+    await assert.rejects(access(dirname(written.filePath)));
+  } finally {
+    await rm(scratchTmp, { recursive: true, force: true });
+  }
+});
+
+test("exportGraph streams chunked JSON over CDP, releases the remote handle, and sets 0o700/0o600", async () => {
+  const payload = JSON.stringify({
+    graph: "MockGraph",
+    exportedAt: "2026-12-01T00:00:00.000Z",
+    nodes: [
+      { id: 1, uid: "p1", parent: null, text: "Mock Page", isPage: true, time: 100, refs: [] },
+      { id: 2, uid: "b1", parent: 1, text: "Synthetic block", isPage: false, time: 200, refs: [1] },
+    ],
+  });
+
+  let releasedObjectId = null;
+  class MockWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      queueMicrotask(() => this._emit("open", {}));
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+
+    _emit(type, event) {
+      for (const fn of this.listeners.get(type) || []) fn(event);
+    }
+
+    send(raw) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        if (msg.method === "Runtime.evaluate") {
+          this._emit("message", {
+            data: JSON.stringify({ id: msg.id, result: { result: { objectId: "obj-42" } } }),
+          });
+        } else if (msg.method === "Runtime.callFunctionOn") {
+          if (msg.params.arguments) {
+            const [s, e] = msg.params.arguments.map((a) => a.value);
+            this._emit("message", {
+              data: JSON.stringify({ id: msg.id, result: { result: { value: payload.slice(s, e) } } }),
+            });
+          } else {
+            this._emit("message", {
+              data: JSON.stringify({
+                id: msg.id,
+                result: { result: { value: { length: payload.length, nodeCount: 2 } } },
+              }),
+            });
+          }
+        } else if (msg.method === "Runtime.releaseObject") {
+          releasedObjectId = msg.params.objectId;
+          this._emit("message", { data: JSON.stringify({ id: msg.id, result: {} }) });
+        }
+      });
+    }
+
+    close() {}
+  }
+
+  const mockFetch = async (url) => {
+    assert.equal(url, "http://127.0.0.1:9223/json/list");
+    return {
+      ok: true,
+      async json() {
+        return [
+          { type: "page", title: "MockGraph - Roam", webSocketDebuggerUrl: "ws://127.0.0.1:9223/mock" },
+        ];
+      },
+    };
+  };
+
+  const scratchTmp = await mkdtemp(resolve(tmpdir(), "strata-eval-cdp-"));
+  try {
+    const res = await exportGraph({
+      graphName: "MockGraph",
+      fetchImpl: mockFetch,
+      wsImpl: MockWebSocket,
+      baseTmpDir: scratchTmp,
+      chunkChars: 64,
+    });
+    assert.equal(res.nodeCount, 2);
+    assert.equal(releasedObjectId, "obj-42");
+    const saved = JSON.parse(await readFile(res.filePath, "utf8"));
+    assert.deepEqual(saved, JSON.parse(payload));
+    assert.equal((await stat(dirname(res.filePath))).mode & 0o777, 0o700);
+    assert.equal((await stat(res.filePath)).mode & 0o777, 0o600);
+    await cleanupSnapshot(res.filePath, { baseTmpDir: scratchTmp });
+  } finally {
+    await rm(scratchTmp, { recursive: true, force: true });
+  }
+});
+
+test("run.mjs CLI supports --json and removes the snapshot on --delete (including on error)", async () => {
+  const written = await writeSnapshotFile(JSON.stringify(fixtureSnapshot), {
+    graphName: "CliSmoke",
+  });
+  const dir = dirname(written.filePath);
+
+  const { stdout } = await runExec(
+    process.execPath,
+    [
+      resolve(rootPath, "scripts/eval/run.mjs"),
+      "--snapshot",
+      written.filePath,
+      "--queries",
+      "12",
+      "--seed",
+      "1",
+      "--levels",
+      "4",
+      "--json",
+      "--delete",
+    ],
+    { cwd: rootPath },
+  );
+
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.snapshot.nodes, fixtureSnapshot.nodes.length);
+  assert.equal(parsed.config.queriesGenerated, 12);
+  assert.equal(parsed.variants.length, ORDER_VARIANTS.length);
+
+  // Snapshot file and empty strata-eval-* temp dir must be gone after --delete.
+  await assert.rejects(access(written.filePath));
+  await assert.rejects(access(dir));
+
+  // Verify --delete still cleans up even when snapshot JSON is corrupt.
+  const bad = await writeSnapshotFile("{not valid json", { graphName: "CorruptSnap" });
+  const badDir = dirname(bad.filePath);
+  await assert.rejects(
+    runExec(process.execPath, [
+      resolve(rootPath, "scripts/eval/run.mjs"),
+      "--snapshot",
+      bad.filePath,
+      "--delete",
+    ]),
+  );
+  await assert.rejects(access(bad.filePath));
+  await assert.rejects(access(badDir));
+});
+
+const orderSupported = await supportsOrderOption();
+
+if (orderSupported) {
+  test("end-to-end: evaluates all ranking order variants via createSearchSession on the synthetic fixture", async () => {
+    const report = await evaluateSnapshot(fixtureSnapshot, {
+      queries: 30,
+      seed: 1,
+      maxLevels: 4,
+    });
+
+    assert.equal(report.orderSupported, true);
+    assert.equal(report.config.queriesGenerated, 30);
+    assert.deepEqual(
+      report.variants.map((v) => v.name),
+      ORDER_VARIANTS.map((v) => v.name),
+    );
+
+    for (const variant of report.variants) {
+      assert.equal(variant.overall.count, 30);
+      assert.ok(variant.overall.mrr > 0 && variant.overall.mrr <= 1);
+      assert.ok(variant.overall.successAt1 >= 0 && variant.overall.successAt1 <= 1);
+      assert.ok(variant.overall.successAt10 >= variant.overall.successAt1);
+      assert.ok(variant.overall.medianLatencyMs >= 0);
+      for (const k of ["2", "3", "4"]) {
+        assert.ok(variant.byK[k].count > 0);
+      }
+    }
+  });
+} else {
+  test.skip(
+    "end-to-end: evaluates all ranking order variants via createSearchSession on the synthetic fixture (skipped: src/search.js does not support the v0.3 order option yet)",
+    async () => {},
+  );
+}

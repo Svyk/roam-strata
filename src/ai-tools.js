@@ -16,7 +16,7 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it, including referenced blocks as one level down (when Follow block references is on), ranked by outline distance (1000 per term at mark 0, 100 one level down, 10 two levels down). Use strata_search when concepts live across a parent, its children, sibling branches, or block references. Supports \"exact phrases\" and -exclude terms. Returns each meeting point with page, path, points, and evidence (levels_down, via_reference). When a 3+ word search has total 0, closest returns near misses each tagged with without. Depth defaults to Levels (2 to 8); limit caps results (1 to 25, default 10).";
+  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Zero total: closest lists near misses for 3+ words, suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10).";
 
 const ALLOWED_PARAMS = new Set(["query", "levels", "limit"]);
 
@@ -90,6 +90,7 @@ function formatResult(item) {
       levels_down: ev.mark,
       terms: [...ev.terms],
       via_reference: Boolean(ev.viaRef),
+      quality: ev.quality ?? null,
     })),
   };
 }
@@ -104,7 +105,7 @@ function createSearchTool(runtime) {
       properties: {
         query: {
           type: "string",
-          description: 'Search words, "exact phrases", and -excluded terms.',
+          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, and in:[[Page]] to search one page only.',
         },
         levels: {
           type: "integer",
@@ -134,16 +135,24 @@ function createSearchTool(runtime) {
       try {
         const settings = typeof runtime.getSettings === "function"
           ? runtime.getSettings()
-          : { levels: 4, searchCode: false, followRefs: true };
+          : { levels: 4, searchCode: false, followRefs: true, hiddenBranches: [] };
         const levels = checked.levels ?? settings.levels;
         const session = runtime.getSession();
         const response = await session.search(checked.query, {
           maxLevels: levels,
           searchCode: settings.searchCode,
           followRefs: settings.followRefs ?? true,
+          hiddenBranches: settings.hiddenBranches ?? [],
+          frecency: false,
           limit: checked.limit,
           standalone: true,
         });
+
+        let suggestions = {};
+        if (typeof session.suggest === "function" && !response.cancelled) {
+          const suggested = await session.suggest(response.query, { standalone: true });
+          if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
+        }
 
         const isClosest = Boolean(response.closest);
         const exactTotal = isClosest ? 0 : response.total;
@@ -157,8 +166,16 @@ function createSearchTool(runtime) {
           levels,
           total: exactTotal,
           missing: [...(response.missingTerms || [])],
+          scopes: [...(response.scopes || [])],
+          hidden: [...(response.hidden || [])],
+          suggestions,
           results: isClosest ? [] : response.results.map(formatResult),
         };
+        if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
+        if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
+        if (response.missingScopes?.length > 0) {
+          payload.missing_scopes = [...response.missingScopes];
+        }
         if (exactTotal === 0) {
           payload.closest = isClosest
             ? response.results.map((item) => ({ ...formatResult(item), without: item.without }))

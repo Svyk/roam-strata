@@ -3,6 +3,9 @@ import { findTextMatches } from "./view.js";
 export const PREVIEW_DELAY_MS = 150;
 export const MAX_EXTRA_MOUNTS = 2;
 
+// The reveal flash (strata-flash-*) belongs to the reveal controller.
+const PREVIEW_HIGHLIGHT_NAME = /^strata-(?:t\d+|current)$/;
+
 function clearChildren(el) {
   if (!el) return;
   if (typeof el.replaceChildren === "function") {
@@ -147,7 +150,7 @@ export function createPreviewController({
     }
     const toDelete = [];
     for (const name of highlights.keys()) {
-      if (typeof name === "string" && name.startsWith("strata-")) {
+      if (typeof name === "string" && PREVIEW_HIGHLIGHT_NAME.test(name)) {
         toDelete.push(name);
       }
     }

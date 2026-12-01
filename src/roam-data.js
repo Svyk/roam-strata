@@ -6,8 +6,28 @@ const REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]"
 const BLOCK_TERM_QUERY =
   "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
 
-const PAGE_TERM_QUERY =
-  "[:find ?p :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
+const BLOCK_TERM_TEXT_QUERY =
+  "[:find ?b ?s ?t :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?b :edit/time 0) ?t]]";
+
+const PAGE_TERM_TEXT_QUERY =
+  "[:find ?p ?s ?t :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?p :edit/time 0) ?e] [(get-else $ ?p :create/time 0) ?c] [(max ?e ?c) ?t]]";
+
+const PAGE_TITLES_QUERY = "[:find ?p ?title :where [?p :node/title ?title]]";
+
+const PAGE_COUNT_QUERY = "[:find (count ?p) :where [?p :node/title]]";
+
+const REF_BLOCKS_QUERY =
+  "[:find ?b ?t :in $ ?p :where [?b :block/refs ?p] [(get-else $ ?b :edit/time 0) ?t]]";
+
+const UIDS_TO_IDS_QUERY = "[:find ?u ?e :in $ [?u ...] :where [?e :block/uid ?u]]";
+
+const ALL_BLOCK_STRINGS_QUERY = "[:find ?b ?s :where [?b :block/string ?s]]";
+
+const PAGE_TIME_PATTERN = "[:db/id :edit/time :create/time]";
+
+const UID_PATTERN = "[:db/id :block/uid]";
+
+const OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 
 const CODE_BLOCKS_PATTERN = "^\\s*```";
 
@@ -49,6 +69,21 @@ function copyColumnZero(rows) {
     out.push(rows[i][0]);
   }
   return out;
+}
+
+function splitRows(rows) {
+  const ids = [];
+  const texts = [];
+  const times = [];
+  if (rows) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      ids.push(row[0]);
+      texts.push(row[1]);
+      times.push(Number(row[2]) || 0);
+    }
+  }
+  return { ids, texts, times };
 }
 
 export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
@@ -98,11 +133,133 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
 
     async scanTerm(term) {
       const pattern = escapeTermPattern(term);
-      const blockRows = await runQuery(BLOCK_TERM_QUERY, pattern);
-      const blocks = copyColumnZero(blockRows);
-      const pageRows = await runQuery(PAGE_TERM_QUERY, pattern);
-      const pages = copyColumnZero(pageRows);
-      return { blocks, pages };
+      const blockRows = await runQuery(BLOCK_TERM_TEXT_QUERY, pattern);
+      const blockCols = splitRows(blockRows);
+      const pageRows = await runQuery(PAGE_TERM_TEXT_QUERY, pattern);
+      const pageCols = splitRows(pageRows);
+      return {
+        blocks: blockCols.ids,
+        blockTexts: blockCols.texts,
+        blockTimes: blockCols.times,
+        pages: pageCols.ids,
+        pageTexts: pageCols.texts,
+        pageTimes: pageCols.times,
+      };
+    },
+
+    // Blocks that reference page `pageId`, plus the page itself as a page hit.
+    async scanRefs(pageId) {
+      const rows = await runQuery(REF_BLOCKS_QUERY, pageId);
+      const blocks = [];
+      const blockTimes = [];
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          blocks.push(rows[i][0]);
+          blockTimes.push(Number(rows[i][1]) || 0);
+        }
+      }
+      let pageTime = 0;
+      const pulled = await runPullMany(PAGE_TIME_PATTERN, [pageId]);
+      const raw = pulled?.[0];
+      if (raw) {
+        pageTime = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
+      }
+      return { blocks, blockTimes, pages: [pageId], pageTimes: [pageTime] };
+    },
+
+    async pageTitles() {
+      const rows = await runQuery(PAGE_TITLES_QUERY);
+      const exact = new Map();
+      const seenLower = new Map();
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          const id = rows[i][0];
+          const title = rows[i][1];
+          if (typeof title !== "string") continue;
+          exact.set(title, id);
+          const lower = title.toLowerCase();
+          seenLower.set(lower, seenLower.has(lower) ? null : id);
+        }
+      }
+      const lower = new Map();
+      for (const [key, id] of seenLower) {
+        if (id !== null) lower.set(key, id);
+      }
+      return { exact, lower };
+    },
+
+    async pageCount() {
+      const rows = await runQuery(PAGE_COUNT_QUERY);
+      return Number(rows?.[0]?.[0]) || 0;
+    },
+
+    async allBlockStrings() {
+      const rows = await runQuery(ALL_BLOCK_STRINGS_QUERY);
+      const out = [];
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          if (typeof rows[i][1] === "string") out.push(rows[i][1]);
+        }
+      }
+      return out;
+    },
+
+    async uidsToIds(uids) {
+      const map = new Map();
+      const unique = [...new Set((uids || []).filter((u) => typeof u === "string" && u.length > 0))];
+      if (unique.length === 0) return map;
+      const rows = await runQuery(UIDS_TO_IDS_QUERY, unique);
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) map.set(rows[i][0], rows[i][1]);
+      }
+      return map;
+    },
+
+    async pullOpenState(ids) {
+      const map = new Map();
+      const unique = [...new Set(ids || [])];
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(OPEN_STATE_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        if (!raw) continue;
+        const id = raw[":db/id"] ?? unique[i];
+        map.set(id, {
+          id,
+          uid: raw[":block/uid"],
+          open: raw[":block/open"],
+          isPage: typeof raw[":node/title"] === "string",
+        });
+      }
+      return map;
+    },
+
+    // Map of node id to uid for the given ids (saved-search refresh pulls nothing else).
+    async pullUids(ids) {
+      const map = new Map();
+      const unique = [...new Set(ids || [])];
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(UID_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        const uid = raw?.[":block/uid"];
+        if (typeof uid !== "string" || uid.length === 0) continue;
+        map.set(raw[":db/id"] ?? unique[i], uid);
+      }
+      return map;
+    },
+
+    async expandBlock(uid) {
+      const block = roamApi.data?.block;
+      if (typeof block?.update !== "function") return false;
+      try {
+        await block.update({ block: { uid, open: true } });
+        return true;
+      } catch {
+        return false;
+      }
     },
 
     async pullNodes(ids) {

@@ -1,0 +1,58 @@
+# Strata Known-Item Evaluation Harness
+
+Offline ranking harness for Strata v0.3 (spec §7). Not part of `npm run check`.
+
+## Requirements
+
+- **Node ≥ 22** for `export.mjs` (uses global `WebSocket` and `fetch`; zero extra dependencies).
+- **Node ≥ 20** for `run.mjs`.
+- Roam Desktop running with CDP enabled on `http://127.0.0.1:9223`.
+
+## 1. Export a graph snapshot
+
+```sh
+node scripts/eval/export.mjs --graph <GraphName> [--out <file>] [--cdp http://127.0.0.1:9223]
+```
+
+- Selects the CDP `page` target whose title starts with `<GraphName>`.
+- Writes `{ nodes: [{ id, uid, parent, text, isPage, time, refs }] }` JSON.
+- By default writes to `<os.tmpdir()>/strata-eval-<random>/<GraphName>.json` with directory mode `0o700` and file mode `0o600`, and prints the path to stdout.
+
+## 2. Run the evaluation
+
+```sh
+node scripts/eval/run.mjs --snapshot <file> [--queries 500] [--seed 1] [--levels 4] [--delete] [--json]
+```
+
+### Encrypted graphs (`Svy`)
+
+`Svy` is encrypted. Never leave its plaintext snapshot on disk — always pass `--delete` (removes the snapshot file and its empty `strata-eval-*` temp directory even if the run exits with an error):
+
+```sh
+SNAP=$(node scripts/eval/export.mjs --graph Svy)
+node scripts/eval/run.mjs --snapshot "$SNAP" --delete
+```
+
+For unencrypted graphs (e.g. `Readwisenotes`), `--delete` is also recommended once you finish comparing runs:
+
+```sh
+SNAP=$(node scripts/eval/export.mjs --graph Readwisenotes)
+node scripts/eval/run.mjs --snapshot "$SNAP" --queries 500 --seed 1 --delete
+```
+
+## Variants and metrics
+
+For each ranking order variant (`v0.2`, `default`, `sig-before-qual`, `no-significance`, `no-quality` — defined in `ORDER_VARIANTS` at the top of `scripts/eval/run.mjs`), `run.mjs` reports:
+
+- **MRR** (mean reciprocal rank of target `T`)
+- **S@1** (`success@1`)
+- **S@10** (`success@10`)
+- **Med ms** (median query latency in milliseconds)
+
+Reported both `overall` and per `k ∈ {2, 3, 4}`, as a plain-text table (default) or JSON (`--json`).
+
+## Smoke test on synthetic fixture
+
+```sh
+node scripts/eval/run.mjs --snapshot test/fixtures/eval-snapshot.json --queries 50 --seed 1
+```

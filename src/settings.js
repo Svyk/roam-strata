@@ -3,6 +3,8 @@ export const SETTING_IDS = Object.freeze({
   searchCode: "search-code",
   preview: "preview",
   followRefs: "follow-refs",
+  hiddenBranches: "hidden-branches",
+  reveal: "reveal",
 });
 
 export const SETTING_DEFAULTS = Object.freeze({
@@ -10,6 +12,8 @@ export const SETTING_DEFAULTS = Object.freeze({
   searchCode: false,
   preview: true,
   followRefs: true,
+  hiddenBranches: "",
+  reveal: true,
 });
 
 export const LEVEL_MIN = 2;
@@ -24,18 +28,67 @@ export function parseLevels(raw, fallback = SETTING_DEFAULTS.levels) {
   return Math.min(LEVEL_MAX, Math.max(LEVEL_MIN, parsed));
 }
 
+// Titles separated by commas; a [[Title, with comma]] token keeps its comma.
+export function parseHiddenBranches(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) return [];
+  const titles = [];
+  const seen = new Set();
+  const add = (title) => {
+    const clean = title.trim();
+    if (clean.length === 0 || seen.has(clean)) return;
+    seen.add(clean);
+    titles.push(clean);
+  };
+
+  let i = 0;
+  const length = raw.length;
+  while (i < length) {
+    while (i < length && (raw[i] === "," || /\s/.test(raw[i]))) i += 1;
+    if (i >= length) break;
+    if (raw.startsWith("[[", i)) {
+      let depth = 1;
+      let j = i + 2;
+      while (j < length && depth > 0) {
+        if (raw.startsWith("[[", j)) {
+          depth += 1;
+          j += 2;
+        } else if (raw.startsWith("]]", j)) {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (depth === 0) {
+        add(raw.slice(i + 2, j - 2));
+        i = j;
+        continue;
+      }
+    }
+    let j = i;
+    while (j < length && raw[j] !== ",") j += 1;
+    add(raw.slice(i, j));
+    i = j;
+  }
+  return titles;
+}
+
 export function readSettings(extensionAPI) {
   const get = (id) => extensionAPI?.settings?.get?.(id) ?? null;
   const rawLevels = get(SETTING_IDS.levels);
   const rawSearchCode = get(SETTING_IDS.searchCode);
   const rawPreview = get(SETTING_IDS.preview);
   const rawFollowRefs = get(SETTING_IDS.followRefs);
+  const rawHiddenBranches = get(SETTING_IDS.hiddenBranches);
+  const rawReveal = get(SETTING_IDS.reveal);
 
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
     searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
     preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview),
     followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs),
+    hiddenBranches: parseHiddenBranches(rawHiddenBranches),
+    reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
   };
 }
 
@@ -53,6 +106,12 @@ export async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.followRefs) == null) {
     await extensionAPI.settings.set(SETTING_IDS.followRefs, SETTING_DEFAULTS.followRefs);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.hiddenBranches) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.hiddenBranches, SETTING_DEFAULTS.hiddenBranches);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.reveal) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.reveal, SETTING_DEFAULTS.reveal);
   }
 }
 
@@ -89,6 +148,23 @@ export function createSettingsPanel() {
         id: SETTING_IDS.followRefs,
         name: "Follow block references",
         description: "Count a referenced block as one level below the block that references it.",
+        action: {
+          type: "switch",
+        },
+      },
+      {
+        id: SETTING_IDS.hiddenBranches,
+        name: "Hidden branches",
+        description: "Page titles whose blocks and the blocks that reference them stay out of results, separated by commas. Use [[Title, with comma]] for a comma in a title.",
+        action: {
+          type: "input",
+          placeholder: "Private, [[Journal, old]]",
+        },
+      },
+      {
+        id: SETTING_IDS.reveal,
+        name: "Unfold to show findings",
+        description: "When you open a result, unfold the blocks that hold the findings and flash each word.",
         action: {
           type: "switch",
         },

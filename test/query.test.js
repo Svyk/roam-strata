@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseQuery, STOP_WORDS } from "../src/query.js";
+import { parseQuery as parseFull, STOP_WORDS } from "../src/query.js";
+
+// The v0.2 shape: words only. Refs, scopes and spans are covered by the v0.3 tests below.
+function parseQuery(text) {
+  const { include, exclude, ignored } = parseFull(text);
+  return { include, exclude, ignored };
+}
 
 test("empty, whitespace, and non-string queries return empty lists", () => {
   assert.deepEqual(parseQuery(""), { include: [], exclude: [], ignored: [] });
@@ -125,6 +131,125 @@ test("skips empty quoted strings", () => {
   assert.deepEqual(parseQuery('"" "   " -"" salt'), {
     include: ["salt"],
     exclude: [],
+    ignored: [],
+  });
+});
+
+test("v0.3: every ref, exclude and scope token form", () => {
+  const q = parseFull("[[Pepper Steak]] #[[Red Wine]] #garlic -[[Dull Page]] -#[[Old Notes]] -#draft in:[[Recipes]] in:#[[Big Book]] in:#work");
+  assert.deepEqual(q.refInclude, ["Pepper Steak", "Red Wine", "garlic"]);
+  assert.deepEqual(q.refExclude, ["Dull Page", "Old Notes", "draft"]);
+  assert.deepEqual(q.scopes, ["Recipes", "Big Book", "work"]);
+  assert.deepEqual(q.include, []);
+  assert.deepEqual(q.ignored, []);
+  assert.deepEqual(q.terms.map((t) => [t.kind, t.term]), [
+    ["ref", "Pepper Steak"],
+    ["ref", "Red Wine"],
+    ["ref", "garlic"],
+  ]);
+});
+
+test("v0.3: ref titles keep case and balanced inner brackets", () => {
+  const q = parseFull("[[Notes on [[Book]]]] steak");
+  assert.deepEqual(q.refInclude, ["Notes on [[Book]]"]);
+  assert.deepEqual(q.include, ["steak"]);
+  assert.deepEqual(q.terms.map((t) => t.kind), ["ref", "word"]);
+});
+
+test("v0.3: an unclosed [[ is plain lower-cased text, in:word is a plain word", () => {
+  const q = parseFull("[[Notes pad in:word");
+  assert.deepEqual(q.refInclude, []);
+  assert.deepEqual(q.scopes, []);
+  assert.deepEqual(q.include, ["[[notes", "pad", "in:word"]);
+  assert.deepEqual(parseFull("#[[Half").include, ["#[[half"]);
+});
+
+test("v0.3: a quoted [[x]] is a literal phrase", () => {
+  const q = parseFull('"[[x]]" "#tag"');
+  assert.deepEqual(q.include, ["[[x]]", "#tag"]);
+  assert.deepEqual(q.refInclude, []);
+});
+
+test("v0.3: a #tag drops trailing punctuation but keeps its span", () => {
+  const text = "see #garlic, now";
+  const q = parseFull(text);
+  assert.deepEqual(q.refInclude, ["garlic"]);
+  const tag = q.spans.find((span) => span.kind === "ref");
+  assert.equal(text.slice(tag.start, tag.end), "#garlic,");
+  assert.deepEqual(parseFull("#a.b)?").refInclude, ["a.b"]);
+  assert.deepEqual(parseFull("#").include, []);
+});
+
+test("v0.3: refs and scopes skip the short-word and stop-word rules and keep stop words as words", () => {
+  const q = parseFull("the [[a]] #in in:[[of]]");
+  assert.deepEqual(q.refInclude, ["a", "in"]);
+  assert.deepEqual(q.scopes, ["of"]);
+  assert.deepEqual(q.include, []);
+  assert.deepEqual(q.ignored, ["the"]);
+});
+
+test("v0.3: duplicate refs collapse case-insensitively", () => {
+  const q = parseFull("[[Steak]] [[steak]] -[[Dull]] -#dull in:[[Home]] in:#home");
+  assert.deepEqual(q.refInclude, ["Steak"]);
+  assert.deepEqual(q.refExclude, ["Dull"]);
+  assert.deepEqual(q.scopes, ["Home"]);
+});
+
+test("v0.3: words plus ref includes cap at 8 in input order, excludes at 4, scopes at 4", () => {
+  const q = parseFull(
+    "one [[Two]] three four five six seven eight [[Nine]] ten -a1 -[[B2]] -c3 -d4 -e5 -[[F6]] in:[[S1]] in:[[S2]] in:[[S3]] in:[[S4]] in:[[S5]]",
+  );
+  assert.deepEqual(q.terms.map((t) => t.term), ["one", "Two", "three", "four", "five", "six", "seven", "eight"]);
+  assert.deepEqual(q.exclude, ["a1", "c3", "d4"]);
+  assert.deepEqual(q.refExclude, ["B2"]);
+  assert.deepEqual(q.scopes, ["S1", "S2", "S3", "S4"]);
+  assert.deepEqual(q.ignored, ["[[Nine]]", "ten", "-e5", "-[[F6]]", "in:[[S5]]"]);
+});
+
+test("v0.3: a ref counts as non-stop text, so stop words beside it are dropped", () => {
+  const q = parseFull("the of [[Steak]]");
+  assert.deepEqual(q.include, []);
+  assert.deepEqual(q.ignored, ["the", "of"]);
+});
+
+test("v0.3: spans give each token's exact range, role and color index", () => {
+  const text = '  steak -[[Dull]] "red wine" in:[[Home]] #tag';
+  const q = parseFull(text);
+  assert.deepEqual(q.spans.map((s) => text.slice(s.start, s.end)), [
+    "steak",
+    "-[[Dull]]",
+    '"red wine"',
+    "in:[[Home]]",
+    "#tag",
+  ]);
+  assert.deepEqual(q.spans.map((s) => [s.kind, s.excluded, s.index, s.ignored]), [
+    ["word", false, 0, false],
+    ["ref", true, -1, false],
+    ["word", false, 1, false],
+    ["scope", false, -1, false],
+    ["ref", false, 2, false],
+  ]);
+  assert.equal(q.spans[2].quoted, true);
+});
+
+test("v0.3: spans mark ignored tokens", () => {
+  const q = parseFull("the salt x");
+  assert.deepEqual(q.spans.map((s) => [s.term, s.ignored]), [
+    ["the", true],
+    ["salt", false],
+    ["x", true],
+  ]);
+});
+
+test("v0.3: empty input still returns every field", () => {
+  assert.deepEqual(parseFull(""), {
+    include: [],
+    exclude: [],
+    refInclude: [],
+    refExclude: [],
+    scopes: [],
+    terms: [],
+    spans: [],
     ignored: [],
   });
 });

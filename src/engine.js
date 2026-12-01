@@ -17,16 +17,73 @@ export function unitsForMark(mark) {
   return Math.max(1, Math.round(10 ** (8 - mark)));
 }
 
-function buildBucket(hits, parentsOf, maxLevels) {
+export const DEFAULT_ORDER = Object.freeze([
+  "units",
+  "quality",
+  "floorSignificance",
+  "frecency",
+  "significance",
+  "recency",
+  "id",
+]);
+
+function sortValue(item, key) {
+  if (key === "floorSignificance") return Math.floor(item.significance ?? 0);
+  return item[key] ?? 0;
+}
+
+// Comparator over result items; every key sorts descending.
+export function createComparator(order = DEFAULT_ORDER) {
+  const keys = order && order.length > 0 ? [...order] : [...DEFAULT_ORDER];
+  return (a, b) => {
+    for (let i = 0; i < keys.length; i += 1) {
+      const diff = sortValue(b, keys[i]) - sortValue(a, keys[i]);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  };
+}
+
+function qualityLookup(source) {
+  if (typeof source === "number") return () => source;
+  if (source && typeof source.get === "function") return (id) => source.get(id) ?? 1;
+  return () => 1;
+}
+
+function makeCounter(childrenOf, memo) {
+  const memos = memo || [];
+  const count = (node, levels) => {
+    if (levels <= 0 || typeof childrenOf !== "function") return 1;
+    let map = memos[levels];
+    if (!map) {
+      map = new Map();
+      memos[levels] = map;
+    }
+    const cached = map.get(node);
+    if (cached !== undefined) return cached;
+    let total = 1;
+    const kids = childrenOf(node);
+    if (kids) {
+      for (let i = 0; i < kids.length; i += 1) total += count(kids[i], levels - 1);
+    }
+    map.set(node, total);
+    return total;
+  };
+  return count;
+}
+
+function buildBucket(hits, parentsOf, maxLevels, qualityOf) {
   const best = new Map();
   const source = new Map();
-  // Descending id order makes evidence deterministic (newest block wins ties)
+  // Best match quality first, then descending id, makes evidence deterministic
   // while preserving the <= m early stop across cycles and shared parents.
-  const ordered = [...hits].sort((a, b) => b - a);
+  const ordered = [...hits].sort((a, b) => (qualityOf(b) - qualityOf(a)) || (b - a));
+  let hitCount = 0;
 
   for (let i = 0; i < ordered.length; i += 1) {
     const hit = ordered[i];
     if (i > 0 && hit === ordered[i - 1]) continue;
+    hitCount += 1;
 
     const existingHit = best.get(hit);
     if (existingHit !== undefined && existingHit <= 0) continue;
@@ -55,7 +112,7 @@ function buildBucket(hits, parentsOf, maxLevels) {
     }
   }
 
-  return { best, source };
+  return { best, source, hitCount };
 }
 
 function isViaRef(resultId, evidenceId, mark, parentOf) {
@@ -74,6 +131,15 @@ export function rank({
   parentOf,
   maxLevels = 4,
   skip = null,
+  excludedNodes = null,
+  scopeNodes = null,
+  includeQuality = null,
+  nodeCount = 0,
+  childrenOf = null,
+  countMemo = null,
+  timeOf = null,
+  frecencyById = null,
+  order = DEFAULT_ORDER,
 }) {
   if (!includeHits || includeHits.length === 0) {
     return { results: [], total: 0, missing: [] };
@@ -89,12 +155,20 @@ export function rank({
 
   const termCount = includeHits.length;
   const hasSkip = skip && skip.size > 0;
+  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
+  const hasScope = Boolean(scopeNodes);
+  const dropHit = (id) => (
+    (hasSkip && skip.has(id))
+    || (hasExcludedNodes && excludedNodes.has(id))
+    || (hasScope && !scopeNodes.has(id))
+  );
+  const hasDrop = hasSkip || hasExcludedNodes || hasScope;
 
   const cleanedInclude = [];
   const missing = [];
   for (let i = 0; i < termCount; i += 1) {
     const raw = includeHits[i] || [];
-    const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
     cleanedInclude.push(kept);
     if (kept.length === 0) missing.push(i);
   }
@@ -103,10 +177,15 @@ export function rank({
     return { results: [], total: 0, missing };
   }
 
+  const qualityOfTerm = [];
+  for (let i = 0; i < termCount; i += 1) {
+    qualityOfTerm.push(qualityLookup(includeQuality?.[i]));
+  }
+
   const buckets = new Array(termCount);
   let smallestIndex = 0;
   for (let i = 0; i < termCount; i += 1) {
-    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels);
+    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels, qualityOfTerm[i]);
     if (buckets[i].best.size < buckets[smallestIndex].best.size) {
       smallestIndex = i;
     }
@@ -115,14 +194,24 @@ export function rank({
   const excludeBuckets = [];
   for (const raw of excludeHits) {
     if (!raw || raw.length === 0) continue;
-    const kept = hasSkip ? raw.filter((id) => !skip.has(id)) : [...raw];
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
     if (kept.length > 0) {
-      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels).best);
+      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels, () => 0).best);
     }
   }
 
+  const universe = hasScope ? scopeNodes.size : nodeCount;
+  const logComplement = buckets.map((bucket) => {
+    if (!(universe > 0)) return 0;
+    const p = bucket.hitCount / universe;
+    return p > 0 && p < 1 ? Math.log1p(-p) : 0;
+  });
+  const count = makeCounter(childrenOf, countMemo);
+
   const candidates = [];
   for (const [nodeId] of buckets[smallestIndex].best) {
+    if (hasExcludedNodes && excludedNodes.has(nodeId)) continue;
+    if (hasScope && !scopeNodes.has(nodeId)) continue;
     let matchedAll = true;
     for (let i = 0; i < termCount; i += 1) {
       if (i === smallestIndex) continue;
@@ -144,12 +233,26 @@ export function rank({
 
     const marks = new Array(termCount);
     const evidence = new Array(termCount);
+    const qualities = new Array(termCount);
     let units = 0;
+    let quality = 0;
+    let significance = 0;
+    let recency = 0;
     for (let i = 0; i < termCount; i += 1) {
       const m = buckets[i].best.get(nodeId);
+      const evidenceId = buckets[i].source.get(nodeId);
       marks[i] = m;
-      evidence[i] = buckets[i].source.get(nodeId);
+      evidence[i] = evidenceId;
       units += unitsForMark(m);
+      qualities[i] = qualityOfTerm[i](evidenceId);
+      quality += qualities[i];
+      if (logComplement[i] !== 0) {
+        significance -= Math.log(-Math.expm1(count(nodeId, m) * logComplement[i]));
+      }
+      if (typeof timeOf === "function") {
+        const time = timeOf(evidenceId) || 0;
+        if (time > recency) recency = time;
+      }
     }
     candidates.push({
       id: nodeId,
@@ -157,16 +260,22 @@ export function rank({
       points: units / POINTS_DIVISOR,
       marks,
       evidence,
+      qualities,
+      quality,
+      significance,
+      recency,
+      frecency: frecencyById?.get(nodeId) ?? 0,
     });
   }
 
-  candidates.sort((a, b) => (b.units - a.units) || (b.id - a.id));
+  // Hidden-result pruning uses units only.
+  const byUnits = [...candidates].sort((a, b) => (b.units - a.units) || (b.id - a.id));
 
   // Walk results in descending units order; any ancestor already in maxBelow
   // already has a descendant result with >= units, so that branch can stop.
   const maxBelow = new Map();
-  for (let i = 0; i < candidates.length; i += 1) {
-    const { id, units } = candidates[i];
+  for (let i = 0; i < byUnits.length; i += 1) {
+    const { id, units } = byUnits[i];
     const parents = resolveParents(id);
     if (!parents || parents.length === 0) continue;
     const stack = [];
@@ -188,6 +297,9 @@ export function rank({
       }
     }
   }
+
+  const compare = createComparator(order);
+  candidates.sort(compare);
 
   const results = [];
   for (let i = 0; i < candidates.length; i += 1) {

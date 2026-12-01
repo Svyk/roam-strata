@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSearchWindow } from "../src/ui.js";
+import { createSearchWindow, applySuggestions } from "../src/ui.js";
+import { SAVED_SETTING } from "../src/saved.js";
 
 function deferred() {
   let resolve;
@@ -176,6 +177,19 @@ function textOf(node) {
   return node.textContent || "";
 }
 
+function makeQuery({ include = [], exclude = [], ignored = [] } = {}) {
+  return {
+    include,
+    exclude,
+    refInclude: [],
+    refExclude: [],
+    scopes: [],
+    terms: include.map((term) => ({ kind: "word", term, quoted: false })),
+    spans: [],
+    ignored,
+  };
+}
+
 function makeItem(uid, text) {
   return {
     uid,
@@ -204,7 +218,7 @@ test("handleLoadMore keeps user's moved selection intact and does not leave two 
     async search() {
       return {
         cancelled: false,
-        query: { include: ["pepper"], exclude: [], ignored: [] },
+        query: makeQuery({ include: ["pepper"], exclude: [], ignored: [] }),
         levels: 4,
         total: 4,
         missing: [],
@@ -273,7 +287,7 @@ test("handleLoadMore selects the first new row when selection stayed on Show 50 
     async search() {
       return {
         cancelled: false,
-        query: { include: ["pepper"], exclude: [], ignored: [] },
+        query: makeQuery({ include: ["pepper"], exclude: [], ignored: [] }),
         levels: 4,
         total: 4,
         missing: [],
@@ -330,7 +344,7 @@ test("rows use span marks with per-word colors, render status legend, and mark r
     async search() {
       return {
         cancelled: false,
-        query: { include: ["dentist", "friday", "clinic"], exclude: ["canceled"], ignored: ["the"] },
+        query: makeQuery({ include: ["dentist", "friday", "clinic"], exclude: ["canceled"], ignored: ["the"] }),
         levels: 4,
         total: 1,
         closest: false,
@@ -434,7 +448,7 @@ test("near misses render the muted heading, · without word on path lines, and 0
   // Variant 1: all words exist, none gathers all 4
   nextResponse = {
     cancelled: false,
-    query: { include: ["pepper", "salt", "steak", "garlic"], exclude: [], ignored: [] },
+    query: makeQuery({ include: ["pepper", "salt", "steak", "garlic"], exclude: [], ignored: [] }),
     levels: 4,
     total: 2,
     closest: true,
@@ -464,7 +478,7 @@ test("near misses render the muted heading, · without word on path lines, and 0
   // Variant 2: one word absent everywhere
   nextResponse = {
     cancelled: false,
-    query: { include: ["pepper", "salt", "zzq"], exclude: [], ignored: [] },
+    query: makeQuery({ include: ["pepper", "salt", "zzq"], exclude: [], ignored: [] }),
     levels: 4,
     total: 1,
     closest: true,
@@ -488,6 +502,25 @@ test("near misses render the muted heading, · without word on path lines, and 0
   assert.equal(heading2.textContent, 'No block or page has "zzq". Without it:');
   const paths2 = findByClass(handle.dialog, "strata-path");
   assert.equal(textOf(paths2[0]), "Notes · without zzq");
+
+  // Variant 3: the word exists only outside the scope
+  nextResponse = {
+    ...nextResponse,
+    query: makeQuery({ include: ["pepper", "salt", "statin"], exclude: [], ignored: [] }),
+    missing: [2],
+    missingTerms: ["statin"],
+    missingFiltered: [2],
+    scopes: ["Garden"],
+    results: [{ ...makeItem("b3", "pepper salt"), without: "statin" }],
+  };
+
+  input.value = "pepper salt statin in:[[Garden]]";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  const heading3 = findByClass(handle.dialog, "strata-closest-heading")[0];
+  assert.equal(heading3.textContent, 'No "statin" inside the scope. Without it:');
 
   handle.close();
 });
@@ -526,7 +559,7 @@ test("empty-input hint includes ⌥↓ next match and Alt+ArrowDown/Up jump prev
     async search() {
       return {
         cancelled: false,
-        query: { include: ["pepper", "salt"], exclude: [], ignored: [] },
+        query: makeQuery({ include: ["pepper", "salt"], exclude: [], ignored: [] }),
         levels: 4,
         total: 2,
         closest: false,
@@ -612,7 +645,7 @@ test("result line uses the doubled budget (>78 chars) when preview is on and kee
     async search() {
       return {
         cancelled: false,
-        query: { include: ["pepper", "steak"], exclude: [], ignored: [] },
+        query: makeQuery({ include: ["pepper", "steak"], exclude: [], ignored: [] }),
         levels: 4,
         total: 1,
         closest: false,
@@ -654,4 +687,686 @@ test("result line uses the doubled budget (>78 chars) when preview is on and kee
   );
 
   handle.close();
+});
+
+function makeResponse(terms, extra = {}) {
+  const include = terms.filter((t) => t.kind === "word").map((t) => t.term);
+  return {
+    cancelled: false,
+    query: {
+      include,
+      exclude: [],
+      refInclude: terms.filter((t) => t.kind === "ref").map((t) => t.title),
+      refExclude: [],
+      scopes: [],
+      terms,
+      spans: [],
+      ignored: [],
+      ...(extra.query || {}),
+    },
+    levels: 4,
+    total: 1,
+    closest: false,
+    missing: [],
+    missingTerms: [],
+    missingScopes: [],
+    scopes: [],
+    hidden: [],
+    results: [makeItem("b1", "pepper and salt")],
+    hasMore: false,
+    loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 1 }),
+    ...extra,
+    ...(extra.query ? { query: { ...makeQuery({ include }), terms, ...extra.query } } : {}),
+  };
+}
+
+function words(...list) {
+  return list.map((term) => ({ kind: "word", term, quoted: false }));
+}
+
+function fakeStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    map,
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+  };
+}
+
+function fakeSettingsApi({ canSet = true, pinned = null } = {}) {
+  const store = new Map();
+  if (pinned) store.set(SAVED_SETTING, pinned);
+  return {
+    canSet,
+    store,
+    get: (key) => store.get(key) ?? null,
+    set: async (key, value) => {
+      store.set(key, value);
+    },
+  };
+}
+
+function openWindow(overrides = {}) {
+  const { doc, win } = createStubDom();
+  const searches = [];
+  const session = {
+    cancel() {},
+    clearAllCaches() {},
+    async search(text, options) {
+      searches.push({ text, options });
+      return overrides.respond ? overrides.respond(text, options) : makeResponse(words(...text.split(/\s+/)));
+    },
+    ...(overrides.session || {}),
+  };
+  const roamCalls = [];
+  const roamApi = {
+    ui: {
+      mainWindow: {
+        openBlock: async (arg) => roamCalls.push(["block", arg.block.uid]),
+        openPage: async (arg) => roamCalls.push(["page", arg.page.uid]),
+      },
+      rightSidebar: { addWindow: async (arg) => roamCalls.push(["sidebar", arg.window["block-uid"]]) },
+    },
+  };
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi,
+    searchSession: session,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, hiddenBranches: ["Private"], reveal: true, ...(overrides.settings || {}) }),
+    storage: overrides.storage ?? null,
+    settingsApi: overrides.settingsApi ?? null,
+    graphName: "G",
+    reveal: overrides.reveal ?? null,
+  });
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  const key = (event) => {
+    const state = { prevented: false };
+    handle.dialog.dispatchEvent({ type: "keydown", preventDefault() { state.prevented = true; }, ...event });
+    return state;
+  };
+  const type = (value) => {
+    input.value = value;
+    input.dispatchEvent({ type: "input" });
+  };
+  const statusText = () => textOf(findByClass(handle.dialog, "strata-status")[0] ?? findByClass(handle.dialog, "strata-hint")[0]);
+  return { handle, input, key, type, searches, roamCalls, statusText, session, doc };
+}
+
+async function runQuery(env, text) {
+  env.type(text);
+  env.key({ key: "Enter" });
+  await flush();
+}
+
+test("status line shows ref terms as typed in their colors, scopes, excluded refs, hidden branches and ignored", async () => {
+  const terms = [
+    { kind: "word", term: "pepper", quoted: false },
+    { kind: "ref", term: "Spices", title: "Spices", raw: "#Spices" },
+    { kind: "ref", term: "Meal Plans", title: "Meal Plans", raw: "[[Meal Plans]]" },
+  ];
+  const env = openWindow({
+    respond: () => makeResponse(terms, {
+      query: { exclude: ["old"], refExclude: ["Draft"], scopes: ["Work"], ignored: ["the"] },
+      hidden: ["Private", "Journal"],
+    }),
+  });
+  await runQuery(env, "pepper #Spices [[Meal Plans]] in:[[Work]] -old -[[Draft]]");
+
+  const statusEl = findByClass(env.handle.dialog, "strata-status")[0];
+  assert.equal(
+    textOf(statusEl),
+    "pepper #Spices [[Meal Plans]] · 1 result · in [[Work]] · -old -[[Draft]] · hidden: Private, Journal · ignored: the",
+  );
+  assert.deepEqual(
+    findByClass(statusEl, "strata-mark").map((el) => [el.className, el.textContent]),
+    [["strata-mark strata-t0", "pepper"], ["strata-mark strata-t1", "#Spices"], ["strata-mark strata-t2", "[[Meal Plans]]"]],
+  );
+  assert.deepEqual(env.searches[0].options.hiddenBranches, ["Private"], "Hidden branches reach the search");
+  env.handle.close();
+});
+
+test("a refs-only query has terms but no words: it still searches, colors the legend and highlights the title", async () => {
+  const terms = [{ kind: "ref", term: "Spices", title: "Spices", raw: "[[Spices]]" }];
+  const env = openWindow({
+    respond: () => makeResponse(terms, { results: [makeItem("b1", "Add Spices to taste")], query: { include: [] } }),
+  });
+  await runQuery(env, "[[Spices]]");
+  assert.equal(textOf(findByClass(env.handle.dialog, "strata-status")[0]), "[[Spices]] · 1 result");
+  const marks = findByClass(findByClass(env.handle.dialog, "strata-line")[0], "strata-mark");
+  assert.deepEqual(marks.map((el) => [el.className, el.textContent]), [["strata-mark strata-t0", "Spices"]]);
+  env.handle.close();
+});
+
+test("an unresolved scope says No page named and an unresolved ref include names the page", async () => {
+  const scoped = openWindow({
+    respond: () => ({ ...makeResponse(words("pepper")), total: 0, results: [], missingScopes: ["Zed"], scopes: ["Zed"] }),
+  });
+  await runQuery(scoped, "pepper in:[[Zed]]");
+  assert.equal(textOf(findByClass(scoped.handle.dialog, "strata-status")[0]), 'No page named "Zed"');
+  scoped.handle.close();
+
+  const terms = [{ kind: "ref", term: "Recipe", title: "Recipe", raw: "[[Recipe]]" }, ...words("stew")];
+  const missing = openWindow({
+    respond: () => ({ ...makeResponse(terms), total: 0, results: [], missing: [0], missingTerms: ["Recipe"], unresolvedRefs: ["Recipe"] }),
+  });
+  await runQuery(missing, "[[Recipe]] stew");
+  assert.equal(findByClass(missing.handle.dialog, "strata-empty")[0].textContent, 'No page named "Recipe".');
+  missing.handle.close();
+});
+
+test("a word or page that exists but is filtered out says so, and only an unresolved page says No page named", async () => {
+  const empty = (extra) => ({ ...makeResponse(words("statin")), total: 0, results: [], missing: [0], missingTerms: ["statin"], ...extra });
+  const scoped = openWindow({ respond: () => empty({ missingFiltered: [0], scopes: ["Peter Attia"] }) });
+  await runQuery(scoped, "statin in:[[Peter Attia]]");
+  assert.equal(findByClass(scoped.handle.dialog, "strata-empty")[0].textContent, 'No "statin" inside the scope.');
+  scoped.handle.close();
+
+  const excluded = openWindow({ respond: () => empty({ missingFiltered: [0] }) });
+  await runQuery(excluded, "statin -[[Archive]]");
+  assert.equal(findByClass(excluded.handle.dialog, "strata-empty")[0].textContent, 'No "statin" outside the excluded branches.');
+  excluded.handle.close();
+
+  const absent = openWindow({ respond: () => empty({ missingFiltered: [] }) });
+  await runQuery(absent, "statin in:[[Peter Attia]]");
+  assert.equal(findByClass(absent.handle.dialog, "strata-empty")[0].textContent, 'No block or page has "statin".');
+  absent.handle.close();
+
+  const terms = [{ kind: "ref", term: "Recipes", title: "recipes", raw: "[[recipes]]" }];
+  const resolved = openWindow({
+    respond: () => ({ ...makeResponse(terms), total: 0, results: [], missing: [0], missingTerms: ["Recipes"], missingFiltered: [0], scopes: ["Work"], unresolvedRefs: [] }),
+  });
+  await runQuery(resolved, "[[recipes]] in:[[Work]]");
+  assert.equal(findByClass(resolved.handle.dialog, "strata-empty")[0].textContent, 'No "Recipes" inside the scope.');
+  resolved.handle.close();
+});
+
+test("the hint names pinning and page syntax and stays one line", () => {
+  const env = openWindow();
+  const hint = findByClass(env.handle.dialog, "strata-hint")[0].textContent;
+  assert.ok(hint.includes("⌥P pin"));
+  assert.ok(hint.includes("[[page]]") && hint.includes("in:[[page]]"));
+  assert.equal(hint.includes("\n"), false);
+  env.handle.close();
+});
+
+test("applySuggestions replaces the exact span of every suggested token and nothing else", () => {
+  assert.equal(
+    applySuggestions('ezetimbe  "ezetimbe" -ezetimbe lowers', [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word" }]),
+    'ezetimibe  "ezetimbe" -ezetimbe lowers',
+    "quoted and excluded tokens stay",
+  );
+  assert.equal(
+    applySuggestions("ezetimbe cholestrol", [
+      { term: "ezetimbe", suggestion: "ezetimibe", kind: "word" },
+      { term: "cholestrol", suggestion: "cholesterol", kind: "word" },
+    ]),
+    "ezetimibe cholesterol",
+  );
+  assert.equal(
+    applySuggestions("ezetimbe a ezetimbe", [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word" }]),
+    "ezetimibe a ezetimibe",
+    "every occurrence",
+  );
+  assert.equal(
+    applySuggestions("stew [[Recipe]] #Recipe #[[Recipe]]", [{ term: "Recipe", suggestion: "Recipes", kind: "ref" }]),
+    "stew [[Recipes]] #Recipes #[[Recipes]]",
+  );
+  assert.equal(
+    applySuggestions("[[Meal plan]] x", [{ term: "Meal plan", suggestion: "Meal Plans", kind: "ref" }]),
+    "[[Meal Plans]] x",
+  );
+  assert.equal(
+    applySuggestions("#Recipe", [{ term: "Recipe", suggestion: "Meal Plans", kind: "ref" }]),
+    "#[[Meal Plans]]",
+    "a hashtag cannot hold a space",
+  );
+  assert.equal(applySuggestions("pepper", []), "pepper");
+  assert.equal(
+    applySuggestions("[[recipe]] #Recipe", [{ term: "Recipe", suggestion: "Recipes", kind: "ref" }]),
+    "[[Recipes]] #Recipes",
+    "refs match whatever the case the page was typed in",
+  );
+  assert.equal(
+    applySuggestions("#Recipe and #Meal", [
+      { term: "Recipe", suggestion: "Recipes.", kind: "ref" },
+      { term: "Meal", suggestion: "Meals)", kind: "ref" },
+    ]),
+    "#[[Recipes.]] and #[[Meals)]]",
+    "a hashtag cannot end in punctuation",
+  );
+});
+
+test("suggestions patch the status line, Tab (preventDefault) and a click replace the spans and search again", async () => {
+  const items = [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word" }];
+  const calls = [];
+  const env = openWindow({
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("ezetimibe", "lowers"))
+      : { ...makeResponse(words("ezetimbe", "lowers")), total: 0, results: [], missing: [0], missingTerms: ["ezetimbe"] }),
+    session: {
+      async suggest(parsed, options) {
+        calls.push([parsed, typeof options.isCancelled]);
+        return { cancelled: false, suggestions: { ezetimbe: "ezetimibe" }, items };
+      },
+    },
+  });
+  await runQuery(env, "ezetimbe lowers");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1], "function");
+  await flush();
+  assert.equal(env.statusText(), 'ezetimbe lowers · 0 results · no "ezetimbe" · did you mean ezetimibe?');
+
+  const tab = env.key({ key: "Tab" });
+  assert.equal(tab.prevented, true);
+  assert.equal(env.input.value, "ezetimibe lowers");
+  await flush();
+  assert.equal(env.searches.at(-1).text, "ezetimibe lowers");
+  assert.equal(env.key({ key: "Tab" }).prevented, false, "no suggestion left: Tab keeps its default");
+
+  // Click path
+  const click = openWindow({
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("ezetimibe"))
+      : { ...makeResponse(words("ezetimbe")), total: 0, results: [], missing: [0], missingTerms: ["ezetimbe"] }),
+    session: { suggest: async () => ({ cancelled: false, suggestions: { ezetimbe: "ezetimibe" }, items }) },
+  });
+  await runQuery(click, "ezetimbe");
+  await flush();
+  const link = findByClass(click.handle.dialog, "strata-suggest")[0];
+  assert.equal(link.textContent, "did you mean ezetimibe?");
+  link.dispatchEvent({ type: "click" });
+  assert.equal(click.input.value, "ezetimibe");
+  await flush();
+  assert.equal(click.searches.at(-1).text, "ezetimibe");
+  env.handle.close();
+  click.handle.close();
+});
+
+test("a search that finds nothing missing never calls suggest, and a cancelled suggestion leaves the status alone", async () => {
+  let suggestCalls = 0;
+  const env = openWindow({ session: { suggest: async () => { suggestCalls += 1; return { cancelled: true }; } } });
+  await runQuery(env, "pepper");
+  assert.equal(suggestCalls, 0);
+
+  const missing = openWindow({
+    respond: () => ({ ...makeResponse(words("zzzz")), total: 0, results: [], missing: [0], missingTerms: ["zzzz"] }),
+    session: { suggest: async () => ({ cancelled: true }) },
+  });
+  await runQuery(missing, "zzzz");
+  await flush();
+  assert.equal(findByClass(missing.handle.dialog, "strata-suggest").length, 0);
+  assert.equal(missing.key({ key: "Tab" }).prevented, false);
+  env.handle.close();
+  missing.handle.close();
+});
+
+test("Alt+P (by event.code) pins the current query seeded from the top results; canSet false shows a notice", async () => {
+  const settingsApi = fakeSettingsApi();
+  const env = openWindow({ settingsApi, storage: fakeStorage() });
+  await runQuery(env, "pepper salt");
+
+  const pressed = env.key({ key: "π", code: "KeyP", altKey: true });
+  assert.equal(pressed.prevented, true);
+  await flush();
+  const pinned = settingsApi.store.get(SAVED_SETTING);
+  assert.equal(pinned.length, 1);
+  assert.equal(pinned[0].query, "pepper salt");
+  assert.deepEqual(pinned[0].seenUids, ["b1"]);
+  assert.equal(pinned[0].total, 1);
+  assert.equal(textOf(findByClass(env.handle.dialog, "strata-status")[0]), "Pinned");
+
+  env.key({ key: "π", code: "KeyP", altKey: true });
+  await flush();
+  assert.equal(textOf(findByClass(env.handle.dialog, "strata-status")[0]), "Already pinned");
+  assert.equal(settingsApi.store.get(SAVED_SETTING).length, 1);
+  env.handle.close();
+
+  const off = openWindow({ settingsApi: fakeSettingsApi({ canSet: false }), storage: fakeStorage() });
+  await runQuery(off, "pepper salt");
+  const blocked = off.key({ key: "π", code: "KeyP", altKey: true });
+  assert.equal(blocked.prevented, true);
+  assert.equal(textOf(findByClass(off.handle.dialog, "strata-status")[0]), "Pinning is off for this graph");
+  off.handle.close();
+});
+
+test("Alt+P seeds the pin from a frecency-free uids pass, not from the displayed rows", async () => {
+  const settingsApi = fakeSettingsApi();
+  const env = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    respond: (text, options) => (options.uidsOnly
+      ? { cancelled: false, total: 1, topUids: ["plain1", "b1"], results: [], hasMore: false }
+      : makeResponse(words("pepper", "salt"))),
+  });
+  await runQuery(env, "pepper salt");
+  env.key({ key: "π", code: "KeyP", altKey: true });
+  await flush();
+  await flush();
+  const [entry] = settingsApi.store.get(SAVED_SETTING);
+  assert.deepEqual(entry.seenUids, ["plain1", "b1"]);
+  const seed = env.searches.find((item) => item.options.uidsOnly);
+  assert.equal(seed.options.frecency, false);
+  assert.equal(seed.options.limit, 50);
+  assert.equal(textOf(findByClass(env.handle.dialog, "strata-status")[0]), "Pinned");
+  env.handle.close();
+});
+
+test("empty input lists pinned rows then recent rows; Enter runs the query, Shift/Alt+Enter are ignored, preview is cleared", async () => {
+  const settingsApi = fakeSettingsApi({
+    pinned: [{ query: "pepper salt", pinnedAt: 1, seenUids: ["old"], total: 7, lastOpenedAt: 1 }],
+  });
+  const storage = fakeStorage({
+    "strata:recent:G": JSON.stringify([{ query: "dentist friday", total: 3, at: 5 }, { query: "pepper salt", total: 7, at: 4 }]),
+  });
+  const env = openWindow({ settingsApi, storage, settings: { preview: false } });
+
+  const rows = findByClass(env.handle.dialog, "strata-saved-row");
+  assert.deepEqual(rows.map((row) => textOf(row)), ["pepper salt7 results", "dentist friday3 results", "pepper salt7 results"]);
+  assert.deepEqual(findByClass(env.handle.dialog, "strata-saved-heading").map((el) => el.textContent), ["Pinned", "Recent"]);
+  assert.equal(rows[0].classList.contains("strata-row-selected"), true);
+
+  env.key({ key: "ArrowDown" });
+  assert.equal(rows[1].classList.contains("strata-row-selected"), true);
+
+  env.key({ key: "Enter", shiftKey: true });
+  env.key({ key: "Enter", altKey: true });
+  await flush();
+  assert.equal(env.searches.length, 0, "modified Enter does nothing on a saved row");
+
+  env.key({ key: "Enter" });
+  await flush();
+  assert.equal(env.input.value, "dentist friday");
+  assert.equal(env.searches.length, 1);
+  assert.equal(env.searches[0].text, "dentist friday");
+  assert.equal(findByClass(env.handle.dialog, "strata-saved-row").length, 0, "results replace the saved rows");
+
+  env.type("");
+  await flush();
+  assert.equal(findByClass(env.handle.dialog, "strata-saved-row").length, 3, "clearing the input brings them back");
+  env.handle.close();
+});
+
+test("opening a pinned row updates seenUids, total and lastOpenedAt when its search completes", async () => {
+  const settingsApi = fakeSettingsApi({
+    pinned: [{ query: "pepper salt", pinnedAt: 1, seenUids: ["old"], total: 7, lastOpenedAt: 1 }],
+  });
+  const env = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    respond: (text, options) => (options.uidsOnly
+      ? { cancelled: false, total: 1, topUids: ["plain1", "plain2"], results: [], hasMore: false }
+      : makeResponse(words("pepper", "salt"))),
+  });
+  env.key({ key: "Enter" });
+  await flush();
+  await flush();
+  const [entry] = settingsApi.store.get(SAVED_SETTING);
+  assert.deepEqual(entry.seenUids, ["plain1", "plain2"], "seen uids come from the frecency-free pass, not the displayed rows");
+  assert.equal(entry.total, 1);
+  assert.ok(entry.lastOpenedAt > 1);
+  const seed = env.searches.find((item) => item.options.uidsOnly);
+  assert.equal(seed.options.frecency, false);
+  assert.equal(seed.options.limit, 50);
+  assert.equal(seed.options.standalone, true, "it must not cancel the loadMore of the displayed results");
+  env.handle.close();
+});
+
+test("Alt+P on an empty input unpins the selected pinned row and ignores recent rows", async () => {
+  const settingsApi = fakeSettingsApi({
+    pinned: [
+      { query: "a b", pinnedAt: 1, seenUids: [], total: 1, lastOpenedAt: 1 },
+      { query: "c d", pinnedAt: 1, seenUids: [], total: 2, lastOpenedAt: 1 },
+    ],
+  });
+  const storage = fakeStorage({ "strata:recent:G": JSON.stringify([{ query: "e f", total: 3, at: 1 }]) });
+  const env = openWindow({ settingsApi, storage });
+  env.key({ key: "ArrowDown" });
+  env.key({ key: "p", code: "KeyP", altKey: true });
+  await flush();
+  assert.deepEqual(settingsApi.store.get(SAVED_SETTING).map((item) => item.query), ["a b"]);
+  assert.deepEqual(findByClass(env.handle.dialog, "strata-saved-row").map((row) => textOf(row).slice(0, 3)), ["a b", "e f"]);
+
+  env.key({ key: "ArrowDown" });
+  env.key({ key: "p", code: "KeyP", altKey: true });
+  await flush();
+  assert.equal(settingsApi.store.get(SAVED_SETTING).length, 1, "a recent row cannot be unpinned");
+  env.handle.close();
+});
+
+test("pinned rows refresh in the background with uids only, show N new, and any keystroke cancels it", async () => {
+  const settingsApi = fakeSettingsApi({
+    pinned: [
+      { query: "one two", pinnedAt: 1, seenUids: ["a", "b"], total: 2, lastOpenedAt: 1 },
+      { query: "three four", pinnedAt: 1, seenUids: ["a"], total: 1, lastOpenedAt: 1 },
+    ],
+  });
+  const env = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    respond: (text, options) => (options.uidsOnly
+      ? { cancelled: false, total: 3, topUids: ["a", "b", "c"], results: [], hasMore: false }
+      : makeResponse(words("x"))),
+  });
+  assert.equal(env.searches.length, 0, "nothing runs at once");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+
+  assert.equal(env.searches.length, 2);
+  assert.deepEqual(env.searches.map((item) => item.options.uidsOnly), [true, true]);
+  assert.equal(env.searches[0].options.limit, 50);
+  assert.equal(env.searches[0].options.frecency, false);
+  assert.equal(typeof env.searches[0].options.isCancelled, "function");
+  assert.deepEqual(findByClass(env.handle.dialog, "strata-saved-meta").map((el) => el.textContent), ["3 results · 1 new", "3 results · 2 new"]);
+  env.handle.close();
+
+  const cancelled = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    respond: () => ({ cancelled: false, total: 3, topUids: ["a"], results: [], hasMore: false }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  cancelled.type("p");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(cancelled.searches.every((item) => !item.options.uidsOnly), true, "no refresh ran after a keystroke");
+  cancelled.handle.close();
+
+  const moved = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    respond: () => ({ cancelled: false, total: 3, topUids: ["a"], results: [], hasMore: false }),
+  });
+  moved.key({ key: "ArrowDown" });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(moved.searches.length, 0, "a selection change cancels the refresh");
+  moved.handle.close();
+});
+
+test("closing the window cancels a pending refresh", async () => {
+  const env = openWindow({
+    settingsApi: fakeSettingsApi({ pinned: [{ query: "a b", pinnedAt: 1, seenUids: [], total: 1, lastOpenedAt: 1 }] }),
+    storage: fakeStorage(),
+  });
+  env.handle.close();
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(env.searches.length, 0);
+});
+
+test("opening, copying and opening an evidence line record frecency and the recent query", async () => {
+  const storage = fakeStorage();
+  const withEvidence = {
+    ...makeItem("res1", "Friday plan"),
+    marks: [0, 1],
+    evidence: [{ uid: "ev1", text: "dentist", mark: 1, terms: ["dentist"], viaRef: false }],
+  };
+  const env = openWindow({
+    storage,
+    respond: () => makeResponse(words("friday", "dentist"), { results: [withEvidence], total: 5 }),
+  });
+  await runQuery(env, "friday dentist");
+
+  env.key({ key: "Enter", altKey: true });
+  await flush();
+  let opens = JSON.parse(storage.map.get("strata:opens:G"));
+  assert.deepEqual(Object.keys(opens), ["res1"]);
+  assert.equal(opens.res1.s, 1);
+  assert.deepEqual(JSON.parse(storage.map.get("strata:recent:G")).map((item) => [item.query, item.total]), [["friday dentist", 5]]);
+
+  findByClass(env.handle.dialog, "strata-evidence")[0].dispatchEvent({ type: "click" });
+  opens = JSON.parse(storage.map.get("strata:opens:G"));
+  assert.deepEqual(Object.keys(opens).sort(), ["ev1", "res1"]);
+  assert.deepEqual(env.roamCalls, [["block", "ev1"]]);
+});
+
+test("a result opened with Enter unfolds closed ancestors first, then opens and starts the reveal", async () => {
+  const order = [];
+  const starts = [];
+  const withEvidence = {
+    ...makeItem("res1", "Friday plan"),
+    marks: [0, 1, 2],
+    evidence: [
+      { uid: "ev1", text: "dentist", mark: 1, terms: ["dentist"], viaRef: false },
+      { uid: "ev2", text: "clinic", mark: 2, terms: ["clinic"], viaRef: true },
+    ],
+  };
+  const env = openWindow({
+    reveal: { start: (plan) => { order.push("reveal"); starts.push(plan); }, clear() {} },
+    respond: () => makeResponse(words("friday", "dentist", "clinic"), { results: [withEvidence] }),
+    session: {
+      async revealPlan(uid, evidence) {
+        order.push(["plan", uid, evidence.map((ev) => ev.uid)]);
+        return { ancestors: ["mid"], toExpand: ["mid"] };
+      },
+      async expandBlocks(uids) {
+        order.push(["expand", uids]);
+        return uids.length;
+      },
+    },
+  });
+  await runQuery(env, "friday dentist clinic");
+
+  env.key({ key: "Enter" });
+  await flush();
+  assert.deepEqual(order[0], ["plan", "res1", ["ev1", "ev2"]]);
+  assert.deepEqual(order[1], ["expand", ["mid"]]);
+  assert.deepEqual(env.roamCalls, [["block", "res1"]]);
+  assert.equal(order[2], "reveal");
+  assert.deepEqual(starts[0], { resultUid: "res1", evidenceUids: ["res1", "ev1"], terms: ["friday", "dentist", "clinic"] });
+});
+
+test("reveal evidence is the mark-0 result first, then real evidence by mark, never a reference", async () => {
+  const starts = [];
+  const result = {
+    ...makeItem("res1", "Friday plan"),
+    marks: [0, 3, 1, 2],
+    evidence: [
+      { uid: "near", text: "a", mark: 1, terms: ["a"], viaRef: false },
+      { uid: "ref", text: "b", mark: 1, terms: ["b"], viaRef: true },
+      { uid: "far", text: "c", mark: 3, terms: ["c"], viaRef: false },
+      { uid: "mid", text: "d", mark: 2, terms: ["d"], viaRef: false },
+    ],
+  };
+  const env = openWindow({
+    reveal: { start: (plan) => starts.push(plan), clear() {} },
+    respond: () => makeResponse(words("a", "b", "c", "d"), { results: [result] }),
+    session: { revealPlan: async () => ({ ancestors: [], toExpand: [] }), expandBlocks: async () => 0 },
+  });
+  await runQuery(env, "a b c d");
+  env.key({ key: "Enter" });
+  await flush();
+  assert.deepEqual(starts[0].evidenceUids, ["res1", "near", "mid", "far"]);
+
+  const refOnly = { ...makeItem("res2", "Only a reference"), marks: [1], evidence: [{ uid: "ref", text: "b", mark: 1, terms: ["b"], viaRef: true }] };
+  const second = openWindow({
+    reveal: { start: (plan) => starts.push(plan), clear() {} },
+    respond: () => makeResponse(words("b"), { results: [refOnly] }),
+    session: { revealPlan: async () => ({ ancestors: [], toExpand: [] }), expandBlocks: async () => 0 },
+  });
+  await runQuery(second, "b");
+  const before = starts.length;
+  second.key({ key: "Enter" });
+  await flush();
+  assert.equal(starts.length, before + 1);
+  assert.deepEqual(starts.at(-1).evidenceUids, [], "a reference is never waited for, scrolled to or flashed");
+});
+
+test("Alt+P on a pinned row reports a failed save, and a keystroke during the save keeps the results on screen", async () => {
+  const pinned = [{ query: "a b", pinnedAt: 1, seenUids: [], total: 1, lastOpenedAt: 1 }];
+  const failing = fakeSettingsApi({ pinned });
+  failing.set = async () => {
+    throw new Error("no write");
+  };
+  const env = openWindow({ settingsApi: failing, storage: fakeStorage() });
+  env.key({ key: "p", code: "KeyP", altKey: true });
+  await flush();
+  assert.equal(env.statusText(), "Could not save");
+  assert.equal(findByClass(env.handle.dialog, "strata-saved-row").length, 1, "the row stays pinned");
+  env.handle.close();
+
+  const slow = fakeSettingsApi({ pinned });
+  const gate = deferred();
+  slow.set = async (key, value) => {
+    await gate.promise;
+    slow.store.set(key, value);
+  };
+  const typing = openWindow({ settingsApi: slow, storage: fakeStorage() });
+  typing.key({ key: "p", code: "KeyP", altKey: true });
+  typing.type("pepper");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(findByClass(typing.handle.dialog, "strata-row").length, 1);
+  gate.resolve();
+  await flush();
+  assert.equal(findByClass(typing.handle.dialog, "strata-saved-row").length, 0, "the saved list did not replace the results");
+  assert.equal(findByClass(typing.handle.dialog, "strata-row").length, 1);
+  typing.handle.close();
+});
+
+test("any key cancels the pending background refresh", async () => {
+  const env = openWindow({
+    settingsApi: fakeSettingsApi({ pinned: [{ query: "a b", pinnedAt: 1, seenUids: [], total: 1, lastOpenedAt: 1 }] }),
+    storage: fakeStorage(),
+    respond: () => ({ cancelled: false, total: 3, topUids: ["a"], results: [], hasMore: false }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  env.key({ key: "Shift" });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(env.searches.length, 0);
+  env.handle.close();
+});
+
+test("reveal is skipped for the sidebar, when the setting is off, and unfolds nothing for an evidence-line open", async () => {
+  const starts = [];
+  let plans = 0;
+  const reveal = { start: (plan) => starts.push(plan), clear() {} };
+  const withEvidence = {
+    ...makeItem("res1", "Friday plan"),
+    marks: [0, 1],
+    evidence: [{ uid: "ev1", text: "dentist", mark: 1, terms: ["dentist"], viaRef: false }],
+  };
+  const respond = () => makeResponse(words("friday", "dentist"), { results: [withEvidence] });
+  const session = { revealPlan: async () => { plans += 1; return { ancestors: [], toExpand: [] }; }, expandBlocks: async () => 0 };
+
+  const side = openWindow({ reveal, respond, session });
+  await runQuery(side, "friday dentist");
+  side.key({ key: "Enter", shiftKey: true });
+  await flush();
+  assert.deepEqual(side.roamCalls, [["sidebar", "res1"]]);
+  assert.equal(starts.length, 0);
+  assert.equal(plans, 0);
+
+  const off = openWindow({ reveal, respond, session, settings: { reveal: false } });
+  await runQuery(off, "friday dentist");
+  off.key({ key: "Enter" });
+  await flush();
+  assert.deepEqual(off.roamCalls, [["block", "res1"]]);
+  assert.equal(starts.length, 0);
+  assert.equal(plans, 0);
+
+  const ev = openWindow({ reveal, respond, session });
+  await runQuery(ev, "friday dentist");
+  findByClass(ev.handle.dialog, "strata-evidence")[0].dispatchEvent({ type: "click" });
+  assert.deepEqual(ev.roamCalls, [["block", "ev1"]]);
+  assert.equal(plans, 0, "no unfolding for an evidence line");
+  assert.deepEqual(starts, [{ resultUid: "ev1", evidenceUids: ["ev1"], terms: ["friday", "dentist"] }]);
 });
