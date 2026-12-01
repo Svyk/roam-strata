@@ -94,6 +94,21 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
       `expected .strata-preview::highlight(strata-t${i})`,
     );
   }
+  const colors = ["#f5c400", "#3ddc84", "#ff6b9d", "#5aa9ff", "#ff9f43", "#b388ff", "#2ed9d9", "#ff6b6b"];
+  for (let i = 0; i < 8; i += 1) {
+    assert.ok(
+      selectors.includes(`.strata-flash-host::highlight(strata-flash-t${i})`),
+      `expected .strata-flash-host::highlight(strata-flash-t${i})`,
+    );
+    assert.match(
+      clean,
+      new RegExp(`\\.strata-flash-host::highlight\\(strata-flash-t${i}\\)\\s*\\{[^}]*background-color:\\s*color-mix\\(in srgb,\\s*${colors[i]}\\s+42%,\\s*transparent\\)\\s*;`),
+      `flash t${i} must use the literal color ${colors[i]} (the .strata-root variables are gone after close)`,
+    );
+  }
+  const flashRules = clean.match(/\.strata-flash-host::highlight[^{]*\{[^}]*\}/g) || [];
+  assert.equal(flashRules.length, 8);
+  assert.ok(flashRules.every((rule) => !rule.includes("var(")), "flash rules cannot use .strata-root variables");
   assert.ok(
     selectors.includes(".strata-preview::highlight(strata-current)"),
     "expected .strata-preview::highlight(strata-current)",
@@ -102,6 +117,9 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     selectors.includes(".strata-preview-scroll"),
     "expected .strata-preview-scroll",
   );
+  for (const name of [".strata-suggest", ".strata-saved-row", ".strata-saved-query", ".strata-saved-meta", ".strata-saved-heading"]) {
+    assert.ok(selectors.includes(name), `expected ${name}`);
+  }
   assert.ok(
     !selectors.includes(".strata-legend-exclude"),
     "redundant .strata-legend-exclude rule should be removed",

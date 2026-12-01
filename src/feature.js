@@ -1,3 +1,5 @@
+import { frecencyKey, frecencyScores, loadFrecency } from "./frecency.js";
+import { createRevealController } from "./reveal.js";
 import { createRoamDataAdapter } from "./roam-data.js";
 import { createSearchSession } from "./search.js";
 import { readSettings } from "./settings.js";
@@ -8,9 +10,32 @@ export const SEARCH_COMMAND_LABEL = "Strata: Search across blocks";
 export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = {}) {
   let activeWindow = null;
   let session = null;
+  const reveal = createRevealController();
 
   function resolveRoamApi() {
     return roamAlphaAPI ?? globalThis.window?.roamAlphaAPI ?? globalThis.roamAlphaAPI ?? null;
+  }
+
+  function graphName() {
+    try {
+      return String(resolveRoamApi()?.graph?.name ?? "");
+    } catch {
+      return "";
+    }
+  }
+
+  function getStorage() {
+    try {
+      return globalThis.window?.localStorage ?? globalThis.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function getFrecency() {
+    const storage = getStorage();
+    if (!storage) return null;
+    return frecencyScores(loadFrecency(storage, frecencyKey(graphName())), Date.now());
   }
 
   function getSession() {
@@ -22,6 +47,7 @@ export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaA
     session = createSearchSession({
       adapter: createRoamDataAdapter(api),
       isWindowOpen: () => activeWindow !== null,
+      getFrecency,
     });
     return session;
   }
@@ -40,10 +66,15 @@ export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaA
     }
     const api = resolveRoamApi();
     const searchSession = getSession();
+    reveal.clear();
     activeWindow = createSearchWindow({
       roamApi: api,
       searchSession,
       getSettings: () => readSettings(extensionAPI),
+      storage: getStorage(),
+      settingsApi: extensionAPI.settings,
+      graphName: graphName(),
+      reveal,
       onClose: () => {
         activeWindow = null;
       },
@@ -60,6 +91,7 @@ export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaA
 
   lifecycle.add(() => {
     closeWindow();
+    reveal.clear();
     if (session) {
       session.clearAllCaches();
       session = null;
