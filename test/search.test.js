@@ -747,6 +747,7 @@ test("roam-data adapter falls back to synchronous fast.q and pull_many when data
 test("roam-data adapter v0.3 queries: refs, titles, uids, open state, expand", async () => {
   const calls = [];
   const updates = [];
+  const pulls = [];
   const api = {
     data: {
       async: {
@@ -762,6 +763,7 @@ test("roam-data adapter v0.3 queries: refs, titles, uids, open state, expand", a
           },
         },
         async pull_many(pattern, ids) {
+          pulls.push(pattern);
           if (pattern.includes(":create/time")) {
             return [{ ":db/id": ids[0], ":edit/time": 30, ":create/time": 70 }];
           }
@@ -803,7 +805,9 @@ test("roam-data adapter v0.3 queries: refs, titles, uids, open state, expand", a
   assert.equal(open.get(12).open, undefined);
   assert.equal(open.get(13).isPage, true);
 
+  pulls.length = 0;
   assert.deepEqual([...(await adapter.pullUids([11, 12, 13]))], [[11, "u1"], [12, "u2"], [13, "pg"]]);
+  assert.deepEqual(pulls, ["[:db/id :block/uid]"], "uids only: no strings, titles or page pulls");
   assert.equal((await adapter.pullUids([])).size, 0);
 
   assert.equal(await adapter.expandBlock("u1"), true);
@@ -811,6 +815,10 @@ test("roam-data adapter v0.3 queries: refs, titles, uids, open state, expand", a
   api.data.block.update = async () => {
     throw new Error("nope");
   };
+  assert.equal(await adapter.expandBlock("u1"), false);
+  delete api.data.block.update;
+  assert.equal(await adapter.expandBlock("u1"), false, "no update function means nothing was expanded");
+  delete api.data.block;
   assert.equal(await adapter.expandBlock("u1"), false);
 });
 
@@ -1407,21 +1415,49 @@ test("v0.3 suggest: a standalone call clears the word map when no window is open
   assert.equal(outline.stats.wordFetchCalls, 2);
 });
 
-test("v0.3 clearAllCaches drops ref scans, titles, children and the count memo", async () => {
+test("v0.3 clearAllCaches drops ref scans, titles, the index with its children, count memo and uid ids, and a running word build", async () => {
   const outline = createFakeOutline([
     { id: 1, uid: "pg1", text: "Recipes", isPage: true },
-    { id: 2, uid: "b2", text: "stew [[Recipes]]", parentId: 1, refs: [1] },
+    { id: 2, uid: "b2", text: "stew [[Recipes]] ezetimibe", parentId: 1, refs: [1] },
   ]);
-  const session = newSession(outline);
+  let uidLookups = 0;
+  const realUidsToIds = outline.adapter.uidsToIds;
+  outline.adapter.uidsToIds = async (list) => {
+    uidLookups += 1;
+    return realUidsToIds(list);
+  };
+  const session = newSession(outline, { getFrecency: () => ({ b2: 1 }), isWindowOpen: () => true });
   await session.search("stew [[Recipes]]");
   await session.search("stew [[Recipes]]");
   assert.deepEqual(outline.stats.refScanCalls, [1]);
   assert.equal(outline.stats.titleCalls, 1);
+  assert.equal(uidLookups, 1, "uid ids live on the index");
+  assert.equal(outline.stats.buildIndexCalls, 1);
+
+  const typo = await session.search("ezetimbe");
+  const blocker = {};
+  blocker.promise = new Promise((resolve) => { blocker.resolve = resolve; });
+  const realStrings = outline.adapter.allBlockStrings;
+  outline.adapter.allBlockStrings = async () => {
+    await blocker.promise;
+    return realStrings();
+  };
+  const running = session.suggest(typo.query);
+  await new Promise((resolve) => setTimeout(resolve, 0));
   session.clearAllCaches();
+  outline.adapter.allBlockStrings = realStrings;
+  blocker.resolve();
+  assert.equal((await running).cancelled, true, "the build that started before the clear is dropped");
+  assert.equal(outline.stats.wordFetchCalls, 1, "no second build starts after the clear");
+
   await session.search("stew [[Recipes]]");
   assert.deepEqual(outline.stats.refScanCalls, [1, 1]);
   assert.equal(outline.stats.titleCalls, 2);
-  assert.equal(outline.stats.buildIndexCalls, 2);
+  assert.equal(outline.stats.buildIndexCalls, 2, "the index, with its children and count memo, is rebuilt");
+  assert.equal(uidLookups, 2, "uid ids are looked up again on the new index");
+  const fresh = await session.search("ezetimbe");
+  assert.deepEqual((await session.suggest(fresh.query)).suggestions, { ezetimbe: "ezetimibe" });
+  assert.equal(outline.stats.wordFetchCalls, 2, "a new word build starts after the clear");
 });
 
 test("v0.3 uidsToIds passes through to the adapter", async () => {
@@ -1468,8 +1504,8 @@ test("v0.3 revealPlan walks real parents of non-reference evidence up to the res
     { uid: "ev2", viaRef: false },
     { uid: "refd", viaRef: true },
   ]);
-  assert.deepEqual(plan.ancestors.sort(), ["mid", "mid2", "res"], "evidence blocks and the page are not collected");
-  assert.deepEqual(plan.toExpand.sort(), ["mid", "mid2"], "res is already open");
+  assert.deepEqual(plan.ancestors.sort(), ["mid", "mid2"], "the result, the evidence blocks and the page are not collected");
+  assert.deepEqual(plan.toExpand.sort(), ["mid", "mid2"]);
   assert.equal(outline.stats.openPulls.length, 1, "open state pulled once");
   assert.equal(outline.stats.expanded.length, 0, "planning does not expand");
 
@@ -1501,4 +1537,164 @@ test("v0.3 revealPlan returns nothing once the caches are cleared", async () => 
   await session.search("alpha beta");
   session.clearAllCaches();
   assert.deepEqual(await session.revealPlan("pg1", [{ uid: "b3", viaRef: false }]), { ancestors: [], toExpand: [] });
+});
+
+test("v0.3 a stale-index rebuild advances the cache epoch so scans started before it are not cached", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Kitchen", isPage: true },
+    { id: 2, uid: "b2", text: "pepper salt", parentId: 1 },
+  ]);
+  const session = newSession(outline, { isWindowOpen: () => true });
+  await session.search("pepper", { standalone: true });
+
+  outline.addNode({ id: 3, uid: "b3", text: "rosemary", parentId: 2 });
+  let release = null;
+  let blockSalt = true;
+  outline.setScanHook(async (term) => {
+    if (blockSalt && term === "salt") {
+      blockSalt = false;
+      await new Promise((resolve) => { release = resolve; });
+    }
+  });
+  const slow = session.search("salt", { standalone: true });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const rebuilt = await session.search("rosemary", { standalone: true });
+  assert.equal(rebuilt.total, 1);
+  assert.equal(outline.stats.buildIndexCalls, 2, "the unknown parent rebuilt the index");
+  release();
+  assert.equal((await slow).total, 1);
+
+  await session.search("salt", { standalone: true });
+  assert.equal(outline.stats.scanCalls.filter((term) => term === "salt").length, 2, "the older scan was not cached");
+});
+
+test("v0.3 L2 a word that exists outside the scope or inside excluded branches is reported as filtered, not absent", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Peter Attia", isPage: true },
+    { id: 2, uid: "b2", text: "podcast notes", parentId: 1 },
+    { id: 3, uid: "pg3", text: "Archive", isPage: true },
+    { id: 4, uid: "b4", text: "statin old", parentId: 3 },
+    { id: 10, uid: "pg2", text: "Daily", isPage: true },
+    { id: 11, uid: "b11", text: "statin today", parentId: 10 },
+    { id: 12, uid: "b12", text: "see [[Archive]]", parentId: 10, refs: [3] },
+    { id: 13, uid: "b13", text: "zebra", parentId: 10 },
+  ]);
+  const session = newSession(outline);
+
+  const scoped = await session.search("statin in:[[Peter Attia]]");
+  assert.equal(scoped.total, 0);
+  assert.deepEqual(scoped.missing, [0]);
+  assert.deepEqual(scoped.missingTerms, ["statin"]);
+  assert.deepEqual(scoped.missingFiltered, [0]);
+  assert.deepEqual(scoped.unresolvedRefs, []);
+
+  const absent = await session.search("quark in:[[Peter Attia]]");
+  assert.deepEqual(absent.missingFiltered, [], "nothing anywhere has the word");
+
+  const hiddenAll = await session.search("old", { hiddenBranches: ["Archive"] });
+  assert.deepEqual(hiddenAll.missingFiltered, [0], "the only hit sits in a hidden branch");
+  const excluded = await session.search("old -[[Archive]]");
+  assert.deepEqual(excluded.missingFiltered, [0]);
+
+  const unresolved = await session.search("zebra [[Nope]]");
+  assert.deepEqual(unresolved.missing, [1]);
+  assert.deepEqual(unresolved.missingFiltered, [], "an unresolved page has no hits to filter");
+  assert.deepEqual(unresolved.unresolvedRefs, ["Nope"]);
+
+  const refInScope = await session.search("[[Archive]] in:[[Peter Attia]]");
+  assert.deepEqual(refInScope.missingFiltered, [0], "a resolved page with no hits in the scope is filtered");
+  assert.deepEqual(refInScope.unresolvedRefs, []);
+});
+
+test("v0.3 hidden branches ignore hits in code blocks when deciding what was hidden", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Private", isPage: true },
+    { id: 2, uid: "b2", text: "```salt```", parentId: 1, isCode: true },
+    { id: 10, uid: "pg2", text: "Daily", isPage: true },
+    { id: 12, uid: "b12", text: "salt open", parentId: 10 },
+  ]);
+  const res = await newSession(outline).search("salt", { hiddenBranches: ["Private"] });
+  assert.deepEqual(uids(res), ["b12"]);
+  assert.deepEqual(res.hidden, []);
+  const withCode = await newSession(outline).search("salt", { hiddenBranches: ["Private"], searchCode: true });
+  assert.deepEqual(withCode.hidden, ["Private"]);
+});
+
+test("v0.3 ref terms use the resolved page title in terms and missingTerms", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Recipes", isPage: true },
+    { id: 2, uid: "b2", text: "stew", parentId: 1 },
+    { id: 3, uid: "pg3", text: "Garden", isPage: true },
+    { id: 4, uid: "b4", text: "weeds", parentId: 3 },
+  ]);
+  const session = newSession(outline);
+  const res = await session.search("#recipes stew");
+  assert.deepEqual(res.terms, ["Recipes", "stew"]);
+  const filtered = await session.search("[[recipes]] in:[[Garden]]");
+  assert.deepEqual(filtered.missingTerms, ["Recipes"]);
+});
+
+test("v0.3 branch sets belong to the index they were built from", async () => {
+  let clock = 0;
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Garden", isPage: true },
+    { id: 2, uid: "b2", text: "salt bed", parentId: 1 },
+  ]);
+  const session = newSession(outline, { now: () => clock });
+  await session.search("salt");
+  clock = 45_000;
+  assert.deepEqual(uids(await session.search("salt in:[[Garden]]")), ["b2"]);
+
+  outline.addNode({ id: 4, uid: "b4", text: "fresh shoots", parentId: 1 });
+  clock = 70_000;
+  const res = await session.search("shoots in:[[Garden]]");
+  assert.equal(outline.stats.buildIndexCalls, 2, "the 60 s index was rebuilt while the 30 s ref scan was still fresh");
+  assert.deepEqual(outline.stats.refScanCalls, [1]);
+  assert.deepEqual(uids(res), ["b4"], "the scope covers the block added since the first index");
+});
+
+test("v0.3 titles loaded without an index are not reused as the titles of an index", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Drugs", isPage: true },
+    { id: 2, uid: "b2", text: "ezetimibe lowers cholesterol", parentId: 1 },
+  ]);
+  const session = newSession(outline, { isWindowOpen: () => true });
+  const typo = await session.search("ezetimbe");
+  await session.suggest(typo.query);
+  assert.equal(outline.stats.titleCalls, 1, "the word map loaded the titles for no index");
+
+  outline.addNode({ id: 5, uid: "pg5", text: "Zed", isPage: true });
+  outline.addNode({ id: 6, uid: "b6", text: "zed block", parentId: 5 });
+  const res = await session.search("[[Zed]]");
+  assert.equal(outline.stats.titleCalls, 2, "a search with an index loads its own titles");
+  assert.deepEqual(res.unresolvedRefs, []);
+  assert.equal(res.total > 0, true);
+  await session.suggest(typo.query);
+  assert.equal(outline.stats.titleCalls, 2, "a call with no index may reuse any cached titles");
+});
+
+test("v0.3 suggest targets belong to the query object each search returned", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Drugs", isPage: true },
+    { id: 2, uid: "b2", text: "ezetimibe lowers cholesterol", parentId: 1 },
+  ]);
+  const session = newSession(outline);
+  const first = await session.search("ezetimbe");
+  const second = await session.search("cholestrol");
+  assert.deepEqual((await session.suggest(first.query)).suggestions, { ezetimbe: "ezetimibe" });
+  assert.deepEqual((await session.suggest(second.query)).suggestions, { cholestrol: "cholesterol" });
+  session.clearAllCaches();
+  assert.deepEqual((await session.suggest(first.query)).suggestions, {}, "closing the window forgets the targets");
+});
+
+test("v0.3 a standalone search with an unresolved ref keeps its own titles; another search's targets do not decide", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Recipes", isPage: true },
+    { id: 2, uid: "b2", text: "stew", parentId: 1 },
+  ]);
+  const session = newSession(outline, { isWindowOpen: () => false });
+  const unresolved = await session.search("stew [[Recipe]]", { standalone: true });
+  const plain = await session.search("stew", { standalone: true });
+  assert.equal(plain.total, 1);
+  assert.equal((await session.suggest(unresolved.query, { standalone: true })).suggestions.Recipe, "Recipes");
 });

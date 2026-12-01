@@ -137,3 +137,10 @@ test("bestTitleSuggestion: closest title, then the shorter one", () => {
   // Equal distance: the shorter title wins.
   assert.equal(bestTitleSuggestion("Housee", ["Houses", "Housess"]).title, "Houses");
 });
+
+test("bestTitleSuggestion: a typed title that matches several pages only by case gets the exact-case candidates", () => {
+  assert.equal(bestTitleSuggestion("home", ["Home", "HOME", "Plans"]).title, "HOME");
+  assert.equal(bestTitleSuggestion("notes", ["Notes", "NOTES"]).distance, 0);
+  assert.equal(bestTitleSuggestion("Home", ["Home", "Plans"]), null, "the exact title itself is never a suggestion");
+  assert.equal(bestTitleSuggestion("hom", ["Home"]), null, "still no edits below four letters");
+});

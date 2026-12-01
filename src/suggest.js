@@ -125,11 +125,10 @@ export function bestTitleSuggestion(typed, titles) {
   if (typeof typed !== "string" || !titles) return null;
   const target = typed.toLowerCase();
   const max = maxDistanceFor(target.length);
-  if (max === 0) return null;
   let best = null;
   for (const title of titles) {
+    if (title === typed) continue;
     const lower = title.toLowerCase();
-    if (lower === target) continue;
     if (Math.abs(lower.length - target.length) > max) continue;
     const distance = osaDistance(target, lower, max);
     if (distance > max) continue;

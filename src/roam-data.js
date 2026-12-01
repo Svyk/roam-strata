@@ -252,8 +252,10 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
     },
 
     async expandBlock(uid) {
+      const block = roamApi.data?.block;
+      if (typeof block?.update !== "function") return false;
       try {
-        await roamApi.data?.block?.update?.({ block: { uid, open: true } });
+        await block.update({ block: { uid, open: true } });
         return true;
       } catch {
         return false;

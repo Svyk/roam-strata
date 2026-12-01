@@ -209,6 +209,16 @@ function resolveTitle(titles, title) {
   return lower === undefined ? null : lower;
 }
 
+function canonicalTitle(titles, id) {
+  if (!titles) return null;
+  if (!titles.byId) {
+    const byId = new Map();
+    for (const [title, titleId] of titles.exact) byId.set(titleId, title);
+    titles.byId = byId;
+  }
+  return titles.byId.get(id) ?? null;
+}
+
 function getChildren(index) {
   if (!index.children) {
     const children = new Map();
@@ -227,7 +237,7 @@ function getChildren(index) {
 
 // Page, every block on it, every block that references it, and their descendants.
 function branchSetFor(pageId, refEntry, index) {
-  if (refEntry.branch) return refEntry.branch;
+  if (refEntry.branch && refEntry.branchIndex === index) return refEntry.branch;
   const children = getChildren(index);
   const set = new Set();
   const stack = [pageId, ...refEntry.blocks];
@@ -241,12 +251,14 @@ function branchSetFor(pageId, refEntry, index) {
     }
   }
   refEntry.branch = set;
+  refEntry.branchIndex = index;
   return set;
 }
 
-function anyInSet(hitLists, set, scopeNodes) {
+function anyInSet(hitLists, set, scopeNodes, skip) {
   for (const hits of hitLists) {
     for (let i = 0; i < hits.length; i += 1) {
+      if (skip && skip.has(hits[i])) continue;
       if (set.has(hits[i]) && (!scopeNodes || scopeNodes.has(hits[i]))) return true;
     }
   }
@@ -272,7 +284,7 @@ export function createSearchSession({
   let titlesCache = null;
   let wordCounts = null;
   let wordBuild = null;
-  let lastSearch = null;
+  let suggestTargets = new WeakMap();
   let activeRunId = 0;
   let cacheEpoch = 0;
   let activeStandalone = 0;
@@ -350,7 +362,7 @@ export function createSearchSession({
   }
 
   async function loadTitles(index) {
-    if (titlesCache && (index === null || titlesCache.index === index || titlesCache.index === null)) {
+    if (titlesCache && (index === null || titlesCache.index === index)) {
       return titlesCache.value;
     }
     if (typeof adapter.pageTitles !== "function") return null;
@@ -493,6 +505,8 @@ export function createSearchSession({
       missing: [],
       missingTerms: [],
       missingScopes: [],
+      missingFiltered: [],
+      unresolvedRefs: [],
       scopes: [],
       hidden: [],
       terms: [],
@@ -504,20 +518,23 @@ export function createSearchSession({
   }
 
   async function ensureWordCounts(isCancelled) {
+    const epoch = cacheEpoch;
     for (;;) {
+      if (epoch !== cacheEpoch) return null;
       if (wordCounts) return wordCounts;
       if (!wordBuild) {
         const build = (async () => {
-          const epoch = cacheEpoch;
+          const buildEpoch = cacheEpoch;
+          const stale = () => isCancelled() || buildEpoch !== cacheEpoch;
           const blockTexts = typeof adapter.allBlockStrings === "function"
             ? await adapter.allBlockStrings()
             : [];
-          if (isCancelled()) return null;
+          if (stale()) return null;
           const titles = await loadTitles(null);
-          if (isCancelled()) return null;
+          if (stale()) return null;
           const pageTexts = titles ? [...titles.exact.keys()] : [];
-          const counts = await buildWordCounts([blockTexts, pageTexts], { yieldTurn, isCancelled });
-          if (!counts || epoch !== cacheEpoch) return null;
+          const counts = await buildWordCounts([blockTexts, pageTexts], { yieldTurn, isCancelled: stale });
+          if (!counts || buildEpoch !== cacheEpoch) return null;
           return counts;
         })();
         wordBuild = build;
@@ -532,7 +549,7 @@ export function createSearchSession({
       }
       const result = await wordBuild;
       if (result) return result;
-      if (isCancelled()) return null;
+      if (isCancelled() || epoch !== cacheEpoch) return null;
     }
   }
 
@@ -545,7 +562,7 @@ export function createSearchSession({
       activeRunId += 1;
       resetSearchCaches();
       resetSuggestCaches();
-      lastSearch = null;
+      suggestTargets = new WeakMap();
     },
 
     uidsToIds(uids) {
@@ -554,7 +571,7 @@ export function createSearchSession({
     },
 
     // Collapsed ancestors that hide the findings of a result: real parents from each
-    // non-reference evidence block up to the result. Needs the index of the last search.
+    // non-reference evidence block up to, and not including, the result. Needs the index of the last search.
     async revealPlan(resultUid, evidence = [], { isCancelled = () => false } = {}) {
       const plan = { ancestors: [], toExpand: [] };
       const index = indexCache;
@@ -578,11 +595,11 @@ export function createSearchSession({
         let current = index.parents.get(start);
         let reached = false;
         while (current !== undefined && !seen.has(current)) {
-          chain.push(current);
           if (current === resultId) {
             reached = true;
             break;
           }
+          chain.push(current);
           seen.add(current);
           current = index.parents.get(current);
         }
@@ -624,6 +641,7 @@ export function createSearchSession({
         isCancelled: externalCancelled = null,
       } = options;
 
+      let ownTargets = null;
       let myRunId = null;
       if (!standalone) {
         activeRunId += 1;
@@ -643,7 +661,6 @@ export function createSearchSession({
         }
 
         const terms = parsed.terms;
-        const needles = terms.map((t) => t.term);
         const hiddenTitles = Array.isArray(hiddenBranches) ? hiddenBranches : [];
         const needsTitles = parsed.refInclude.length > 0
           || parsed.refExclude.length > 0
@@ -684,7 +701,7 @@ export function createSearchSession({
             return emptyResponse(parsed, maxLevels, {
               missingScopes,
               scopes: [...parsed.scopes],
-              terms: needles,
+              terms: terms.map((t) => t.term),
             });
           }
 
@@ -746,6 +763,7 @@ export function createSearchSession({
           if (unknownMissing.length > 0) {
             if (!rebuiltInCall) {
               rebuiltInCall = true;
+              cacheEpoch += 1;
               termCache.clear();
               refCache.clear();
               await yieldTurn();
@@ -759,6 +777,9 @@ export function createSearchSession({
           break;
         }
 
+        const needles = terms.map((t, i) => (
+          t.kind === "ref" && termIds[i] !== null ? (canonicalTitle(titles, termIds[i]) ?? t.term) : t.term
+        ));
         const parentOf = (id) => index.parents.get(id);
         const referrers = followRefs ? index.referrers : null;
         const parentsOf = (id) => {
@@ -790,7 +811,7 @@ export function createSearchSession({
         const hiddenUsed = [];
         for (const { id, title, entry } of hiddenEntries) {
           const set = branchSetFor(id, entry, index);
-          if (anyInSet(includeHits, set, scopeNodes)) hiddenUsed.push(title);
+          if (anyInSet(includeHits, set, scopeNodes, skip)) hiddenUsed.push(title);
           for (const node of set) excludedNodes.add(node);
         }
 
@@ -937,16 +958,25 @@ export function createSearchSession({
           ? { ...parsed, ignored: [...parsed.ignored, ...ignoredExtra] }
           : parsed;
 
-        lastSearch = {
-          parsed: query,
-          targets: ranked.missing.map((i) => ({
-            index: i,
-            kind: terms[i].kind,
-            term: terms[i].term,
-            quoted: Boolean(terms[i].quoted),
-            unresolved: terms[i].kind === "ref" && termIds[i] === null,
-          })),
+        ownTargets = ranked.missing.map((i) => ({
+          index: i,
+          kind: terms[i].kind,
+          term: terms[i].term,
+          quoted: Boolean(terms[i].quoted),
+          unresolved: terms[i].kind === "ref" && termIds[i] === null,
+        }));
+        suggestTargets.set(query, { targets: ownTargets });
+
+        const hasRawHit = (i) => {
+          const hits = includeHits[i];
+          if (!skip) return hits.length > 0;
+          for (let h = 0; h < hits.length; h += 1) if (!skip.has(hits[h])) return true;
+          return false;
         };
+        const missingFiltered = ranked.missing.filter(hasRawHit);
+        const unresolvedRefs = terms
+          .filter((t, i) => t.kind === "ref" && termIds[i] === null)
+          .map((t) => t.title);
 
         return {
           cancelled: false,
@@ -957,6 +987,8 @@ export function createSearchSession({
           missing: ranked.missing,
           missingTerms: ranked.missing.map((i) => needles[i]),
           missingScopes: [],
+          missingFiltered,
+          unresolvedRefs,
           scopes: [...parsed.scopes],
           hidden: hiddenUsed,
           terms: needles,
@@ -970,7 +1002,7 @@ export function createSearchSession({
           activeStandalone -= 1;
           if (activeStandalone === 0 && !isWindowOpen()) {
             resetSearchCaches();
-            if (!lastSearch?.targets.some((t) => t.unresolved)) titlesCache = null;
+            if (!ownTargets?.some((t) => t.unresolved)) titlesCache = null;
           }
         }
       }
@@ -981,7 +1013,7 @@ export function createSearchSession({
       const { isCancelled = () => false, standalone = false } = options;
       if (standalone) activeStandalone += 1;
       try {
-        const last = lastSearch && lastSearch.parsed === parsed ? lastSearch : null;
+        const last = parsed && typeof parsed === "object" ? suggestTargets.get(parsed) : null;
         const suggestions = {};
         const items = [];
         if (!last) return { cancelled: false, suggestions, items };
