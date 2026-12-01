@@ -6,7 +6,7 @@ Strata is a Roam Research extension. It finds where the words of a search meet i
 
 Roam's built-in search matches each block on its own. Strata walks up from each matching block or page title and finds nodes that have every search term inside themselves or within `Levels` steps below them.
 
-Each term scores `1000 / 10^mark`, where `mark` is how many levels below the result the nearest hit sits (`0` in the node itself, `1` in a child, `2` in a grandchild). Results are sorted by total points, newest node first on ties. A result is hidden when a result below it has more points (equal points both stay).
+Each term scores `1000 / 10^mark`, where `mark` is how many levels below the result the nearest hit sits (`0` in the node itself, `1` in a child, `2` in a grandchild). Results are sorted by total points. Equal points break in this order: match quality (a whole word beats a word start, which beats the inside of a word), how rare the words are in the part of the graph searched (whole-number part), how often you open the node, the finer rarity, the newest edit, the newest node. A result is hidden when a result below it has more points (equal points both stay).
 
 Example for the search `pepper salt steak`:
 
@@ -33,9 +33,15 @@ When you select a row, the preview scrolls to the first finding and shows a coun
 - Words split on whitespace. Matching ignores case and matches substrings (`salt` hits `Salted`).
 - `"black pepper"` is one term, matched as written.
 - `-word` or `-"two words"` drops results that contain the term within the level cap.
+- `[[Page]]`, `#[[Page]]` and `#tag` are page terms. They rank by distance like words and are colored in the status line as typed. A page term hits the page itself and every block that references it.
+- `-[[Page]]` drops the whole branch: the page, every block on it, every block that references it, and everything under those blocks.
+- `in:[[Page]]` (or `in:#tag`) keeps only results inside that branch. Up to 4 scopes. A page that does not exist shows `No page named "…"`.
+- `in:word` without `[[` or `#` is an ordinary word, and an unclosed `[[` is plain text while you type.
 - Unquoted terms shorter than 2 characters are ignored.
 - Stop words (`a an and are as at be by for from in is it of on or that the this to was with`) are ignored unless quoted, or unless nothing else would be left.
-- At most 8 included terms and 4 excluded terms; extra terms are ignored and listed in the status line.
+- At most 8 included terms (words and page terms together) and 4 excluded terms; extra terms are ignored and listed in the status line.
+- A longer word narrows the cached results of a shorter one you already typed, so typing on is cheap.
+- Did you mean: when a word of 4 or more letters (or a `[[Page]]`) matches nothing, the status line offers the closest word or page title, for example `no "ezetimbe" · did you mean ezetimibe?`. Press `Tab` or click it to replace those words and search again.
 
 ## Usage and keys
 
@@ -49,9 +55,11 @@ Run **Strata: Search across blocks** from the Command Palette. There is no defau
 | `Enter` | Run search immediately while pending, or open selected result in the main window |
 | `Shift+Enter` | Open selected result in the right sidebar |
 | `Alt+Enter` | Copy `((uid))` (or `[[Title]]` for a page) and keep the window open |
+| `Tab` | Use the did-you-mean suggestion, when the status line offers one |
+| `Alt+P` | Pin the current search, or unpin the selected pinned row when the input is empty |
 | `Esc` | Close the window |
 
-Click a row to open it, or click an evidence line to open that evidence block. Click the backdrop to close. Closing the window clears the outline and term caches, disconnects preview observers, and removes Strata's preview highlights.
+Click a row to open it, or click an evidence line to open that evidence block. Opening a result, its evidence line or a copied reference also raises that block in the ranking: ties are broken in favor of nodes you open often, with a half-life of 14 days, kept in this browser only. Click the backdrop to close. Closing the window clears the outline and term caches, disconnects preview observers, and removes Strata's preview highlights.
 
 Long result lines show a short window around each matched term in the block, joined by ` … `. Row text is shown with Roam emphasis markers (`**`, `__`, `^^`, `~~`) removed.
 
@@ -65,6 +73,21 @@ Open **Settings → Strata**:
 | Search code blocks | Off | Include fenced code blocks (` ``` `) in searches. |
 | Preview | On | Show a read-only preview of the selected result on the right (hidden below 760 px). |
 | Follow block references | On | Count a referenced block as one level below the block that references it. |
+| Hidden branches | Empty | Page titles whose blocks, and the blocks that reference them, stay out of results. Separate titles with commas, or write `[[Title, with comma]]`. A branch you name in the search as a page term or `in:` scope is not hidden for that search. The status line shows `hidden: A, B` when a hidden branch removed hits. |
+| Unfold to show findings | On | When you open a result in the main window, unfold the blocks that hold the findings and flash each word. |
+
+## Saved searches
+
+With the input empty, the list shows your pinned searches, then your recent ones, with the last result count of each.
+
+- Press `Alt+P` after a search to pin it (up to 10). Pins are stored in the extension settings, so they sync with the graph. When Roam cannot save settings for this graph, pinning is off and the status line says so.
+- About 450 ms after the empty window opens, each pinned search runs again in the background, one by one, reading only the ids of its top 50 results. The row then shows `N new`: how many of those are not among the ones you saw when you last opened that search. Typing, moving the selection or closing the window cancels the refresh.
+- Press `Enter` (or click) on a saved row to put its query in the input and search. For a pinned row, the list of seen results is replaced by the new top 50 when that search finishes. `Shift+Enter` and `Alt+Enter` do nothing on a saved row, and the preview stays empty.
+- Recent searches keep the last 8 distinct queries in this browser, added when you open or copy a result, or open an evidence line.
+
+## Reveal
+
+When you open a result in the main window (not the sidebar), Strata unfolds exactly the collapsed blocks between the result and each word's evidence block, scrolls the first evidence block to about a third of the way down, and flashes every word in its color for 3 seconds. Blocks that are already open are left alone, and evidence that sits behind a block reference is not unfolded. Opening an evidence line flashes the words in that block without unfolding anything. Turn it off with **Unfold to show findings**. The flash needs the CSS Custom Highlight API; without it the result opens as before.
 
 ## AI tool
 
@@ -74,13 +97,12 @@ Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]
   - `query` (string, required): search terms, `"exact phrases"`, `-exclude`
   - `levels` (integer `2`–`8`, optional): overrides the Levels setting
   - `limit` (integer `1`–`25`, optional, default `10`): maximum results returned
-- Returns `{ ok, query, levels, total, missing, results }`. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`). When `total` is `0`, `results` is empty and `closest` returns near misses with the same shape plus `without`. Texts are cut at 300 characters.
+- Returns `{ ok, query, levels, total, missing, scopes, hidden, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist. Hidden branches apply, and the order does not use your open history. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). When `total` is `0`, `results` is empty and `closest` returns near misses with the same shape plus `without`. Texts are cut at 300 characters.
 
-## Not in v0.2
+## Not yet
 
 - Sibling distance
-- Typo tolerance
-- Saved searches or an inline `{{strata}}` block
+- An inline `{{strata}}` block
 - Following page links as edges
 - Editing in the preview
 
