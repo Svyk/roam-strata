@@ -338,6 +338,705 @@ function installStrataExtensionTools(win, registration) {
   };
 }
 
+// src/frecency.js
+var FRECENCY_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1e3;
+var FRECENCY_MAX_ENTRIES = 500;
+function frecencyKey(graphName) {
+  return `strata:opens:${graphName}`;
+}
+function currentScore(entry, now) {
+  if (!entry || typeof entry.s !== "number" || typeof entry.last !== "number") return 0;
+  const age = Math.max(0, now - entry.last);
+  return entry.s * 0.5 ** (age / FRECENCY_HALF_LIFE_MS);
+}
+function sanitize(raw) {
+  const entries = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return entries;
+  for (const [uid, entry] of Object.entries(raw)) {
+    if (entry && typeof entry === "object" && Number.isFinite(entry.s) && Number.isFinite(entry.last) && entry.s > 0) {
+      entries[uid] = { s: entry.s, last: entry.last };
+    }
+  }
+  return entries;
+}
+function loadFrecency(storage, key) {
+  try {
+    const raw = storage?.getItem?.(key);
+    if (!raw) return {};
+    return sanitize(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+function saveFrecency(storage, key, entries) {
+  if (typeof storage?.setItem !== "function") return false;
+  try {
+    storage.setItem(key, JSON.stringify(entries));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function frecencyScores(entries, now) {
+  const scores = {};
+  for (const [uid, entry] of Object.entries(entries || {})) {
+    const score = currentScore(entry, now);
+    if (score > 0) scores[uid] = score;
+  }
+  return scores;
+}
+function recordOpen(entries, uid, now, maxEntries = FRECENCY_MAX_ENTRIES) {
+  if (typeof uid !== "string" || uid.length === 0) return { ...entries || {} };
+  const next = { ...entries || {} };
+  next[uid] = { s: currentScore(next[uid], now) + 1, last: now };
+  const uids = Object.keys(next);
+  if (uids.length > maxEntries) {
+    uids.sort((a, b) => currentScore(next[a], now) - currentScore(next[b], now) || (a < b ? -1 : 1));
+    for (let i = 0; i < uids.length - maxEntries; i += 1) delete next[uids[i]];
+  }
+  return next;
+}
+
+// src/view.js
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function cleanDisplayText(text) {
+  return normalizeLine(stripEmphasis(text));
+}
+function findAllMatchRanges(source, needle) {
+  const ranges = [];
+  const re = new RegExp(escapeRegExp(needle), "gi");
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    ranges.push([match.index, match.index + match[0].length]);
+    re.lastIndex = match.index + 1;
+  }
+  return ranges;
+}
+function highlightSegments(text, terms) {
+  const source = String(text ?? "");
+  if (!source) return [];
+  const needles = [];
+  const seen = /* @__PURE__ */ new Set();
+  const rawTerms = terms || [];
+  for (let i = 0; i < rawTerms.length; i += 1) {
+    const raw = rawTerms[i];
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    needles.push({ raw, term: i });
+  }
+  if (needles.length === 0) return [{ text: source, match: false }];
+  const ranges = [];
+  for (const { raw, term } of needles) {
+    let termRanges = findAllMatchRanges(source, raw);
+    if (termRanges.length === 0) {
+      const cleaned = cleanDisplayText(raw);
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
+        termRanges = findAllMatchRanges(source, cleaned);
+      }
+    }
+    for (const [start, end] of termRanges) {
+      ranges.push([start, end, term]);
+    }
+  }
+  if (ranges.length === 0) return [{ text: source, match: false }];
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
+  const chosen = [];
+  let lastEnd = -1;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const curr = ranges[i];
+    if (curr[0] < lastEnd) continue;
+    chosen.push(curr);
+    lastEnd = curr[1];
+  }
+  const segments = [];
+  let cursor = 0;
+  for (const [start, end, term] of chosen) {
+    if (start > cursor) {
+      segments.push({ text: source.slice(cursor, start), match: false });
+    }
+    segments.push({ text: source.slice(start, end), match: true, term });
+    cursor = end;
+  }
+  if (cursor < source.length) {
+    segments.push({ text: source.slice(cursor), match: false });
+  }
+  return segments;
+}
+var MAX_PREVIEW_RANGES_PER_TERM = 400;
+function findTextMatches(texts, terms, maxPerTerm = MAX_PREVIEW_RANGES_PER_TERM) {
+  if (!Array.isArray(texts) || texts.length === 0) return [];
+  const rawTerms = terms || [];
+  const needles = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < rawTerms.length; i += 1) {
+    const raw = rawTerms[i];
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cleaned = cleanDisplayText(raw);
+    const fallback = cleaned.length > 0 && cleaned.toLowerCase() !== key ? cleaned : null;
+    needles.push({ raw, fallback, term: i });
+  }
+  if (needles.length === 0) return [];
+  const counts = /* @__PURE__ */ new Map();
+  const out = [];
+  for (let nodeIdx = 0; nodeIdx < texts.length; nodeIdx += 1) {
+    const source = String(texts[nodeIdx] ?? "");
+    if (!source) continue;
+    const nodeRanges = [];
+    for (let t = 0; t < needles.length; t += 1) {
+      const { raw, fallback, term } = needles[t];
+      if ((counts.get(term) || 0) >= maxPerTerm) continue;
+      let termRanges = findAllMatchRanges(source, raw);
+      if (termRanges.length === 0 && fallback) {
+        termRanges = findAllMatchRanges(source, fallback);
+      }
+      for (let r = 0; r < termRanges.length; r += 1) {
+        nodeRanges.push([termRanges[r][0], termRanges[r][1], term]);
+      }
+    }
+    if (nodeRanges.length === 0) continue;
+    nodeRanges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
+    let lastEnd = -1;
+    for (let r = 0; r < nodeRanges.length; r += 1) {
+      const [start, end, term] = nodeRanges[r];
+      if (start < lastEnd) continue;
+      const used = counts.get(term) || 0;
+      if (used >= maxPerTerm) continue;
+      counts.set(term, used + 1);
+      out.push({ node: nodeIdx, start, end, term });
+      lastEnd = end;
+    }
+  }
+  return out;
+}
+var SNIPPET_SEP = " … ";
+var SNAP_LIMIT = 12;
+function stripEmphasis(text) {
+  return String(text ?? "").replace(/\*\*|__|\^\^|~~/g, "");
+}
+function normalizeLine(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+function findFirstMatch(text, needle) {
+  const re = new RegExp(escapeRegExp(needle), "i");
+  const match = re.exec(text);
+  if (match && match[0].length > 0) {
+    return { start: match.index, end: match.index + match[0].length };
+  }
+  return null;
+}
+function findFirstMatchRanges(text, terms) {
+  const seen = /* @__PURE__ */ new Set();
+  const matches = [];
+  for (const raw of terms || []) {
+    if (typeof raw !== "string" || raw.length === 0) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let found = findFirstMatch(text, raw);
+    if (!found) {
+      const cleaned = cleanDisplayText(raw);
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== key) {
+        found = findFirstMatch(text, cleaned);
+      }
+    }
+    if (found) matches.push(found);
+  }
+  matches.sort((a, b) => a.start - b.start || b.end - a.end);
+  return matches;
+}
+function snapWindowStart(flat, start, minStart) {
+  if (start <= 0) return 0;
+  if (flat[start] === " ") {
+    return start < minStart ? start + 1 : start;
+  }
+  if (flat[start - 1] === " ") return start;
+  let outS = null;
+  let outDist = Infinity;
+  const maxOut = Math.min(SNAP_LIMIT, start);
+  for (let d = 1; d <= maxOut; d += 1) {
+    const cand = start - d;
+    if (cand === 0 || flat[cand - 1] === " ") {
+      outS = cand;
+      outDist = d;
+      break;
+    }
+  }
+  let inS = null;
+  let inDist = Infinity;
+  const maxIn = Math.min(SNAP_LIMIT, Math.max(0, minStart - start - 1));
+  for (let d = 1; d <= maxIn; d += 1) {
+    const spaceIdx = start + d;
+    if (flat[spaceIdx] === " ") {
+      inS = spaceIdx + 1;
+      inDist = d;
+      break;
+    }
+  }
+  if (outS === null && inS === null) return start;
+  if (inS === null) return outS;
+  if (outS === null) return inS;
+  if (outDist < inDist) return outS;
+  if (inDist < outDist) return inS;
+  return outS === 0 ? outS : inS;
+}
+function snapWindowEnd(flat, end, maxEnd) {
+  if (end >= flat.length) return flat.length;
+  if (flat[end - 1] === " ") {
+    return end > maxEnd ? end - 1 : end;
+  }
+  if (flat[end] === " ") return end;
+  let outE = null;
+  let outDist = Infinity;
+  const maxOut = Math.min(SNAP_LIMIT, flat.length - end);
+  for (let d = 1; d <= maxOut; d += 1) {
+    const cand = end + d;
+    if (cand === flat.length || flat[cand] === " ") {
+      outE = cand;
+      outDist = d;
+      break;
+    }
+  }
+  let inE = null;
+  let inDist = Infinity;
+  const maxIn = Math.min(SNAP_LIMIT, Math.max(0, end - maxEnd - 1));
+  for (let d = 1; d <= maxIn; d += 1) {
+    const spaceIdx = end - d - 1;
+    if (flat[spaceIdx] === " ") {
+      inE = spaceIdx;
+      inDist = d;
+      break;
+    }
+  }
+  if (outE === null && inE === null) return end;
+  if (inE === null) return outE;
+  if (outE === null) return inE;
+  if (outDist < inDist) return outE;
+  if (inDist < outDist) return inE;
+  return outE === flat.length ? outE : inE;
+}
+function mergeWindowList(windows) {
+  const merged = [{ ...windows[0] }];
+  for (let i = 1; i < windows.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const curr = windows[i];
+    if (curr.start <= prev.end + SNIPPET_SEP.length) {
+      if (curr.start < prev.start) prev.start = curr.start;
+      if (curr.end > prev.end) prev.end = curr.end;
+      if (curr.minStart < prev.minStart) prev.minStart = curr.minStart;
+      if (curr.maxEnd > prev.maxEnd) prev.maxEnd = curr.maxEnd;
+    } else {
+      merged.push({ ...curr });
+    }
+  }
+  return merged;
+}
+function buildMergedWindows(flat, matches, pad, snap = true) {
+  const raw = matches.map((m) => ({
+    start: Math.max(0, m.start - pad),
+    end: Math.min(flat.length, m.end + pad),
+    minStart: m.start,
+    maxEnd: m.end
+  }));
+  let merged = mergeWindowList(raw);
+  if (snap) {
+    const snapped = merged.map((w) => ({
+      start: snapWindowStart(flat, w.start, w.minStart),
+      end: snapWindowEnd(flat, w.end, w.maxEnd),
+      minStart: w.minStart,
+      maxEnd: w.maxEnd
+    }));
+    merged = mergeWindowList(snapped);
+  } else {
+    if (merged[0].start === 1) merged[0].start = 0;
+    const last = merged[merged.length - 1];
+    if (last.end === flat.length - 1) last.end = flat.length;
+  }
+  return merged;
+}
+function clipToWordBoundary(text, maxChars) {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text.trimEnd();
+  const raw = text.slice(0, maxChars);
+  if (text[maxChars] === " " || raw[raw.length - 1] === " ") {
+    return raw.trimEnd();
+  }
+  const searchStart = Math.max(0, maxChars - SNAP_LIMIT);
+  const spaceIdx = raw.lastIndexOf(" ");
+  if (spaceIdx > 0 && spaceIdx >= searchStart) {
+    return raw.slice(0, spaceIdx).trimEnd();
+  }
+  return raw.trimEnd();
+}
+function renderMergedWindows(flat, windows) {
+  const parts = windows.map((w, i) => {
+    let s = w.start;
+    let e = w.end;
+    if (i > 0 || s > 0) {
+      while (s < w.minStart && flat[s] === " ") s += 1;
+    }
+    if (i < windows.length - 1 || e < flat.length) {
+      while (e > w.maxEnd && flat[e - 1] === " ") e -= 1;
+    }
+    return flat.slice(s, e);
+  });
+  const prefix = windows[0].start > 0 ? "…" : "";
+  const suffix = windows[windows.length - 1].end < flat.length ? "…" : "";
+  return `${prefix}${parts.join(SNIPPET_SEP)}${suffix}`;
+}
+function snippetWindow(text, terms, maxLen = 280) {
+  const flat = cleanDisplayText(text);
+  if (maxLen <= 0) return "";
+  if (flat.length <= maxLen) return flat;
+  if (maxLen === 1) return "…";
+  const matches = findFirstMatchRanges(flat, terms);
+  if (matches.length === 0) {
+    return `${clipToWordBoundary(flat, maxLen - 1)}…`;
+  }
+  const unsnappedZero = buildMergedWindows(flat, matches, 0, false);
+  const unsnappedZeroRendered = renderMergedWindows(flat, unsnappedZero);
+  if (unsnappedZeroRendered.length > maxLen) {
+    let out = unsnappedZero[0].start > 0 ? "…" : "";
+    for (let i = 0; i < unsnappedZero.length; i += 1) {
+      const w = unsnappedZero[i];
+      const sep = i === 0 ? "" : SNIPPET_SEP;
+      const part = flat.slice(w.start, w.end);
+      const needsTrail = i < unsnappedZero.length - 1 || w.end < flat.length;
+      const reserve = needsTrail ? 1 : 0;
+      if (out.length + sep.length + part.length + reserve <= maxLen) {
+        out += sep + part;
+      } else {
+        const remaining = maxLen - out.length - sep.length - 1;
+        if (remaining > 0) {
+          const clipped = clipToWordBoundary(part, remaining);
+          if (clipped.length > 0) {
+            out += sep + clipped;
+          }
+        }
+        if (!out.endsWith("…") && out.length < maxLen) out += "…";
+        return out.slice(0, maxLen);
+      }
+    }
+    if (unsnappedZero[unsnappedZero.length - 1].end < flat.length && out.length < maxLen) {
+      out += "…";
+    }
+    return out;
+  }
+  const snappedZero = buildMergedWindows(flat, matches, 0, true);
+  const snappedZeroRendered = renderMergedWindows(flat, snappedZero);
+  const useSnap = snappedZeroRendered.length <= maxLen;
+  let lo = 0;
+  let hi = maxLen;
+  let best = useSnap ? snappedZeroRendered : unsnappedZeroRendered;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    const candidate = renderMergedWindows(flat, buildMergedWindows(flat, matches, mid, useSnap));
+    if (candidate.length <= maxLen) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+function buildPath(id, parentOf, nodeById) {
+  const chain = [];
+  const seen = /* @__PURE__ */ new Set([id]);
+  let current = parentOf(id);
+  while (current !== void 0 && !seen.has(current)) {
+    seen.add(current);
+    const node = nodeById.get(current);
+    if (node && node.uid) {
+      chain.push({ uid: node.uid, text: node.text });
+    }
+    current = parentOf(current);
+  }
+  chain.reverse();
+  return chain;
+}
+function clipSegment(text, maxChars) {
+  const flat = normalizeLine(text);
+  if (flat.length <= maxChars) return flat;
+  if (maxChars <= 1) return "…";
+  return `${flat.slice(0, maxChars - 1).trimEnd()}…`;
+}
+function truncatePath(path, maxChars = 76) {
+  if (!path || path.length === 0) return "";
+  const sep = " › ";
+  const rawParts = path.map((item) => normalizeLine(stripEmphasis(typeof item === "string" ? item : item?.text)));
+  if (rawParts.length === 1) {
+    return clipSegment(rawParts[0], maxChars);
+  }
+  const full = rawParts.join(sep);
+  if (full.length <= maxChars && rawParts.length <= 4) {
+    return full;
+  }
+  const first = rawParts[0];
+  const last = rawParts[rawParts.length - 1];
+  if (rawParts.length > 2) {
+    const middleTemplate = `${first}${sep}…${sep}${last}`;
+    if (middleTemplate.length <= maxChars) return middleTemplate;
+    const overhead = sep.length * 2 + 1;
+    const available2 = Math.max(4, maxChars - overhead);
+    const firstCap2 = Math.max(2, Math.floor(available2 * 0.45));
+    const lastCap2 = Math.max(2, available2 - firstCap2);
+    return `${clipSegment(first, firstCap2)}${sep}…${sep}${clipSegment(last, lastCap2)}`;
+  }
+  const available = Math.max(4, maxChars - sep.length);
+  const firstCap = Math.max(2, Math.floor(available * 0.45));
+  const lastCap = Math.max(2, available - firstCap);
+  return `${clipSegment(first, firstCap)}${sep}${clipSegment(last, lastCap)}`;
+}
+function mergeEvidence(rankedResult, terms, nodeById) {
+  const byHitId = /* @__PURE__ */ new Map();
+  const { marks, evidence, viaRef, qualities } = rankedResult;
+  for (let i = 0; i < terms.length; i += 1) {
+    const mark = marks[i];
+    if (mark === 0) continue;
+    const hitId = evidence[i];
+    const isRef = Boolean(viaRef?.[i]);
+    const existing = byHitId.get(hitId);
+    const quality = qualities ? qualities[i] : void 0;
+    if (existing) {
+      existing.terms.push(terms[i]);
+      if (mark < existing.mark) existing.mark = mark;
+      if (isRef) existing.viaRef = true;
+      if (quality !== void 0 && !(existing.quality >= quality)) existing.quality = quality;
+    } else {
+      const node = nodeById.get(hitId);
+      if (!node || !node.uid) continue;
+      byHitId.set(hitId, {
+        uid: node.uid,
+        text: node.text,
+        mark,
+        terms: [terms[i]],
+        viaRef: isRef,
+        quality,
+        firstIndex: i
+      });
+    }
+  }
+  const merged = [...byHitId.values()];
+  merged.sort((a, b) => a.mark - b.mark || a.firstIndex - b.firstIndex);
+  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef, quality }) => ({
+    uid,
+    text,
+    mark,
+    terms: matchedTerms,
+    viaRef: isRef,
+    ...quality === void 0 ? {} : { quality }
+  }));
+}
+
+// src/reveal.js
+var REVEAL_WAIT_MS = 1500;
+var FLASH_MS = 3e3;
+var FLASH_HOST_CLASS = "strata-flash-host";
+var FLASH_PREFIX = "strata-flash-";
+var SKIP_CLASSES = ["rm-reference-main", "rm-block-children"];
+function blockSelector(uid) {
+  const safe = String(uid).replace(/["\\]/g, "\\$&");
+  return `.rm-block[data-block-uid="${safe}"]`;
+}
+function textOf(node) {
+  return typeof node.data === "string" ? node.data : String(node.textContent ?? "");
+}
+function collectBlockText(root, out = []) {
+  if (!root) return out;
+  if (root.nodeType === 3) {
+    if (textOf(root).length > 0) out.push(root);
+    return out;
+  }
+  const kids = root.childNodes || root.children;
+  if (!kids) return out;
+  for (let i = 0; i < kids.length; i += 1) {
+    const kid = kids[i];
+    if (kid && kid.nodeType !== 3 && SKIP_CLASSES.some((name) => kid.classList?.contains?.(name))) continue;
+    collectBlockText(kid, out);
+  }
+  return out;
+}
+function scrollableParent(el, win) {
+  let node = el.parentElement || el.parent || null;
+  while (node) {
+    let overflowY = "";
+    try {
+      overflowY = win?.getComputedStyle?.(node)?.overflowY ?? "";
+    } catch {
+      overflowY = "";
+    }
+    if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight) return node;
+    node = node.parentElement || node.parent || null;
+  }
+  return null;
+}
+function scrollToThird(el, doc, win) {
+  const container = scrollableParent(el, win);
+  if (container && typeof el.getBoundingClientRect === "function" && typeof container.getBoundingClientRect === "function") {
+    const elRect = el.getBoundingClientRect();
+    const boxRect = container.getBoundingClientRect();
+    const view = Number(container.clientHeight) || Number(boxRect.height) || 0;
+    container.scrollTop = Math.max(0, Math.round((Number(container.scrollTop) || 0) + elRect.top - boxRect.top - view / 3));
+    return;
+  }
+  el.scrollIntoView?.({ block: "center" });
+}
+function createRevealController({
+  doc = null,
+  win = null,
+  MutationObserverCtor = null,
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id)
+} = {}) {
+  let generation = 0;
+  let waitTimer = null;
+  let flashTimer = null;
+  let observer = null;
+  let host = null;
+  let setNames = [];
+  const resolveDoc = () => doc || globalThis.document || null;
+  const resolveWin = () => win || globalThis.window || null;
+  const registry = () => {
+    const w = resolveWin();
+    return (w?.CSS ?? globalThis.CSS)?.highlights ?? null;
+  };
+  const highlightCtor = () => {
+    const ctor = resolveWin()?.Highlight ?? globalThis.Highlight;
+    return typeof ctor === "function" ? ctor : null;
+  };
+  function stopWaiting() {
+    if (waitTimer !== null) {
+      clearTimer(waitTimer);
+      waitTimer = null;
+    }
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+  }
+  function clearFlash() {
+    if (flashTimer !== null) {
+      clearTimer(flashTimer);
+      flashTimer = null;
+    }
+    if (host) {
+      host.classList?.remove?.(FLASH_HOST_CLASS);
+      host = null;
+    }
+    const highlights = registry();
+    if (highlights && typeof highlights.delete === "function") {
+      for (const name of setNames) highlights.delete(name);
+      if (typeof highlights.keys === "function") {
+        for (const name of [...highlights.keys()]) {
+          if (typeof name === "string" && name.startsWith(FLASH_PREFIX)) highlights.delete(name);
+        }
+      }
+    }
+    setNames = [];
+  }
+  function clear() {
+    generation += 1;
+    stopWaiting();
+    clearFlash();
+  }
+  function flash(article, plan, firstEl) {
+    const ownerDoc = resolveDoc();
+    const highlights = registry();
+    const Ctor = highlightCtor();
+    if (!ownerDoc || !highlights || !Ctor || typeof ownerDoc.createRange !== "function") return;
+    scrollToThird(firstEl, ownerDoc, resolveWin());
+    const nodes = [];
+    const seenUids = /* @__PURE__ */ new Set();
+    for (const uid of plan.evidenceUids) {
+      if (seenUids.has(uid)) continue;
+      seenUids.add(uid);
+      const blockEl = article.querySelector(blockSelector(uid));
+      if (blockEl) collectBlockText(blockEl, nodes);
+    }
+    const matches = findTextMatches(nodes.map(textOf), plan.terms);
+    const rangesByColor = /* @__PURE__ */ new Map();
+    for (const match of matches) {
+      const textNode = nodes[match.node];
+      if (!textNode) continue;
+      try {
+        const range = ownerDoc.createRange();
+        range.setStart(textNode, match.start);
+        range.setEnd(textNode, match.end);
+        const color = match.term % 8;
+        if (!rangesByColor.has(color)) rangesByColor.set(color, []);
+        rangesByColor.get(color).push(range);
+      } catch {
+      }
+    }
+    if (rangesByColor.size === 0) return;
+    host = article;
+    host.classList?.add?.(FLASH_HOST_CLASS);
+    for (const [color, ranges] of rangesByColor) {
+      const name = `${FLASH_PREFIX}t${color}`;
+      highlights.set(name, new Ctor(...ranges));
+      setNames.push(name);
+    }
+    const myGen = generation;
+    flashTimer = setTimer(() => {
+      flashTimer = null;
+      if (myGen === generation) clearFlash();
+    }, FLASH_MS);
+  }
+  function start(plan) {
+    clear();
+    const ownerDoc = resolveDoc();
+    const highlights = registry();
+    if (!ownerDoc || !highlights || !highlightCtor()) return;
+    const uids = (plan?.evidenceUids || []).filter((uid) => typeof uid === "string" && uid.length > 0);
+    const terms = (plan?.terms || []).filter((term) => typeof term === "string");
+    if (uids.length === 0 || terms.length === 0) return;
+    const normalized = { resultUid: plan.resultUid, evidenceUids: uids, terms };
+    const myGen = generation;
+    const attempt = () => {
+      if (myGen !== generation) return true;
+      const article = ownerDoc.querySelector(".roam-article");
+      const firstEl = article?.querySelector(blockSelector(uids[0]));
+      if (!article || !firstEl) return false;
+      stopWaiting();
+      flash(article, normalized, firstEl);
+      return true;
+    };
+    if (attempt()) return;
+    const Observer = MutationObserverCtor || resolveWin()?.MutationObserver || globalThis.MutationObserver;
+    if (typeof Observer === "function") {
+      const target = ownerDoc.querySelector(".roam-article") || ownerDoc.body;
+      if (target) {
+        observer = new Observer(() => {
+          attempt();
+        });
+        observer.observe(target, { childList: true, subtree: true });
+      }
+    }
+    waitTimer = setTimer(() => {
+      waitTimer = null;
+      if (myGen === generation) stopWaiting();
+    }, REVEAL_WAIT_MS);
+  }
+  return {
+    start,
+    clear,
+    get active() {
+      return waitTimer !== null || flashTimer !== null;
+    }
+  };
+}
+
 // src/roam-data.js
 var EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
 var REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
@@ -350,6 +1049,7 @@ var REF_BLOCKS_QUERY = "[:find ?b ?t :in $ ?p :where [?b :block/refs ?p] [(get-e
 var UIDS_TO_IDS_QUERY = "[:find ?u ?e :in $ [?u ...] :where [?e :block/uid ?u]]";
 var ALL_BLOCK_STRINGS_QUERY = "[:find ?b ?s :where [?b :block/string ?s]]";
 var PAGE_TIME_PATTERN = "[:db/id :edit/time :create/time]";
+var UID_PATTERN = "[:db/id :block/uid]";
 var OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 var CODE_BLOCKS_PATTERN = "^\\s*```";
 var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
@@ -532,6 +1232,21 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
           open: raw[":block/open"],
           isPage: typeof raw[":node/title"] === "string"
         });
+      }
+      return map;
+    },
+    // Map of node id to uid for the given ids (saved-search refresh pulls nothing else).
+    async pullUids(ids) {
+      const map = /* @__PURE__ */ new Map();
+      const unique = [...new Set(ids || [])];
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(UID_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        const uid = raw?.[":block/uid"];
+        if (typeof uid !== "string" || uid.length === 0) continue;
+        map.set(raw[":db/id"] ?? unique[i], uid);
       }
       return map;
     },
@@ -1235,448 +1950,6 @@ function bestTitleSuggestion(typed, titles) {
   return best;
 }
 
-// src/view.js
-function escapeRegExp(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-function cleanDisplayText(text) {
-  return normalizeLine(stripEmphasis(text));
-}
-function findAllMatchRanges(source, needle) {
-  const ranges = [];
-  const re = new RegExp(escapeRegExp(needle), "gi");
-  let match;
-  while ((match = re.exec(source)) !== null) {
-    if (match[0].length === 0) {
-      re.lastIndex += 1;
-      continue;
-    }
-    ranges.push([match.index, match.index + match[0].length]);
-    re.lastIndex = match.index + 1;
-  }
-  return ranges;
-}
-function highlightSegments(text, terms) {
-  const source = String(text ?? "");
-  if (!source) return [];
-  const needles = [];
-  const seen = /* @__PURE__ */ new Set();
-  const rawTerms = terms || [];
-  for (let i = 0; i < rawTerms.length; i += 1) {
-    const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    needles.push({ raw, term: i });
-  }
-  if (needles.length === 0) return [{ text: source, match: false }];
-  const ranges = [];
-  for (const { raw, term } of needles) {
-    let termRanges = findAllMatchRanges(source, raw);
-    if (termRanges.length === 0) {
-      const cleaned = cleanDisplayText(raw);
-      if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
-        termRanges = findAllMatchRanges(source, cleaned);
-      }
-    }
-    for (const [start, end] of termRanges) {
-      ranges.push([start, end, term]);
-    }
-  }
-  if (ranges.length === 0) return [{ text: source, match: false }];
-  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
-  const chosen = [];
-  let lastEnd = -1;
-  for (let i = 0; i < ranges.length; i += 1) {
-    const curr = ranges[i];
-    if (curr[0] < lastEnd) continue;
-    chosen.push(curr);
-    lastEnd = curr[1];
-  }
-  const segments = [];
-  let cursor = 0;
-  for (const [start, end, term] of chosen) {
-    if (start > cursor) {
-      segments.push({ text: source.slice(cursor, start), match: false });
-    }
-    segments.push({ text: source.slice(start, end), match: true, term });
-    cursor = end;
-  }
-  if (cursor < source.length) {
-    segments.push({ text: source.slice(cursor), match: false });
-  }
-  return segments;
-}
-var MAX_PREVIEW_RANGES_PER_TERM = 400;
-function findTextMatches(texts, terms, maxPerTerm = MAX_PREVIEW_RANGES_PER_TERM) {
-  if (!Array.isArray(texts) || texts.length === 0) return [];
-  const rawTerms = terms || [];
-  const needles = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (let i = 0; i < rawTerms.length; i += 1) {
-    const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const cleaned = cleanDisplayText(raw);
-    const fallback = cleaned.length > 0 && cleaned.toLowerCase() !== key ? cleaned : null;
-    needles.push({ raw, fallback, term: i });
-  }
-  if (needles.length === 0) return [];
-  const counts = /* @__PURE__ */ new Map();
-  const out = [];
-  for (let nodeIdx = 0; nodeIdx < texts.length; nodeIdx += 1) {
-    const source = String(texts[nodeIdx] ?? "");
-    if (!source) continue;
-    const nodeRanges = [];
-    for (let t = 0; t < needles.length; t += 1) {
-      const { raw, fallback, term } = needles[t];
-      if ((counts.get(term) || 0) >= maxPerTerm) continue;
-      let termRanges = findAllMatchRanges(source, raw);
-      if (termRanges.length === 0 && fallback) {
-        termRanges = findAllMatchRanges(source, fallback);
-      }
-      for (let r = 0; r < termRanges.length; r += 1) {
-        nodeRanges.push([termRanges[r][0], termRanges[r][1], term]);
-      }
-    }
-    if (nodeRanges.length === 0) continue;
-    nodeRanges.sort((a, b) => a[0] - b[0] || b[1] - a[1] || a[2] - b[2]);
-    let lastEnd = -1;
-    for (let r = 0; r < nodeRanges.length; r += 1) {
-      const [start, end, term] = nodeRanges[r];
-      if (start < lastEnd) continue;
-      const used = counts.get(term) || 0;
-      if (used >= maxPerTerm) continue;
-      counts.set(term, used + 1);
-      out.push({ node: nodeIdx, start, end, term });
-      lastEnd = end;
-    }
-  }
-  return out;
-}
-var SNIPPET_SEP = " … ";
-var SNAP_LIMIT = 12;
-function stripEmphasis(text) {
-  return String(text ?? "").replace(/\*\*|__|\^\^|~~/g, "");
-}
-function normalizeLine(text) {
-  return String(text ?? "").replace(/\s+/g, " ").trim();
-}
-function findFirstMatch(text, needle) {
-  const re = new RegExp(escapeRegExp(needle), "i");
-  const match = re.exec(text);
-  if (match && match[0].length > 0) {
-    return { start: match.index, end: match.index + match[0].length };
-  }
-  return null;
-}
-function findFirstMatchRanges(text, terms) {
-  const seen = /* @__PURE__ */ new Set();
-  const matches = [];
-  for (const raw of terms || []) {
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    let found = findFirstMatch(text, raw);
-    if (!found) {
-      const cleaned = cleanDisplayText(raw);
-      if (cleaned.length > 0 && cleaned.toLowerCase() !== key) {
-        found = findFirstMatch(text, cleaned);
-      }
-    }
-    if (found) matches.push(found);
-  }
-  matches.sort((a, b) => a.start - b.start || b.end - a.end);
-  return matches;
-}
-function snapWindowStart(flat, start, minStart) {
-  if (start <= 0) return 0;
-  if (flat[start] === " ") {
-    return start < minStart ? start + 1 : start;
-  }
-  if (flat[start - 1] === " ") return start;
-  let outS = null;
-  let outDist = Infinity;
-  const maxOut = Math.min(SNAP_LIMIT, start);
-  for (let d = 1; d <= maxOut; d += 1) {
-    const cand = start - d;
-    if (cand === 0 || flat[cand - 1] === " ") {
-      outS = cand;
-      outDist = d;
-      break;
-    }
-  }
-  let inS = null;
-  let inDist = Infinity;
-  const maxIn = Math.min(SNAP_LIMIT, Math.max(0, minStart - start - 1));
-  for (let d = 1; d <= maxIn; d += 1) {
-    const spaceIdx = start + d;
-    if (flat[spaceIdx] === " ") {
-      inS = spaceIdx + 1;
-      inDist = d;
-      break;
-    }
-  }
-  if (outS === null && inS === null) return start;
-  if (inS === null) return outS;
-  if (outS === null) return inS;
-  if (outDist < inDist) return outS;
-  if (inDist < outDist) return inS;
-  return outS === 0 ? outS : inS;
-}
-function snapWindowEnd(flat, end, maxEnd) {
-  if (end >= flat.length) return flat.length;
-  if (flat[end - 1] === " ") {
-    return end > maxEnd ? end - 1 : end;
-  }
-  if (flat[end] === " ") return end;
-  let outE = null;
-  let outDist = Infinity;
-  const maxOut = Math.min(SNAP_LIMIT, flat.length - end);
-  for (let d = 1; d <= maxOut; d += 1) {
-    const cand = end + d;
-    if (cand === flat.length || flat[cand] === " ") {
-      outE = cand;
-      outDist = d;
-      break;
-    }
-  }
-  let inE = null;
-  let inDist = Infinity;
-  const maxIn = Math.min(SNAP_LIMIT, Math.max(0, end - maxEnd - 1));
-  for (let d = 1; d <= maxIn; d += 1) {
-    const spaceIdx = end - d - 1;
-    if (flat[spaceIdx] === " ") {
-      inE = spaceIdx;
-      inDist = d;
-      break;
-    }
-  }
-  if (outE === null && inE === null) return end;
-  if (inE === null) return outE;
-  if (outE === null) return inE;
-  if (outDist < inDist) return outE;
-  if (inDist < outDist) return inE;
-  return outE === flat.length ? outE : inE;
-}
-function mergeWindowList(windows) {
-  const merged = [{ ...windows[0] }];
-  for (let i = 1; i < windows.length; i += 1) {
-    const prev = merged[merged.length - 1];
-    const curr = windows[i];
-    if (curr.start <= prev.end + SNIPPET_SEP.length) {
-      if (curr.start < prev.start) prev.start = curr.start;
-      if (curr.end > prev.end) prev.end = curr.end;
-      if (curr.minStart < prev.minStart) prev.minStart = curr.minStart;
-      if (curr.maxEnd > prev.maxEnd) prev.maxEnd = curr.maxEnd;
-    } else {
-      merged.push({ ...curr });
-    }
-  }
-  return merged;
-}
-function buildMergedWindows(flat, matches, pad, snap = true) {
-  const raw = matches.map((m) => ({
-    start: Math.max(0, m.start - pad),
-    end: Math.min(flat.length, m.end + pad),
-    minStart: m.start,
-    maxEnd: m.end
-  }));
-  let merged = mergeWindowList(raw);
-  if (snap) {
-    const snapped = merged.map((w) => ({
-      start: snapWindowStart(flat, w.start, w.minStart),
-      end: snapWindowEnd(flat, w.end, w.maxEnd),
-      minStart: w.minStart,
-      maxEnd: w.maxEnd
-    }));
-    merged = mergeWindowList(snapped);
-  } else {
-    if (merged[0].start === 1) merged[0].start = 0;
-    const last = merged[merged.length - 1];
-    if (last.end === flat.length - 1) last.end = flat.length;
-  }
-  return merged;
-}
-function clipToWordBoundary(text, maxChars) {
-  if (maxChars <= 0) return "";
-  if (text.length <= maxChars) return text.trimEnd();
-  const raw = text.slice(0, maxChars);
-  if (text[maxChars] === " " || raw[raw.length - 1] === " ") {
-    return raw.trimEnd();
-  }
-  const searchStart = Math.max(0, maxChars - SNAP_LIMIT);
-  const spaceIdx = raw.lastIndexOf(" ");
-  if (spaceIdx > 0 && spaceIdx >= searchStart) {
-    return raw.slice(0, spaceIdx).trimEnd();
-  }
-  return raw.trimEnd();
-}
-function renderMergedWindows(flat, windows) {
-  const parts = windows.map((w, i) => {
-    let s = w.start;
-    let e = w.end;
-    if (i > 0 || s > 0) {
-      while (s < w.minStart && flat[s] === " ") s += 1;
-    }
-    if (i < windows.length - 1 || e < flat.length) {
-      while (e > w.maxEnd && flat[e - 1] === " ") e -= 1;
-    }
-    return flat.slice(s, e);
-  });
-  const prefix = windows[0].start > 0 ? "…" : "";
-  const suffix = windows[windows.length - 1].end < flat.length ? "…" : "";
-  return `${prefix}${parts.join(SNIPPET_SEP)}${suffix}`;
-}
-function snippetWindow(text, terms, maxLen = 280) {
-  const flat = cleanDisplayText(text);
-  if (maxLen <= 0) return "";
-  if (flat.length <= maxLen) return flat;
-  if (maxLen === 1) return "…";
-  const matches = findFirstMatchRanges(flat, terms);
-  if (matches.length === 0) {
-    return `${clipToWordBoundary(flat, maxLen - 1)}…`;
-  }
-  const unsnappedZero = buildMergedWindows(flat, matches, 0, false);
-  const unsnappedZeroRendered = renderMergedWindows(flat, unsnappedZero);
-  if (unsnappedZeroRendered.length > maxLen) {
-    let out = unsnappedZero[0].start > 0 ? "…" : "";
-    for (let i = 0; i < unsnappedZero.length; i += 1) {
-      const w = unsnappedZero[i];
-      const sep = i === 0 ? "" : SNIPPET_SEP;
-      const part = flat.slice(w.start, w.end);
-      const needsTrail = i < unsnappedZero.length - 1 || w.end < flat.length;
-      const reserve = needsTrail ? 1 : 0;
-      if (out.length + sep.length + part.length + reserve <= maxLen) {
-        out += sep + part;
-      } else {
-        const remaining = maxLen - out.length - sep.length - 1;
-        if (remaining > 0) {
-          const clipped = clipToWordBoundary(part, remaining);
-          if (clipped.length > 0) {
-            out += sep + clipped;
-          }
-        }
-        if (!out.endsWith("…") && out.length < maxLen) out += "…";
-        return out.slice(0, maxLen);
-      }
-    }
-    if (unsnappedZero[unsnappedZero.length - 1].end < flat.length && out.length < maxLen) {
-      out += "…";
-    }
-    return out;
-  }
-  const snappedZero = buildMergedWindows(flat, matches, 0, true);
-  const snappedZeroRendered = renderMergedWindows(flat, snappedZero);
-  const useSnap = snappedZeroRendered.length <= maxLen;
-  let lo = 0;
-  let hi = maxLen;
-  let best = useSnap ? snappedZeroRendered : unsnappedZeroRendered;
-  while (lo <= hi) {
-    const mid = lo + hi >> 1;
-    const candidate = renderMergedWindows(flat, buildMergedWindows(flat, matches, mid, useSnap));
-    if (candidate.length <= maxLen) {
-      best = candidate;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return best;
-}
-function buildPath(id, parentOf, nodeById) {
-  const chain = [];
-  const seen = /* @__PURE__ */ new Set([id]);
-  let current = parentOf(id);
-  while (current !== void 0 && !seen.has(current)) {
-    seen.add(current);
-    const node = nodeById.get(current);
-    if (node && node.uid) {
-      chain.push({ uid: node.uid, text: node.text });
-    }
-    current = parentOf(current);
-  }
-  chain.reverse();
-  return chain;
-}
-function clipSegment(text, maxChars) {
-  const flat = normalizeLine(text);
-  if (flat.length <= maxChars) return flat;
-  if (maxChars <= 1) return "…";
-  return `${flat.slice(0, maxChars - 1).trimEnd()}…`;
-}
-function truncatePath(path, maxChars = 76) {
-  if (!path || path.length === 0) return "";
-  const sep = " › ";
-  const rawParts = path.map((item) => normalizeLine(stripEmphasis(typeof item === "string" ? item : item?.text)));
-  if (rawParts.length === 1) {
-    return clipSegment(rawParts[0], maxChars);
-  }
-  const full = rawParts.join(sep);
-  if (full.length <= maxChars && rawParts.length <= 4) {
-    return full;
-  }
-  const first = rawParts[0];
-  const last = rawParts[rawParts.length - 1];
-  if (rawParts.length > 2) {
-    const middleTemplate = `${first}${sep}…${sep}${last}`;
-    if (middleTemplate.length <= maxChars) return middleTemplate;
-    const overhead = sep.length * 2 + 1;
-    const available2 = Math.max(4, maxChars - overhead);
-    const firstCap2 = Math.max(2, Math.floor(available2 * 0.45));
-    const lastCap2 = Math.max(2, available2 - firstCap2);
-    return `${clipSegment(first, firstCap2)}${sep}…${sep}${clipSegment(last, lastCap2)}`;
-  }
-  const available = Math.max(4, maxChars - sep.length);
-  const firstCap = Math.max(2, Math.floor(available * 0.45));
-  const lastCap = Math.max(2, available - firstCap);
-  return `${clipSegment(first, firstCap)}${sep}${clipSegment(last, lastCap)}`;
-}
-function mergeEvidence(rankedResult, terms, nodeById) {
-  const byHitId = /* @__PURE__ */ new Map();
-  const { marks, evidence, viaRef, qualities } = rankedResult;
-  for (let i = 0; i < terms.length; i += 1) {
-    const mark = marks[i];
-    if (mark === 0) continue;
-    const hitId = evidence[i];
-    const isRef = Boolean(viaRef?.[i]);
-    const existing = byHitId.get(hitId);
-    const quality = qualities ? qualities[i] : void 0;
-    if (existing) {
-      existing.terms.push(terms[i]);
-      if (mark < existing.mark) existing.mark = mark;
-      if (isRef) existing.viaRef = true;
-      if (quality !== void 0 && !(existing.quality >= quality)) existing.quality = quality;
-    } else {
-      const node = nodeById.get(hitId);
-      if (!node || !node.uid) continue;
-      byHitId.set(hitId, {
-        uid: node.uid,
-        text: node.text,
-        mark,
-        terms: [terms[i]],
-        viaRef: isRef,
-        quality,
-        firstIndex: i
-      });
-    }
-  }
-  const merged = [...byHitId.values()];
-  merged.sort((a, b) => a.mark - b.mark || a.firstIndex - b.firstIndex);
-  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef, quality }) => ({
-    uid,
-    text,
-    mark,
-    terms: matchedTerms,
-    viaRef: isRef,
-    ...quality === void 0 ? {} : { quality }
-  }));
-}
-
 // src/search.js
 var DEFAULT_INDEX_TTL_MS = 6e4;
 var DEFAULT_TERM_TTL_MS = 3e4;
@@ -2172,6 +2445,58 @@ function createSearchSession({
       if (typeof adapter.uidsToIds !== "function") return Promise.resolve(/* @__PURE__ */ new Map());
       return adapter.uidsToIds(uids);
     },
+    // Collapsed ancestors that hide the findings of a result: real parents from each
+    // non-reference evidence block up to the result. Needs the index of the last search.
+    async revealPlan(resultUid, evidence = [], { isCancelled = () => false } = {}) {
+      const plan = { ancestors: [], toExpand: [] };
+      const index = indexCache;
+      if (!index || typeof adapter.uidsToIds !== "function" || typeof adapter.pullOpenState !== "function") {
+        return plan;
+      }
+      const real = (evidence || []).filter((item) => item && item.uid && !item.viaRef);
+      if (!resultUid || real.length === 0) return plan;
+      const found = await adapter.uidsToIds([resultUid, ...real.map((item) => item.uid)]);
+      if (isCancelled()) return plan;
+      const resultId = found.get(resultUid);
+      if (resultId === void 0) return plan;
+      const ancestorIds = /* @__PURE__ */ new Set();
+      for (const item of real) {
+        const start = found.get(item.uid);
+        if (start === void 0 || start === resultId) continue;
+        const chain = [];
+        const seen = /* @__PURE__ */ new Set([start]);
+        let current = index.parents.get(start);
+        let reached = false;
+        while (current !== void 0 && !seen.has(current)) {
+          chain.push(current);
+          if (current === resultId) {
+            reached = true;
+            break;
+          }
+          seen.add(current);
+          current = index.parents.get(current);
+        }
+        if (reached) for (const id of chain) ancestorIds.add(id);
+      }
+      if (ancestorIds.size === 0) return plan;
+      const states = await adapter.pullOpenState([...ancestorIds]);
+      if (isCancelled()) return plan;
+      for (const id of ancestorIds) {
+        const state = states.get(id);
+        if (!state || !state.uid || state.isPage) continue;
+        plan.ancestors.push(state.uid);
+        if (state.open === false) plan.toExpand.push(state.uid);
+      }
+      return plan;
+    },
+    async expandBlocks(uids) {
+      if (typeof adapter.expandBlock !== "function") return 0;
+      let expanded = 0;
+      for (const uid of uids || []) {
+        if (await adapter.expandBlock(uid)) expanded += 1;
+      }
+      return expanded;
+    },
     async search(queryText, options = {}) {
       const {
         maxLevels = 4,
@@ -2181,6 +2506,7 @@ function createSearchSession({
         standalone = false,
         hiddenBranches = [],
         frecency = true,
+        uidsOnly = false,
         order = DEFAULT_ORDER,
         isCancelled: externalCancelled = null
       } = options;
@@ -2406,8 +2732,18 @@ function createSearchSession({
           }
           return { cancelled: false, results: collected };
         }
-        const firstBatch = await pullBatch(limit);
-        if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        let firstBatch = { cancelled: false, results: [] };
+        let topUids = null;
+        if (uidsOnly) {
+          const topIds = activeResults.slice(0, limit).map((item) => item.id);
+          const uidById = typeof adapter.pullUids === "function" ? await adapter.pullUids(topIds) : /* @__PURE__ */ new Map();
+          if (isCancelled()) return { cancelled: true };
+          topUids = topIds.map((id) => uidById.get(id)).filter((uid) => typeof uid === "string" && uid.length > 0);
+          dropped += topIds.length - topUids.length;
+        } else {
+          firstBatch = await pullBatch(limit);
+          if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        }
         const loadMore = async (count = pageSize) => {
           if (isCancelled()) {
             return { cancelled: true, results: [], hasMore: false, total: activeRawTotal - dropped };
@@ -2465,7 +2801,8 @@ function createSearchSession({
           hidden: hiddenUsed,
           terms: needles,
           results: firstBatch.results,
-          hasMore: cursor < activeResults.length,
+          ...topUids ? { topUids } : {},
+          hasMore: !uidsOnly && cursor < activeResults.length,
           loadMore
         };
       } finally {
@@ -2529,6 +2866,7 @@ function createSearchSession({
 // src/preview.js
 var PREVIEW_DELAY_MS = 150;
 var MAX_EXTRA_MOUNTS = 2;
+var PREVIEW_HIGHLIGHT_NAME = /^strata-(?:t\d+|current)$/;
 function clearChildren(el) {
   if (!el) return;
   if (typeof el.replaceChildren === "function") {
@@ -2657,7 +2995,7 @@ function createPreviewController({
     }
     const toDelete = [];
     for (const name of highlights.keys()) {
-      if (typeof name === "string" && name.startsWith("strata-")) {
+      if (typeof name === "string" && PREVIEW_HIGHLIGHT_NAME.test(name)) {
         toDelete.push(name);
       }
     }
@@ -3057,12 +3395,168 @@ function createPreviewController({
   return { show, clear, nextFinding, prevFinding, destroy };
 }
 
+// src/saved.js
+var RECENT_MAX = 8;
+var PINNED_MAX = 10;
+var SEEN_MAX = 50;
+var SAVED_SETTING = "saved-searches";
+function recentKey(graphName) {
+  return `strata:recent:${graphName}`;
+}
+function finiteNumber(value, fallback) {
+  return Number.isFinite(value) ? value : fallback;
+}
+function cleanQuery(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function cleanUids(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const uid of value) {
+    if (typeof uid !== "string" || uid.length === 0 || seen.has(uid)) continue;
+    seen.add(uid);
+    out.push(uid);
+    if (out.length >= SEEN_MAX) break;
+  }
+  return out;
+}
+function loadRecent(storage, key) {
+  try {
+    const raw = storage?.getItem?.(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const item of parsed) {
+      const query = cleanQuery(item?.query);
+      if (!query || seen.has(query)) continue;
+      seen.add(query);
+      out.push({ query, total: finiteNumber(item.total, null), at: finiteNumber(item.at, 0) });
+      if (out.length >= RECENT_MAX) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function recordRecent(storage, key, { query, total, at }) {
+  const clean = cleanQuery(query);
+  const current = loadRecent(storage, key);
+  if (!clean) return current;
+  const next = [
+    { query: clean, total: finiteNumber(total, null), at: finiteNumber(at, 0) },
+    ...current.filter((item) => item.query !== clean)
+  ].slice(0, RECENT_MAX);
+  try {
+    storage?.setItem?.(key, JSON.stringify(next));
+  } catch {
+  }
+  return next;
+}
+function canPin(settings) {
+  return Boolean(settings) && settings.canSet !== false && typeof settings.set === "function";
+}
+function loadPinned(settings) {
+  let raw = null;
+  try {
+    raw = settings?.get?.(SAVED_SETTING);
+  } catch {
+    raw = null;
+  }
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    const query = cleanQuery(item?.query);
+    if (!query || seen.has(query)) continue;
+    seen.add(query);
+    out.push({
+      query,
+      pinnedAt: finiteNumber(item.pinnedAt, 0),
+      seenUids: cleanUids(item.seenUids),
+      total: finiteNumber(item.total, 0),
+      lastOpenedAt: finiteNumber(item.lastOpenedAt, 0)
+    });
+    if (out.length >= PINNED_MAX) break;
+  }
+  return out;
+}
+async function savePinned(settings, list) {
+  if (!canPin(settings)) return false;
+  try {
+    await settings.set(SAVED_SETTING, list);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function pinSearch(list, { query, uids, total, now }) {
+  const clean = cleanQuery(query);
+  if (!clean) return { list, status: "exists" };
+  if (list.some((item) => item.query === clean)) return { list, status: "exists" };
+  if (list.length >= PINNED_MAX) return { list, status: "full" };
+  const entry = {
+    query: clean,
+    pinnedAt: now,
+    seenUids: cleanUids(uids),
+    total: finiteNumber(total, 0),
+    lastOpenedAt: now
+  };
+  return { list: [...list, entry], status: "pinned" };
+}
+function unpinSearch(list, query) {
+  return list.filter((item) => item.query !== query);
+}
+function markPinnedOpened(list, query, { uids, total, now }) {
+  let changed = false;
+  const next = list.map((item) => {
+    if (item.query !== query) return item;
+    changed = true;
+    return { ...item, seenUids: cleanUids(uids), total: finiteNumber(total, item.total), lastOpenedAt: now };
+  });
+  return changed ? next : list;
+}
+function countNew(entry, uids) {
+  const seen = new Set(entry?.seenUids || []);
+  let count = 0;
+  for (const uid of (uids || []).slice(0, SEEN_MAX)) {
+    if (!seen.has(uid)) count += 1;
+  }
+  return count;
+}
+function buildSavedRows(pinned, recent) {
+  const rows = [];
+  for (const item of pinned) {
+    rows.push({
+      kind: "pinned",
+      query: item.query,
+      total: item.total,
+      newCount: null,
+      seenUids: item.seenUids
+    });
+  }
+  for (const item of recent) {
+    rows.push({ kind: "recent", query: item.query, total: item.total, newCount: null, seenUids: [] });
+  }
+  return rows;
+}
+function formatSavedMeta(row) {
+  const parts = [];
+  if (Number.isFinite(row.total)) parts.push(`${row.total} ${row.total === 1 ? "result" : "results"}`);
+  if (row.kind === "pinned" && Number.isFinite(row.newCount)) parts.push(`${row.newCount} new`);
+  return parts.join(" · ");
+}
+
 // src/ui.js
 var DEBOUNCE_MS = 200;
+var REFRESH_DELAY_MS = 450;
+var FLASH_STATUS_MS = 1500;
 var PAGE_JUMP = 8;
 var MAX_EVIDENCE_LINES = 3;
 var PLACEHOLDER = "Words in a block or in the blocks under it";
-var HINT_TEXT = '"exact phrase"  ·  -exclude  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match';
+var HINT_TEXT = '"phrase"  ·  -exclude  ·  [[page]]  ·  in:[[page]]  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match  ·  ⌥P pin';
 function isTransparent(color) {
   return !color || color === "transparent" || color === "rgba(0, 0, 0, 0)";
 }
@@ -3143,15 +3637,52 @@ function openTarget(roamApi, target, sidebar) {
     });
   }
 }
+function refToken(original, title) {
+  if (original.startsWith("#[[")) return `#[[${title}]]`;
+  if (original.startsWith("#")) return /[\s[\]]/.test(title) ? `#[[${title}]]` : `#${title}`;
+  return `[[${title}]]`;
+}
+function applySuggestions(text, items) {
+  const words = /* @__PURE__ */ new Map();
+  const refs = /* @__PURE__ */ new Map();
+  for (const item of items || []) {
+    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
+    (item.kind === "ref" ? refs : words).set(item.term, item.suggestion);
+  }
+  const edits = [];
+  for (const span of parseQuery(text).spans) {
+    if (span.excluded || span.ignored) continue;
+    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
+      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
+    } else if (span.kind === "ref" && refs.has(span.term)) {
+      edits.push({
+        start: span.start,
+        end: span.end,
+        value: refToken(text.slice(span.start, span.end), refs.get(span.term))
+      });
+    }
+  }
+  let out = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
+  }
+  return out;
+}
 function createSearchWindow({
   doc = globalThis.document,
   win = globalThis.window,
   roamApi,
   searchSession,
   getSettings,
-  onClose
+  onClose,
+  storage = null,
+  settingsApi = null,
+  graphName = "",
+  reveal = null
 }) {
   const settings = getSettings();
+  const recentStorageKey = recentKey(graphName);
+  const opensStorageKey = frecencyKey(graphName);
   const dialog = doc.createElement("dialog");
   dialog.className = "strata-root";
   dialog.setAttribute("aria-label", "Strata search");
@@ -3215,6 +3746,14 @@ function createSearchWindow({
   let moreRowEl = null;
   let selectedIndex = -1;
   let statusState = { kind: "hint", text: HINT_TEXT };
+  let mode = "results";
+  let savedRows = [];
+  let lastRendered = null;
+  let pendingPinnedOpen = null;
+  let suggestionItems = [];
+  let refreshTimer = null;
+  let refreshToken = 0;
+  let opening = false;
   function clearDebounce() {
     if (debounceTimer !== null) {
       globalThis.clearTimeout(debounceTimer);
@@ -3226,6 +3765,13 @@ function createSearchWindow({
       globalThis.clearTimeout(copyTimer);
       copyTimer = null;
     }
+  }
+  function cancelRefresh() {
+    if (refreshTimer !== null) {
+      globalThis.clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    refreshToken += 1;
   }
   function renderStatus() {
     statusEl.replaceChildren();
@@ -3241,19 +3787,39 @@ function createSearchWindow({
     }
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { include, exclude, ignored, total, closest } = statusState;
-    for (let i = 0; i < include.length; i += 1) {
+    const { legend, exclude, scopes, hidden, ignored, total, closest, suggestions } = statusState;
+    for (let i = 0; i < legend.length; i += 1) {
       if (i > 0) statusEl.append(doc.createTextNode(" "));
       const span = doc.createElement("span");
       span.className = `strata-mark strata-t${i % 8}`;
-      span.textContent = include[i];
+      span.textContent = legend[i];
       statusEl.append(span);
     }
-    const prefix = include.length > 0 ? " · " : "";
+    const prefix = legend.length > 0 ? " · " : "";
     const countText = closest ? `${prefix}0 results · ${total} close` : `${prefix}${total} ${total === 1 ? "result" : "results"}`;
     statusEl.append(doc.createTextNode(countText));
+    if (suggestions.length > 0) {
+      const missing = suggestions.map((item) => item.kind === "ref" ? `[[${item.term}]]` : `"${item.term}"`);
+      const wanted = suggestions.map((item) => item.kind === "ref" ? `[[${item.suggestion}]]` : item.suggestion);
+      statusEl.append(doc.createTextNode(` · no ${missing.join(", ")} · `));
+      const link = doc.createElement("span");
+      link.className = "strata-suggest";
+      link.setAttribute("title", "Tab or click to use");
+      link.textContent = `did you mean ${wanted.join(", ")}?`;
+      link.addEventListener("click", (event) => {
+        event.stopPropagation?.();
+        acceptSuggestions();
+      });
+      statusEl.append(link);
+    }
+    if (scopes.length > 0) {
+      statusEl.append(doc.createTextNode(` · in ${scopes.map((title) => `[[${title}]]`).join(" ")}`));
+    }
     if (exclude.length > 0) {
-      statusEl.append(doc.createTextNode(` · ${exclude.map((word) => `-${word}`).join(" ")}`));
+      statusEl.append(doc.createTextNode(` · ${exclude.join(" ")}`));
+    }
+    if (hidden.length > 0) {
+      statusEl.append(doc.createTextNode(` · hidden: ${hidden.join(", ")}`));
     }
     if (ignored.length > 0) {
       statusEl.append(doc.createTextNode(` · ignored: ${ignored.join(", ")}`));
@@ -3264,30 +3830,45 @@ function createSearchWindow({
     statusState = { kind: isHint ? "hint" : "text", text };
     renderStatus();
   }
-  function setQueryStatus({ include, exclude, ignored, total, closest }) {
+  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, closest }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
-      include: [...include],
+      legend: [...legend],
       exclude: [...exclude],
+      scopes: [...scopes],
+      hidden: [...hidden],
       ignored: [...ignored],
       total,
-      closest: Boolean(closest)
+      closest: Boolean(closest),
+      suggestions: []
     };
     renderStatus();
   }
-  function flashCopied() {
+  function flashMessage(text) {
     clearCopyTimer();
     statusEl.className = "strata-status";
     statusEl.replaceChildren();
-    statusEl.textContent = "Copied";
+    statusEl.textContent = text;
     copyTimer = globalThis.setTimeout(() => {
       copyTimer = null;
       if (!closed) renderStatus();
-    }, 1500);
+    }, FLASH_STATUS_MS);
+  }
+  function noteOpen(uid) {
+    if (!storage || typeof uid !== "string" || uid.length === 0) return;
+    saveFrecency(storage, opensStorageKey, recordOpen(loadFrecency(storage, opensStorageKey), uid, Date.now()));
+  }
+  function noteRecent() {
+    if (!storage || !lastRendered) return;
+    recordRecent(storage, recentStorageKey, {
+      query: lastRendered.text,
+      total: lastRendered.total,
+      at: Date.now()
+    });
   }
   function totalSelectableRows() {
-    return results.length + (hasMore ? 1 : 0);
+    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0);
   }
   function updateSelection(nextIndex, { scroll = false } = {}) {
     const count = totalSelectableRows();
@@ -3298,6 +3879,7 @@ function createSearchWindow({
     }
     const clamped = Math.max(0, Math.min(count - 1, nextIndex));
     if (clamped === selectedIndex) return;
+    cancelRefresh();
     if (selectedIndex >= 0) {
       const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
       if (prevEl) {
@@ -3319,6 +3901,44 @@ function createSearchWindow({
     } else {
       preview?.clear();
     }
+  }
+  function revealEnabled() {
+    return Boolean(reveal) && getSettings().reveal !== false;
+  }
+  function evidenceUidsOf(result) {
+    const uids = (result.evidence || []).filter((ev) => ev?.uid).map((ev) => ev.uid);
+    if (!result.isPage && Array.isArray(result.marks) && result.marks.includes(0)) uids.push(result.uid);
+    return uids;
+  }
+  function openEvidence(ev, sidebar) {
+    noteOpen(ev.uid);
+    noteRecent();
+    const terms = [...activeTerms];
+    openTarget(roamApi, { uid: ev.uid, isPage: false }, sidebar);
+    const flash = !sidebar && revealEnabled();
+    close();
+    if (flash) reveal.start({ resultUid: ev.uid, evidenceUids: [ev.uid], terms });
+  }
+  async function openResult(result, sidebar) {
+    if (opening) return;
+    noteOpen(result.uid);
+    noteRecent();
+    const plan = !sidebar && revealEnabled() ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...activeTerms] } : null;
+    const needsUnfold = Boolean(plan) && typeof searchSession.revealPlan === "function" && (result.evidence || []).some((ev) => ev?.uid && !ev.viaRef);
+    if (needsUnfold) {
+      opening = true;
+      try {
+        const path = await searchSession.revealPlan(result.uid, result.evidence, { isCancelled: () => closed });
+        if (!closed && path.toExpand.length > 0) await searchSession.expandBlocks(path.toExpand);
+      } catch {
+      } finally {
+        opening = false;
+      }
+      if (closed) return;
+    }
+    openTarget(roamApi, result, sidebar);
+    close();
+    if (plan) reveal.start(plan);
   }
   function createRowElement(result, index) {
     const row = doc.createElement("div");
@@ -3365,8 +3985,7 @@ function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openTarget(roamApi, { uid: ev.uid, isPage: false }, event.shiftKey);
-          close();
+          openEvidence(ev, event.shiftKey);
         });
         row.append(evEl);
       }
@@ -3382,8 +4001,7 @@ function createSearchWindow({
     });
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      openTarget(roamApi, result, event.shiftKey);
-      close();
+      void openResult(result, event.shiftKey);
     });
     return row;
   }
@@ -3431,6 +4049,7 @@ function createSearchWindow({
       hasMore = next.hasMore;
       if (typeof next.total === "number" && statusState.kind === "query") {
         statusState.total = next.total;
+        if (lastRendered) lastRendered.total = next.total;
         renderStatus();
       }
       renderMoreRow();
@@ -3465,21 +4084,48 @@ function createSearchWindow({
       listEl.append(emptyEl);
     }
   }
-  function renderResults(response) {
+  function queryStatusFor(response, total, closest) {
+    const query = response.query;
+    return {
+      legend: (query.terms || []).map((term) => term.kind === "ref" ? term.raw : term.term),
+      exclude: [
+        ...(query.exclude || []).map((word) => `-${word}`),
+        ...(query.refExclude || []).map((title) => `-[[${title}]]`)
+      ],
+      scopes: query.scopes || [],
+      hidden: response.hidden || [],
+      ignored: query.ignored || [],
+      total,
+      closest
+    };
+  }
+  function missingReason(response) {
+    const first = (response.missing || [])[0];
+    const term = first === void 0 ? void 0 : response.query.terms?.[first];
+    if (term?.kind === "ref") return `No page named "${term.title}".`;
+    if ((response.missingTerms || []).length > 0) return `No block or page has "${response.missingTerms[0]}".`;
+    return `These words never meet within ${response.levels} levels.`;
+  }
+  function renderResults(response, queryText) {
+    mode = "results";
+    cancelRefresh();
     results = [...response.results];
-    activeTerms = response.query.include;
+    activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
+    suggestionItems = [];
+    lastRendered = { text: queryText, total: response.total, uids: results.slice(0, SEEN_MAX).map((item) => item.uid) };
+    if ((response.missingScopes || []).length > 0) {
+      lastRendered = null;
+      setStatus(response.missingScopes.map((title) => `No page named "${title}"`).join(" · "));
+      renderEmptyMessage("");
+      return;
+    }
     const ignoredSuffix = response.query.ignored.length > 0 ? `ignored: ${response.query.ignored.join(", ")}` : "";
-    if (response.query.include.length === 0) {
-      if (response.query.exclude.length > 0) {
-        setQueryStatus({
-          include: [],
-          exclude: response.query.exclude,
-          ignored: response.query.ignored,
-          total: 0,
-          closest: false
-        });
+    if (activeTerms.length === 0) {
+      lastRendered = null;
+      if (response.query.exclude.length > 0 || (response.query.refExclude || []).length > 0 || (response.query.scopes || []).length > 0) {
+        setQueryStatus(queryStatusFor(response, 0, false));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
@@ -3487,24 +4133,11 @@ function createSearchWindow({
       return;
     }
     if (response.total === 0) {
-      const reason = response.missingTerms.length > 0 ? `No block or page has "${response.missingTerms[0]}".` : `These words never meet within ${response.levels} levels.`;
-      setQueryStatus({
-        include: response.query.include,
-        exclude: response.query.exclude,
-        ignored: response.query.ignored,
-        total: 0,
-        closest: false
-      });
-      renderEmptyMessage(reason);
+      setQueryStatus(queryStatusFor(response, 0, false));
+      renderEmptyMessage(missingReason(response));
       return;
     }
-    setQueryStatus({
-      include: response.query.include,
-      exclude: response.query.exclude,
-      ignored: response.query.ignored,
-      total: response.total,
-      closest: Boolean(response.closest)
-    });
+    setQueryStatus(queryStatusFor(response, response.total, Boolean(response.closest)));
     listEl.replaceChildren();
     rowElements = [];
     moreRowEl = null;
@@ -3513,7 +4146,7 @@ function createSearchWindow({
     if (response.closest) {
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
-      heading.textContent = response.missingTerms.length === 1 ? `No block or page has "${response.missingTerms[0]}". Without it:` : `No block gathers all ${response.query.include.length} words. Closest, each missing one:`;
+      heading.textContent = response.missingTerms.length === 1 ? `No block or page has "${response.missingTerms[0]}". Without it:` : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
       fragment.append(heading);
     }
     for (let i = 0; i < results.length; i += 1) {
@@ -3525,32 +4158,72 @@ function createSearchWindow({
     renderMoreRow();
     updateSelection(0, { scroll: false });
   }
+  function searchOptions(currentSettings) {
+    return {
+      maxLevels: currentSettings.levels,
+      searchCode: currentSettings.searchCode,
+      followRefs: currentSettings.followRefs,
+      hiddenBranches: currentSettings.hiddenBranches ?? []
+    };
+  }
+  async function loadSuggestions(response, myRunId) {
+    if (typeof searchSession.suggest !== "function") return;
+    try {
+      const out = await searchSession.suggest(response.query, {
+        isCancelled: () => closed || myRunId !== searchRunId
+      });
+      if (closed || myRunId !== searchRunId || !out || out.cancelled) return;
+      const items = (out.items || []).filter((item) => item && item.suggestion);
+      if (items.length === 0 || statusState.kind !== "query") return;
+      suggestionItems = items;
+      statusState.suggestions = items;
+      renderStatus();
+    } catch {
+    }
+  }
+  function acceptSuggestions() {
+    if (suggestionItems.length === 0) return false;
+    const next = applySuggestions(input.value, suggestionItems);
+    suggestionItems = [];
+    if (next === input.value) return true;
+    input.value = next;
+    void runSearch(next);
+    input.focus();
+    return true;
+  }
+  function completePinnedOpen(text, response) {
+    if (pendingPinnedOpen === null || pendingPinnedOpen !== text) return;
+    pendingPinnedOpen = null;
+    if (!canPin(settingsApi)) return;
+    const next = markPinnedOpened(loadPinned(settingsApi), text, {
+      uids: lastRendered ? lastRendered.uids : [],
+      total: response.total,
+      now: Date.now()
+    });
+    void savePinned(settingsApi, next);
+  }
   async function runSearch(queryText) {
     clearDebounce();
+    cancelRefresh();
     const myRunId = ++searchRunId;
     loadingMore = false;
+    suggestionItems = [];
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
       inFlight = false;
-      results = [];
-      hasMore = false;
-      loadMoreFn = null;
-      setStatus(HINT_TEXT, true);
-      renderEmptyMessage("");
+      showSaved();
       return;
     }
     inFlight = true;
     const currentSettings = getSettings();
     try {
-      const response = await searchSession.search(queryText, {
-        maxLevels: currentSettings.levels,
-        searchCode: currentSettings.searchCode,
-        followRefs: currentSettings.followRefs
-      });
+      const response = await searchSession.search(queryText, searchOptions(currentSettings));
       if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;
-      renderResults(response);
+      renderResults(response, trimmed);
+      completePinnedOpen(trimmed, response);
+      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId);
     } catch (error) {
       if (closed || myRunId !== searchRunId) return;
       inFlight = false;
@@ -3558,8 +4231,144 @@ function createSearchWindow({
       renderEmptyMessage(String(error?.message || error));
     }
   }
+  function createSavedRow(row, index) {
+    const el = doc.createElement("div");
+    el.className = "strata-row strata-saved-row";
+    el.setAttribute("role", "option");
+    el.setAttribute("aria-selected", "false");
+    const queryEl = doc.createElement("span");
+    queryEl.className = "strata-saved-query";
+    queryEl.textContent = row.query;
+    const metaEl = doc.createElement("span");
+    metaEl.className = "strata-saved-meta";
+    metaEl.textContent = formatSavedMeta(row);
+    row.metaEl = metaEl;
+    el.append(queryEl, metaEl);
+    el.addEventListener("mouseenter", () => {
+      updateSelection(index, { scroll: false });
+    });
+    el.addEventListener("click", () => {
+      runSavedRow(index);
+    });
+    return el;
+  }
+  function appendSavedHeading(fragment, text) {
+    const heading = doc.createElement("div");
+    heading.className = "strata-saved-heading";
+    heading.textContent = text;
+    fragment.append(heading);
+  }
+  function showSaved(keepIndex = 0) {
+    cancelRefresh();
+    mode = "saved";
+    results = [];
+    hasMore = false;
+    loadMoreFn = null;
+    activeTerms = [];
+    lastRendered = null;
+    suggestionItems = [];
+    savedRows = buildSavedRows(
+      settingsApi ? loadPinned(settingsApi) : [],
+      storage ? loadRecent(storage, recentStorageKey) : []
+    );
+    setStatus(HINT_TEXT, true);
+    renderEmptyMessage("");
+    if (savedRows.length === 0) return;
+    const fragment = doc.createDocumentFragment();
+    let lastKind = null;
+    savedRows.forEach((row, index) => {
+      if (row.kind !== lastKind) {
+        appendSavedHeading(fragment, row.kind === "pinned" ? "Pinned" : "Recent");
+        lastKind = row.kind;
+      }
+      const el = createSavedRow(row, index);
+      rowElements.push(el);
+      fragment.append(el);
+    });
+    listEl.append(fragment);
+    updateSelection(Math.min(keepIndex, savedRows.length - 1), { scroll: false });
+    scheduleRefresh();
+  }
+  function scheduleRefresh() {
+    cancelRefresh();
+    if (mode !== "saved" || !savedRows.some((row) => row.kind === "pinned")) return;
+    const token = refreshToken;
+    refreshTimer = globalThis.setTimeout(() => {
+      refreshTimer = null;
+      void runRefresh(token);
+    }, REFRESH_DELAY_MS);
+  }
+  async function runRefresh(token) {
+    const currentSettings = getSettings();
+    for (const row of savedRows) {
+      if (row.kind !== "pinned") continue;
+      if (closed || token !== refreshToken) return;
+      let response;
+      try {
+        response = await searchSession.search(row.query, {
+          ...searchOptions(currentSettings),
+          limit: SEEN_MAX,
+          uidsOnly: true,
+          isCancelled: () => closed || token !== refreshToken
+        });
+      } catch {
+        return;
+      }
+      if (closed || token !== refreshToken || !response || response.cancelled) return;
+      row.total = response.total;
+      row.newCount = countNew(row, response.topUids);
+      if (row.metaEl) row.metaEl.textContent = formatSavedMeta(row);
+    }
+  }
+  function runSavedRow(index) {
+    const row = savedRows[index];
+    if (!row) return;
+    pendingPinnedOpen = row.kind === "pinned" ? row.query : null;
+    input.value = row.query;
+    void runSearch(row.query);
+    input.focus();
+  }
+  async function handlePinKey() {
+    if (!canPin(settingsApi)) {
+      flashMessage("Pinning is off for this graph");
+      return;
+    }
+    const text = input.value.trim();
+    if (!text) {
+      const row = mode === "saved" ? savedRows[selectedIndex] : null;
+      if (!row || row.kind !== "pinned") return;
+      const index = selectedIndex;
+      await savePinned(settingsApi, unpinSearch(loadPinned(settingsApi), row.query));
+      if (closed) return;
+      showSaved(index);
+      flashMessage("Unpinned");
+      return;
+    }
+    if (mode !== "results" || !lastRendered || lastRendered.text !== text) {
+      flashMessage("Search first, then pin");
+      return;
+    }
+    const outcome = pinSearch(loadPinned(settingsApi), {
+      query: text,
+      uids: lastRendered.uids,
+      total: lastRendered.total,
+      now: Date.now()
+    });
+    if (outcome.status === "full") {
+      flashMessage(`Pinned searches are full (${PINNED_MAX})`);
+      return;
+    }
+    if (outcome.status === "exists") {
+      flashMessage("Already pinned");
+      return;
+    }
+    const saved = await savePinned(settingsApi, outcome.list);
+    if (!closed) flashMessage(saved ? "Pinned" : "Could not save the pin");
+  }
   function scheduleSearch() {
     clearDebounce();
+    cancelRefresh();
+    pendingPinnedOpen = null;
     const text = input.value;
     if (!text.trim()) {
       void runSearch("");
@@ -3575,6 +4384,16 @@ function createSearchWindow({
     if (event.key === "Escape") {
       event.preventDefault();
       close();
+      return;
+    }
+    if (event.altKey && event.code === "KeyP" && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      void handlePinKey();
+      return;
+    }
+    if (event.key === "Tab" && !event.shiftKey && suggestionItems.length > 0) {
+      event.preventDefault();
+      acceptSuggestions();
       return;
     }
     if (event.key === "ArrowDown") {
@@ -3612,6 +4431,10 @@ function createSearchWindow({
         return;
       }
       if (inFlight) return;
+      if (mode === "saved") {
+        if (!event.shiftKey && !event.altKey) runSavedRow(selectedIndex);
+        return;
+      }
       if (selectedIndex === results.length && hasMore) {
         void handleLoadMore();
         return;
@@ -3620,13 +4443,14 @@ function createSearchWindow({
       if (!selected || !selected.uid) return;
       if (event.altKey) {
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
+        noteOpen(selected.uid);
+        noteRecent();
         void copyText(doc, win, ref, () => closed).then((ok) => {
-          if (ok && !closed) flashCopied();
+          if (ok && !closed) flashMessage("Copied");
         });
         return;
       }
-      openTarget(roamApi, selected, event.shiftKey);
-      close();
+      void openResult(selected, event.shiftKey);
     }
   }
   function cleanupAfterClose() {
@@ -3635,6 +4459,7 @@ function createSearchWindow({
     searchRunId += 1;
     clearDebounce();
     clearCopyTimer();
+    cancelRefresh();
     searchSession.clearAllCaches();
     preview?.destroy();
     dialog.remove();
@@ -3659,6 +4484,7 @@ function createSearchWindow({
   } else {
     dialog.setAttribute("open", "");
   }
+  showSaved();
   input.focus();
   return {
     dialog,
@@ -3677,8 +4503,28 @@ var SEARCH_COMMAND_LABEL = "Strata: Search across blocks";
 async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = {}) {
   let activeWindow = null;
   let session = null;
+  const reveal = createRevealController();
   function resolveRoamApi() {
     return roamAlphaAPI ?? globalThis.window?.roamAlphaAPI ?? globalThis.roamAlphaAPI ?? null;
+  }
+  function graphName() {
+    try {
+      return String(resolveRoamApi()?.graph?.name ?? "");
+    } catch {
+      return "";
+    }
+  }
+  function getStorage() {
+    try {
+      return globalThis.window?.localStorage ?? globalThis.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+  function getFrecency() {
+    const storage = getStorage();
+    if (!storage) return null;
+    return frecencyScores(loadFrecency(storage, frecencyKey(graphName())), Date.now());
   }
   function getSession() {
     if (session) return session;
@@ -3688,7 +4534,8 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
     }
     session = createSearchSession({
       adapter: createRoamDataAdapter(api),
-      isWindowOpen: () => activeWindow !== null
+      isWindowOpen: () => activeWindow !== null,
+      getFrecency
     });
     return session;
   }
@@ -3705,10 +4552,15 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
     }
     const api = resolveRoamApi();
     const searchSession = getSession();
+    reveal.clear();
     activeWindow = createSearchWindow({
       roamApi: api,
       searchSession,
       getSettings: () => readSettings(extensionAPI),
+      storage: getStorage(),
+      settingsApi: extensionAPI.settings,
+      graphName: graphName(),
+      reveal,
       onClose: () => {
         activeWindow = null;
       }
@@ -3723,6 +4575,7 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
   });
   lifecycle.add(() => {
     closeWindow();
+    reveal.clear();
     if (session) {
       session.clearAllCaches();
       session = null;
