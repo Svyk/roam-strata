@@ -25,6 +25,8 @@ const ALL_BLOCK_STRINGS_QUERY = "[:find ?b ?s :where [?b :block/string ?s]]";
 
 const PAGE_TIME_PATTERN = "[:db/id :edit/time :create/time]";
 
+const UID_PATTERN = "[:db/id :block/uid]";
+
 const OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 
 const CODE_BLOCKS_PATTERN = "^\\s*```";
@@ -229,6 +231,22 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
           open: raw[":block/open"],
           isPage: typeof raw[":node/title"] === "string",
         });
+      }
+      return map;
+    },
+
+    // Map of node id to uid for the given ids (saved-search refresh pulls nothing else).
+    async pullUids(ids) {
+      const map = new Map();
+      const unique = [...new Set(ids || [])];
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(UID_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        const uid = raw?.[":block/uid"];
+        if (typeof uid !== "string" || uid.length === 0) continue;
+        map.set(raw[":db/id"] ?? unique[i], uid);
       }
       return map;
     },

@@ -553,6 +553,63 @@ export function createSearchSession({
       return adapter.uidsToIds(uids);
     },
 
+    // Collapsed ancestors that hide the findings of a result: real parents from each
+    // non-reference evidence block up to the result. Needs the index of the last search.
+    async revealPlan(resultUid, evidence = [], { isCancelled = () => false } = {}) {
+      const plan = { ancestors: [], toExpand: [] };
+      const index = indexCache;
+      if (!index || typeof adapter.uidsToIds !== "function" || typeof adapter.pullOpenState !== "function") {
+        return plan;
+      }
+      const real = (evidence || []).filter((item) => item && item.uid && !item.viaRef);
+      if (!resultUid || real.length === 0) return plan;
+
+      const found = await adapter.uidsToIds([resultUid, ...real.map((item) => item.uid)]);
+      if (isCancelled()) return plan;
+      const resultId = found.get(resultUid);
+      if (resultId === undefined) return plan;
+
+      const ancestorIds = new Set();
+      for (const item of real) {
+        const start = found.get(item.uid);
+        if (start === undefined || start === resultId) continue;
+        const chain = [];
+        const seen = new Set([start]);
+        let current = index.parents.get(start);
+        let reached = false;
+        while (current !== undefined && !seen.has(current)) {
+          chain.push(current);
+          if (current === resultId) {
+            reached = true;
+            break;
+          }
+          seen.add(current);
+          current = index.parents.get(current);
+        }
+        if (reached) for (const id of chain) ancestorIds.add(id);
+      }
+      if (ancestorIds.size === 0) return plan;
+
+      const states = await adapter.pullOpenState([...ancestorIds]);
+      if (isCancelled()) return plan;
+      for (const id of ancestorIds) {
+        const state = states.get(id);
+        if (!state || !state.uid || state.isPage) continue;
+        plan.ancestors.push(state.uid);
+        if (state.open === false) plan.toExpand.push(state.uid);
+      }
+      return plan;
+    },
+
+    async expandBlocks(uids) {
+      if (typeof adapter.expandBlock !== "function") return 0;
+      let expanded = 0;
+      for (const uid of uids || []) {
+        if (await adapter.expandBlock(uid)) expanded += 1;
+      }
+      return expanded;
+    },
+
     async search(queryText, options = {}) {
       const {
         maxLevels = 4,
@@ -562,6 +619,7 @@ export function createSearchSession({
         standalone = false,
         hiddenBranches = [],
         frecency = true,
+        uidsOnly = false,
         order = DEFAULT_ORDER,
         isCancelled: externalCancelled = null,
       } = options;
@@ -827,8 +885,19 @@ export function createSearchSession({
           return { cancelled: false, results: collected };
         }
 
-        const firstBatch = await pullBatch(limit);
-        if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        let firstBatch = { cancelled: false, results: [] };
+        let topUids = null;
+        if (uidsOnly) {
+          // Saved-search refresh: only the uids of the top results, no row data.
+          const topIds = activeResults.slice(0, limit).map((item) => item.id);
+          const uidById = typeof adapter.pullUids === "function" ? await adapter.pullUids(topIds) : new Map();
+          if (isCancelled()) return { cancelled: true };
+          topUids = topIds.map((id) => uidById.get(id)).filter((uid) => typeof uid === "string" && uid.length > 0);
+          dropped += topIds.length - topUids.length;
+        } else {
+          firstBatch = await pullBatch(limit);
+          if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        }
 
         const loadMore = async (count = pageSize) => {
           if (isCancelled()) {
@@ -892,7 +961,8 @@ export function createSearchSession({
           hidden: hiddenUsed,
           terms: needles,
           results: firstBatch.results,
-          hasMore: cursor < activeResults.length,
+          ...(topUids ? { topUids } : {}),
+          hasMore: !uidsOnly && cursor < activeResults.length,
           loadMore,
         };
       } finally {

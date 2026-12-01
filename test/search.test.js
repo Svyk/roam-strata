@@ -10,8 +10,8 @@ function createFakeOutline(initialNodes, initialRefs = []) {
   const referrers = new Map();
   const codeBlocks = new Set();
 
-  function addNode({ id, uid, text, isPage = false, parentId = undefined, isCode = false, time = 0, refs = [] }) {
-    nodes.set(id, { id, uid, text, isPage, time, refs });
+  function addNode({ id, uid, text, isPage = false, parentId = undefined, isCode = false, time = 0, refs = [], open }) {
+    nodes.set(id, { id, uid, text, isPage, time, refs, open });
     if (parentId !== undefined) parents.set(id, parentId);
     if (isCode) codeBlocks.add(id);
   }
@@ -37,6 +37,9 @@ function createFakeOutline(initialNodes, initialRefs = []) {
     pullCalls: [],
     titleCalls: 0,
     wordFetchCalls: 0,
+    uidPulls: [],
+    openPulls: [],
+    expanded: [],
   };
 
   let scanHook = null;
@@ -110,6 +113,29 @@ function createFakeOutline(initialNodes, initialRefs = []) {
       const out = new Map();
       for (const node of nodes.values()) if (uids.includes(node.uid)) out.set(node.uid, node.id);
       return out;
+    },
+
+    async pullUids(ids) {
+      stats.uidPulls.push([...ids]);
+      const out = new Map();
+      for (const id of ids) if (nodes.has(id)) out.set(id, nodes.get(id).uid);
+      return out;
+    },
+
+    async pullOpenState(ids) {
+      stats.openPulls.push([...ids]);
+      const out = new Map();
+      for (const id of ids) {
+        const node = nodes.get(id);
+        if (node) out.set(id, { id, uid: node.uid, open: node.open, isPage: node.isPage });
+      }
+      return out;
+    },
+
+    async expandBlock(uid) {
+      stats.expanded.push(uid);
+      for (const node of nodes.values()) if (node.uid === uid) node.open = true;
+      return true;
     },
 
     async pullNodes(ids) {
@@ -777,6 +803,9 @@ test("roam-data adapter v0.3 queries: refs, titles, uids, open state, expand", a
   assert.equal(open.get(12).open, undefined);
   assert.equal(open.get(13).isPage, true);
 
+  assert.deepEqual([...(await adapter.pullUids([11, 12, 13]))], [[11, "u1"], [12, "u2"], [13, "pg"]]);
+  assert.equal((await adapter.pullUids([])).size, 0);
+
   assert.equal(await adapter.expandBlock("u1"), true);
   assert.deepEqual(updates, [{ block: { uid: "u1", open: true } }]);
   api.data.block.update = async () => {
@@ -1399,4 +1428,77 @@ test("v0.3 uidsToIds passes through to the adapter", async () => {
   const outline = createFakeOutline([{ id: 1, uid: "pg1", text: "Recipes", isPage: true }]);
   const session = newSession(outline);
   assert.deepEqual([...(await session.uidsToIds(["pg1", "zz"]))], [["pg1", 1]]);
+});
+
+test("v0.3 uidsOnly returns the top uids in rank order and pulls no row data", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "pepper and salt", parentId: 1 },
+    { id: 3, uid: "b3", text: "pepper", parentId: 1 },
+    { id: 4, uid: "b4", text: "salt", parentId: 3 },
+    { id: 5, uid: "b5", text: "pepper salt again", parentId: 1 },
+  ]);
+  const session = newSession(outline);
+  const full = await session.search("pepper salt");
+  outline.stats.pullCalls.length = 0;
+  const lean = await session.search("pepper salt", { uidsOnly: true, limit: 2 });
+  assert.deepEqual(lean.topUids, full.results.slice(0, 2).map((r) => r.uid));
+  assert.deepEqual(lean.results, []);
+  assert.equal(lean.hasMore, false);
+  assert.equal(lean.total, full.total);
+  assert.equal(outline.stats.pullCalls.length, 0, "no pullNodes for the lean search");
+  assert.equal(outline.stats.uidPulls.length, 1);
+  assert.deepEqual(outline.stats.uidPulls[0].length, 2);
+});
+
+test("v0.3 revealPlan walks real parents of non-reference evidence up to the result and expands only closed blocks", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "res", text: "Project", parentId: 1, open: true },
+    { id: 3, uid: "mid", text: "Middle", parentId: 2, open: false },
+    { id: 4, uid: "ev1", text: "alpha here", parentId: 3 },
+    { id: 5, uid: "mid2", text: "Other", parentId: 2, open: false },
+    { id: 6, uid: "ev2", text: "beta here", parentId: 5 },
+    { id: 7, uid: "refd", text: "gamma elsewhere", parentId: 1 },
+  ]);
+  const session = newSession(outline);
+  await session.search("alpha beta");
+  const plan = await session.revealPlan("res", [
+    { uid: "ev1", viaRef: false },
+    { uid: "ev2", viaRef: false },
+    { uid: "refd", viaRef: true },
+  ]);
+  assert.deepEqual(plan.ancestors.sort(), ["mid", "mid2", "res"], "evidence blocks and the page are not collected");
+  assert.deepEqual(plan.toExpand.sort(), ["mid", "mid2"], "res is already open");
+  assert.equal(outline.stats.openPulls.length, 1, "open state pulled once");
+  assert.equal(outline.stats.expanded.length, 0, "planning does not expand");
+
+  assert.equal(await session.expandBlocks(plan.toExpand), 2);
+  assert.deepEqual(outline.stats.expanded.sort(), ["mid", "mid2"]);
+});
+
+test("v0.3 revealPlan skips a page result, reference evidence and unknown uids", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "alpha", parentId: 1, open: false },
+    { id: 3, uid: "b3", text: "beta", parentId: 2 },
+  ]);
+  const session = newSession(outline);
+  await session.search("alpha beta");
+  assert.deepEqual(await session.revealPlan("pg1", [{ uid: "b3", viaRef: false }]), { ancestors: ["b2"], toExpand: ["b2"] });
+  assert.deepEqual(await session.revealPlan("pg1", [{ uid: "b3", viaRef: true }]), { ancestors: [], toExpand: [] });
+  assert.deepEqual(await session.revealPlan("nope", [{ uid: "b3", viaRef: false }]), { ancestors: [], toExpand: [] });
+  assert.deepEqual(await session.revealPlan("b3", [{ uid: "b2", viaRef: false }]), { ancestors: [], toExpand: [] }, "an evidence block that is not below the result is ignored");
+});
+
+test("v0.3 revealPlan returns nothing once the caches are cleared", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "alpha", parentId: 1, open: false },
+    { id: 3, uid: "b3", text: "beta", parentId: 2 },
+  ]);
+  const session = newSession(outline);
+  await session.search("alpha beta");
+  session.clearAllCaches();
+  assert.deepEqual(await session.revealPlan("pg1", [{ uid: "b3", viaRef: false }]), { ancestors: [], toExpand: [] });
 });
