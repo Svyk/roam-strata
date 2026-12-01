@@ -1,0 +1,1460 @@
+{
+  "graph": "SyntheticEvalFixture",
+  "exportedAt": "2026-12-01T00:00:00.000Z",
+  "nodes": [
+    {
+      "id": 1,
+      "uid": "p-botany",
+      "parent": null,
+      "text": "Botanical Archive",
+      "isPage": true,
+      "time": 1710086400000,
+      "refs": []
+    },
+    {
+      "id": 2,
+      "uid": "b-botany-0",
+      "parent": 1,
+      "text": "Fernery collection cataloging bryophyte fronds",
+      "isPage": false,
+      "time": 1710172800000,
+      "refs": []
+    },
+    {
+      "id": 3,
+      "uid": "b-botany-0-0",
+      "parent": 2,
+      "text": "Spore capsules of polypodium stored under cedarwood trays",
+      "isPage": false,
+      "time": 1710259200000,
+      "refs": []
+    },
+    {
+      "id": 4,
+      "uid": "b-botany-0-0-sub",
+      "parent": 3,
+      "text": "Subnote verifying botanyfield calibration sample",
+      "isPage": false,
+      "time": 1710345600000,
+      "refs": []
+    },
+    {
+      "id": 5,
+      "uid": "b-botany-0-1",
+      "parent": 2,
+      "text": "Mist schedule for maidenhair rhizomes in shaded glasshouse",
+      "isPage": false,
+      "time": 1710432000000,
+      "refs": []
+    },
+    {
+      "id": 6,
+      "uid": "b-botany-0-2",
+      "parent": 2,
+      "text": "Peat moss substrate balanced with perlite granules",
+      "isPage": false,
+      "time": 1710518400000,
+      "refs": []
+    },
+    {
+      "id": 7,
+      "uid": "b-botany-1",
+      "parent": 1,
+      "text": "Orchid pavilion humidity and bark mount notes",
+      "isPage": false,
+      "time": 1710604800000,
+      "refs": []
+    },
+    {
+      "id": 8,
+      "uid": "b-botany-1-0",
+      "parent": 7,
+      "text": "Epiphyte roots clinging to corkbark slabs above gravel",
+      "isPage": false,
+      "time": 1710691200000,
+      "refs": []
+    },
+    {
+      "id": 9,
+      "uid": "b-botany-1-1",
+      "parent": 7,
+      "text": "Vanilla vine trellis watered with rainwater cistern",
+      "isPage": false,
+      "time": 1710777600000,
+      "refs": []
+    },
+    {
+      "id": 10,
+      "uid": "b-botany-1-2",
+      "parent": 7,
+      "text": "Pseudobulb dormancy logged during autumn equinox",
+      "isPage": false,
+      "time": 1710864000000,
+      "refs": []
+    },
+    {
+      "id": 11,
+      "uid": "b-botany-2",
+      "parent": 1,
+      "text": "Conifer arboretum seedbank and cone drying",
+      "isPage": false,
+      "time": 1710950400000,
+      "refs": []
+    },
+    {
+      "id": 12,
+      "uid": "b-botany-2-0",
+      "parent": 11,
+      "text": "Bristlecone needles measured for resin canal density",
+      "isPage": false,
+      "time": 1711036800000,
+      "refs": []
+    },
+    {
+      "id": 13,
+      "uid": "b-botany-2-1",
+      "parent": 11,
+      "text": "Sequoia saplings sheltered behind burlap windbreaks",
+      "isPage": false,
+      "time": 1711123200000,
+      "refs": []
+    },
+    {
+      "id": 14,
+      "uid": "b-botany-2-2",
+      "parent": 11,
+      "text": "Larch tamarack specimens thriving beside boggy culvert",
+      "isPage": false,
+      "time": 1711209600000,
+      "refs": []
+    },
+    {
+      "id": 15,
+      "uid": "b-botany-3",
+      "parent": 1,
+      "text": "Succulent terrace clay pots and grit ratios",
+      "isPage": false,
+      "time": 1711296000000,
+      "refs": []
+    },
+    {
+      "id": 16,
+      "uid": "b-botany-3-0",
+      "parent": 15,
+      "text": "Pumice pebbles mixed for lithops drainage channels",
+      "isPage": false,
+      "time": 1711382400000,
+      "refs": []
+    },
+    {
+      "id": 17,
+      "uid": "b-botany-3-1",
+      "parent": 15,
+      "text": "Agave rosette offsets potted into terracotta bowls",
+      "isPage": false,
+      "time": 1711468800000,
+      "refs": []
+    },
+    {
+      "id": 18,
+      "uid": "p-marine",
+      "parent": null,
+      "text": "Marine Atlas",
+      "isPage": true,
+      "time": 1711555200000,
+      "refs": []
+    },
+    {
+      "id": 19,
+      "uid": "b-marine-0",
+      "parent": 18,
+      "text": "Abyssal trench sonar bathymetry transects",
+      "isPage": false,
+      "time": 1711641600000,
+      "refs": []
+    },
+    {
+      "id": 20,
+      "uid": "b-marine-0-0",
+      "parent": 19,
+      "text": "Hydrothermal vents emitting sulfide plumes near basalt",
+      "isPage": false,
+      "time": 1711728000000,
+      "refs": []
+    },
+    {
+      "id": 21,
+      "uid": "b-marine-0-0-sub",
+      "parent": 20,
+      "text": "Subnote verifying marinefield calibration sample",
+      "isPage": false,
+      "time": 1711814400000,
+      "refs": []
+    },
+    {
+      "id": 22,
+      "uid": "b-marine-0-1",
+      "parent": 19,
+      "text": "Lanternfish shoals ascending during twilight migration",
+      "isPage": false,
+      "time": 1711900800000,
+      "refs": []
+    },
+    {
+      "id": 23,
+      "uid": "b-marine-0-2",
+      "parent": 19,
+      "text": "Benthic amphipods sampled with titanium corer",
+      "isPage": false,
+      "time": 1711987200000,
+      "refs": []
+    },
+    {
+      "id": 24,
+      "uid": "b-marine-1",
+      "parent": 18,
+      "text": "Kelp forest canopy current meter stations",
+      "isPage": false,
+      "time": 1712073600000,
+      "refs": []
+    },
+    {
+      "id": 25,
+      "uid": "b-marine-1-0",
+      "parent": 24,
+      "text": "Holdfast anchors gripping granite reefs through surge",
+      "isPage": false,
+      "time": 1712160000000,
+      "refs": []
+    },
+    {
+      "id": 26,
+      "uid": "b-marine-1-1",
+      "parent": 24,
+      "text": "Nudibranch sightings sketched along intertidal ledges",
+      "isPage": false,
+      "time": 1712246400000,
+      "refs": []
+    },
+    {
+      "id": 27,
+      "uid": "b-marine-1-2",
+      "parent": 24,
+      "text": "Urchin barrens mapped using stereo photogrammetry",
+      "isPage": false,
+      "time": 1712332800000,
+      "refs": []
+    },
+    {
+      "id": 28,
+      "uid": "b-marine-2",
+      "parent": 18,
+      "text": "Estuary salinity buoys and tidal charts",
+      "isPage": false,
+      "time": 1712419200000,
+      "refs": []
+    },
+    {
+      "id": 29,
+      "uid": "b-marine-2-0",
+      "parent": 28,
+      "text": "Brackish marsh eelgrass beds stabilizing silt shoals",
+      "isPage": false,
+      "time": 1712505600000,
+      "refs": []
+    },
+    {
+      "id": 30,
+      "uid": "b-marine-2-1",
+      "parent": 28,
+      "text": "Oyster spat settling onto limestone shell cultch",
+      "isPage": false,
+      "time": 1712592000000,
+      "refs": []
+    },
+    {
+      "id": 31,
+      "uid": "b-marine-2-2",
+      "parent": 28,
+      "text": "Mangrove prop roots buffering stormwave energy",
+      "isPage": false,
+      "time": 1712678400000,
+      "refs": []
+    },
+    {
+      "id": 32,
+      "uid": "b-marine-3",
+      "parent": 18,
+      "text": "Pelagic drifter array and thermocline logs",
+      "isPage": false,
+      "time": 1712764800000,
+      "refs": []
+    },
+    {
+      "id": 33,
+      "uid": "b-marine-3-0",
+      "parent": 32,
+      "text": "Upwelling eddies enriching diatom phytoplankton blooms",
+      "isPage": false,
+      "time": 1712851200000,
+      "refs": []
+    },
+    {
+      "id": 34,
+      "uid": "b-marine-3-1",
+      "parent": 32,
+      "text": "Sargassum mats drifting across subtropical gyres",
+      "isPage": false,
+      "time": 1712937600000,
+      "refs": []
+    },
+    {
+      "id": 35,
+      "uid": "p-astronomy",
+      "parent": null,
+      "text": "Orbital Observatory",
+      "isPage": true,
+      "time": 1713024000000,
+      "refs": []
+    },
+    {
+      "id": 36,
+      "uid": "b-astronomy-0",
+      "parent": 35,
+      "text": "Refractor dome collimation and eyepiece log",
+      "isPage": false,
+      "time": 1713110400000,
+      "refs": []
+    },
+    {
+      "id": 37,
+      "uid": "b-astronomy-0-0",
+      "parent": 36,
+      "text": "Apochromatic doublet lens aligned with laser reticle",
+      "isPage": false,
+      "time": 1713196800000,
+      "refs": []
+    },
+    {
+      "id": 38,
+      "uid": "b-astronomy-0-0-sub",
+      "parent": 37,
+      "text": "Subnote verifying astronomyfield calibration sample",
+      "isPage": false,
+      "time": 1713283200000,
+      "refs": []
+    },
+    {
+      "id": 39,
+      "uid": "b-astronomy-0-1",
+      "parent": 36,
+      "text": "Equatorial mount wormgear greased before solstice",
+      "isPage": false,
+      "time": 1713369600000,
+      "refs": []
+    },
+    {
+      "id": 40,
+      "uid": "b-astronomy-0-2",
+      "parent": 36,
+      "text": "Dewshield heater calibrated for frostless midnight",
+      "isPage": false,
+      "time": 1713456000000,
+      "refs": []
+    },
+    {
+      "id": 41,
+      "uid": "b-astronomy-1",
+      "parent": 35,
+      "text": "Spectrograph grating calibration frames",
+      "isPage": false,
+      "time": 1713542400000,
+      "refs": []
+    },
+    {
+      "id": 42,
+      "uid": "b-astronomy-1-0",
+      "parent": 41,
+      "text": "Balmer hydrogen emission lines indexed from nebula",
+      "isPage": false,
+      "time": 1713628800000,
+      "refs": []
+    },
+    {
+      "id": 43,
+      "uid": "b-astronomy-1-1",
+      "parent": 41,
+      "text": "Helium neon lamp reference peaks plotted cleanly",
+      "isPage": false,
+      "time": 1713715200000,
+      "refs": []
+    },
+    {
+      "id": 44,
+      "uid": "b-astronomy-1-2",
+      "parent": 41,
+      "text": "Doppler redshift residuals checked on binary stars",
+      "isPage": false,
+      "time": 1713801600000,
+      "refs": []
+    },
+    {
+      "id": 45,
+      "uid": "b-astronomy-2",
+      "parent": 35,
+      "text": "Comet ephemeris and astrometry reductions",
+      "isPage": false,
+      "time": 1713888000000,
+      "refs": []
+    },
+    {
+      "id": 46,
+      "uid": "b-astronomy-2-0",
+      "parent": 45,
+      "text": "Perihelion coma tail brightness tracked across dusk",
+      "isPage": false,
+      "time": 1713974400000,
+      "refs": []
+    },
+    {
+      "id": 47,
+      "uid": "b-astronomy-2-1",
+      "parent": 45,
+      "text": "Meteoroid radiant triangulation using allsky cameras",
+      "isPage": false,
+      "time": 1714060800000,
+      "refs": []
+    },
+    {
+      "id": 48,
+      "uid": "b-astronomy-2-2",
+      "parent": 45,
+      "text": "Occultation chords timed against rubidium clock",
+      "isPage": false,
+      "time": 1714147200000,
+      "refs": []
+    },
+    {
+      "id": 49,
+      "uid": "b-astronomy-3",
+      "parent": 35,
+      "text": "Radio interferometry baseline dish notes",
+      "isPage": false,
+      "time": 1714233600000,
+      "refs": []
+    },
+    {
+      "id": 50,
+      "uid": "b-astronomy-3-0",
+      "parent": 49,
+      "text": "Pulsar dispersion sweeps recorded on parabolic feed",
+      "isPage": false,
+      "time": 1714320000000,
+      "refs": []
+    },
+    {
+      "id": 51,
+      "uid": "b-astronomy-3-1",
+      "parent": 49,
+      "text": "Synchrotron lobe flux mapped at decimeter bands",
+      "isPage": false,
+      "time": 1714406400000,
+      "refs": []
+    },
+    {
+      "id": 52,
+      "uid": "p-ceramics",
+      "parent": null,
+      "text": "Kiln Workshop",
+      "isPage": true,
+      "time": 1714492800000,
+      "refs": []
+    },
+    {
+      "id": 53,
+      "uid": "b-ceramics-0",
+      "parent": 52,
+      "text": "Stoneware claybody wedging and grog tests",
+      "isPage": false,
+      "time": 1714579200000,
+      "refs": []
+    },
+    {
+      "id": 54,
+      "uid": "b-ceramics-0-0",
+      "parent": 53,
+      "text": "Kaolin porcelain slip poured into plaster molds",
+      "isPage": false,
+      "time": 1714665600000,
+      "refs": []
+    },
+    {
+      "id": 55,
+      "uid": "b-ceramics-0-0-sub",
+      "parent": 54,
+      "text": "Subnote verifying ceramicsfield calibration sample",
+      "isPage": false,
+      "time": 1714752000000,
+      "refs": []
+    },
+    {
+      "id": 56,
+      "uid": "b-ceramics-0-1",
+      "parent": 53,
+      "text": "Feldspar flux ratio lowered to prevent warping",
+      "isPage": false,
+      "time": 1714838400000,
+      "refs": []
+    },
+    {
+      "id": 57,
+      "uid": "b-ceramics-0-2",
+      "parent": 53,
+      "text": "Bentonite plasticizer blended inside pugmill hopper",
+      "isPage": false,
+      "time": 1714924800000,
+      "refs": []
+    },
+    {
+      "id": 58,
+      "uid": "b-ceramics-1",
+      "parent": 52,
+      "text": "Reduction firing pyrometric cone schedule",
+      "isPage": false,
+      "time": 1715011200000,
+      "refs": []
+    },
+    {
+      "id": 59,
+      "uid": "b-ceramics-1-0",
+      "parent": 58,
+      "text": "Celadon glaze pooling jade inside fluted bowls",
+      "isPage": false,
+      "time": 1715097600000,
+      "refs": []
+    },
+    {
+      "id": 60,
+      "uid": "b-ceramics-1-1",
+      "parent": 58,
+      "text": "Tenmoku iron crystals blooming along stoneware rims",
+      "isPage": false,
+      "time": 1715184000000,
+      "refs": []
+    },
+    {
+      "id": 61,
+      "uid": "b-ceramics-1-2",
+      "parent": 58,
+      "text": "Shino carbon trapping achieved near damper flue",
+      "isPage": false,
+      "time": 1715270400000,
+      "refs": []
+    },
+    {
+      "id": 62,
+      "uid": "b-ceramics-2",
+      "parent": 52,
+      "text": "Woodfire anagama stoking shift records",
+      "isPage": false,
+      "time": 1715356800000,
+      "refs": []
+    },
+    {
+      "id": 63,
+      "uid": "b-ceramics-2-0",
+      "parent": 62,
+      "text": "Flyash deposits vitrifying across front stack jars",
+      "isPage": false,
+      "time": 1715443200000,
+      "refs": []
+    },
+    {
+      "id": 64,
+      "uid": "b-ceramics-2-1",
+      "parent": 62,
+      "text": "Split redoak billets fed every seven minutes",
+      "isPage": false,
+      "time": 1715529600000,
+      "refs": []
+    },
+    {
+      "id": 65,
+      "uid": "b-ceramics-2-2",
+      "parent": 62,
+      "text": "Wadding alumina seashells protecting kiln shelves",
+      "isPage": false,
+      "time": 1715616000000,
+      "refs": []
+    },
+    {
+      "id": 66,
+      "uid": "b-ceramics-3",
+      "parent": 52,
+      "text": "Wheel throwing trimming and footring forms",
+      "isPage": false,
+      "time": 1715702400000,
+      "refs": []
+    },
+    {
+      "id": 67,
+      "uid": "b-ceramics-3-0",
+      "parent": 66,
+      "text": "Chattering ripples carved onto leatherhard teabowls",
+      "isPage": false,
+      "time": 1715788800000,
+      "refs": []
+    },
+    {
+      "id": 68,
+      "uid": "b-ceramics-3-1",
+      "parent": 66,
+      "text": "Cobalt oxide brushwork painted beneath clear glaze",
+      "isPage": false,
+      "time": 1715875200000,
+      "refs": []
+    },
+    {
+      "id": 69,
+      "uid": "p-cartography",
+      "parent": null,
+      "text": "Coastal Cartography",
+      "isPage": true,
+      "time": 1715961600000,
+      "refs": []
+    },
+    {
+      "id": 70,
+      "uid": "b-cartography-0",
+      "parent": 69,
+      "text": "Sextant triangulation along rocky headlands",
+      "isPage": false,
+      "time": 1716048000000,
+      "refs": []
+    },
+    {
+      "id": 71,
+      "uid": "b-cartography-0-0",
+      "parent": 70,
+      "text": "Lighthouse bearings plotted onto linen chartpaper",
+      "isPage": false,
+      "time": 1716134400000,
+      "refs": []
+    },
+    {
+      "id": 72,
+      "uid": "b-cartography-0-0-sub",
+      "parent": 71,
+      "text": "Subnote verifying cartographyfield calibration sample",
+      "isPage": false,
+      "time": 1716220800000,
+      "refs": []
+    },
+    {
+      "id": 73,
+      "uid": "b-cartography-0-1",
+      "parent": 70,
+      "text": "Sounding leadline tallow picking up quartz pebbles",
+      "isPage": false,
+      "time": 1716307200000,
+      "refs": []
+    },
+    {
+      "id": 74,
+      "uid": "b-cartography-0-2",
+      "parent": 70,
+      "text": "Compass declination corrected for magnetic anomaly",
+      "isPage": false,
+      "time": 1716393600000,
+      "refs": []
+    },
+    {
+      "id": 75,
+      "uid": "b-cartography-1",
+      "parent": 69,
+      "text": "Contour hachure engraving on copperplate",
+      "isPage": false,
+      "time": 1716480000000,
+      "refs": []
+    },
+    {
+      "id": 76,
+      "uid": "b-cartography-1-0",
+      "parent": 75,
+      "text": "Burin bevel sharpened with arkansas oilstone",
+      "isPage": false,
+      "time": 1716566400000,
+      "refs": []
+    },
+    {
+      "id": 77,
+      "uid": "b-cartography-1-1",
+      "parent": 75,
+      "text": "Rocker stippling shading shoal sandbars cleanly",
+      "isPage": false,
+      "time": 1716652800000,
+      "refs": []
+    },
+    {
+      "id": 78,
+      "uid": "b-cartography-1-2",
+      "parent": 75,
+      "text": "Vellum proof sheets pressed through rolling bed",
+      "isPage": false,
+      "time": 1716739200000,
+      "refs": []
+    },
+    {
+      "id": 79,
+      "uid": "b-cartography-2",
+      "parent": 69,
+      "text": "Harbor breakwater tidegauge datum notes",
+      "isPage": false,
+      "time": 1716825600000,
+      "refs": []
+    },
+    {
+      "id": 80,
+      "uid": "b-cartography-2-0",
+      "parent": 79,
+      "text": "Benchmarks chiseled into seawall masonry blocks",
+      "isPage": false,
+      "time": 1716912000000,
+      "refs": []
+    },
+    {
+      "id": 81,
+      "uid": "b-cartography-2-1",
+      "parent": 79,
+      "text": "Dredging channel markers repainted vermilion red",
+      "isPage": false,
+      "time": 1716998400000,
+      "refs": []
+    },
+    {
+      "id": 82,
+      "uid": "p-acoustics",
+      "parent": null,
+      "text": "Acoustic Instruments",
+      "isPage": true,
+      "time": 1717084800000,
+      "refs": []
+    },
+    {
+      "id": 83,
+      "uid": "b-acoustics-0",
+      "parent": 82,
+      "text": "Luthier spruce soundboard tap tuning notes",
+      "isPage": false,
+      "time": 1717171200000,
+      "refs": []
+    },
+    {
+      "id": 84,
+      "uid": "b-acoustics-0-0",
+      "parent": 83,
+      "text": "Chladni sawdust patterns revealing eigenmode nodes",
+      "isPage": false,
+      "time": 1717257600000,
+      "refs": []
+    },
+    {
+      "id": 85,
+      "uid": "b-acoustics-0-0-sub",
+      "parent": 84,
+      "text": "Subnote verifying acousticsfield calibration sample",
+      "isPage": false,
+      "time": 1717344000000,
+      "refs": []
+    },
+    {
+      "id": 86,
+      "uid": "b-acoustics-0-1",
+      "parent": 83,
+      "text": "Scalloped bracing shaved with thumbplane blades",
+      "isPage": false,
+      "time": 1717430400000,
+      "refs": []
+    },
+    {
+      "id": 87,
+      "uid": "b-acoustics-0-2",
+      "parent": 83,
+      "text": "Hideglue joints clamped across mahogany kerfing",
+      "isPage": false,
+      "time": 1717516800000,
+      "refs": []
+    },
+    {
+      "id": 88,
+      "uid": "b-acoustics-1",
+      "parent": 82,
+      "text": "Harpsichord quill voicing and jackrail setup",
+      "isPage": false,
+      "time": 1717603200000,
+      "refs": []
+    },
+    {
+      "id": 89,
+      "uid": "b-acoustics-1-0",
+      "parent": 88,
+      "text": "Delrin plectra tapered under magnifier lamp",
+      "isPage": false,
+      "time": 1717689600000,
+      "refs": []
+    },
+    {
+      "id": 90,
+      "uid": "b-acoustics-1-1",
+      "parent": 88,
+      "text": "Brass hitchpins tensioned over cypress wrestplank",
+      "isPage": false,
+      "time": 1717776000000,
+      "refs": []
+    },
+    {
+      "id": 91,
+      "uid": "b-acoustics-1-2",
+      "parent": 88,
+      "text": "Damper felt strips trimmed for crisp release",
+      "isPage": false,
+      "time": 1717862400000,
+      "refs": []
+    },
+    {
+      "id": 92,
+      "uid": "b-acoustics-2",
+      "parent": 82,
+      "text": "Pipe organ reed voicing and windchest leaks",
+      "isPage": false,
+      "time": 1717948800000,
+      "refs": []
+    },
+    {
+      "id": 93,
+      "uid": "b-acoustics-2-0",
+      "parent": 92,
+      "text": "Bellows counterweight tuned for steady windpressure",
+      "isPage": false,
+      "time": 1718035200000,
+      "refs": []
+    },
+    {
+      "id": 94,
+      "uid": "b-acoustics-2-1",
+      "parent": 92,
+      "text": "Tuning scrolls coiled atop spottedmetal flues",
+      "isPage": false,
+      "time": 1718121600000,
+      "refs": []
+    },
+    {
+      "id": 95,
+      "uid": "p-alpine",
+      "parent": null,
+      "text": "Alpine Trails",
+      "isPage": true,
+      "time": 1718208000000,
+      "refs": []
+    },
+    {
+      "id": 96,
+      "uid": "b-alpine-0",
+      "parent": 95,
+      "text": "Glacier moraine ridge traverse waypoints",
+      "isPage": false,
+      "time": 1718294400000,
+      "refs": []
+    },
+    {
+      "id": 97,
+      "uid": "b-alpine-0-0",
+      "parent": 96,
+      "text": "Crampon frontpoints biting firm neve snowfields",
+      "isPage": false,
+      "time": 1718380800000,
+      "refs": []
+    },
+    {
+      "id": 98,
+      "uid": "b-alpine-0-0-sub",
+      "parent": 97,
+      "text": "Subnote verifying alpinefield calibration sample",
+      "isPage": false,
+      "time": 1718467200000,
+      "refs": []
+    },
+    {
+      "id": 99,
+      "uid": "b-alpine-0-1",
+      "parent": 96,
+      "text": "Bivouac ledge tucked beneath granodiorite overhang",
+      "isPage": false,
+      "time": 1718553600000,
+      "refs": []
+    },
+    {
+      "id": 100,
+      "uid": "b-alpine-0-2",
+      "parent": 96,
+      "text": "Cairn markers spaced along scree switchbacks",
+      "isPage": false,
+      "time": 1718640000000,
+      "refs": []
+    },
+    {
+      "id": 101,
+      "uid": "b-alpine-1",
+      "parent": 95,
+      "text": "Watershed snowpack telemetry and melt curves",
+      "isPage": false,
+      "time": 1718726400000,
+      "refs": []
+    },
+    {
+      "id": 102,
+      "uid": "b-alpine-1-0",
+      "parent": 101,
+      "text": "Pillow transducer logging snowwater equivalent daily",
+      "isPage": false,
+      "time": 1718812800000,
+      "refs": []
+    },
+    {
+      "id": 103,
+      "uid": "b-alpine-1-1",
+      "parent": 101,
+      "text": "Subalpine tarn iceout dates compared across decades",
+      "isPage": false,
+      "time": 1718899200000,
+      "refs": []
+    },
+    {
+      "id": 104,
+      "uid": "b-alpine-1-2",
+      "parent": 101,
+      "text": "Avalanche crown profiles inspected with loupe",
+      "isPage": false,
+      "time": 1718985600000,
+      "refs": []
+    },
+    {
+      "id": 105,
+      "uid": "b-alpine-2",
+      "parent": 95,
+      "text": "Backcountry timberline shelter maintenance",
+      "isPage": false,
+      "time": 1719072000000,
+      "refs": []
+    },
+    {
+      "id": 106,
+      "uid": "b-alpine-2-0",
+      "parent": 105,
+      "text": "Cedar shakes patched across windward gable roof",
+      "isPage": false,
+      "time": 1719158400000,
+      "refs": []
+    },
+    {
+      "id": 107,
+      "uid": "b-alpine-2-1",
+      "parent": 105,
+      "text": "Castiron woodstove chimney swept before November",
+      "isPage": false,
+      "time": 1719244800000,
+      "refs": []
+    },
+    {
+      "id": 108,
+      "uid": "p-minerals",
+      "parent": null,
+      "text": "Mineral Specimens",
+      "isPage": true,
+      "time": 1719331200000,
+      "refs": []
+    },
+    {
+      "id": 109,
+      "uid": "b-minerals-0",
+      "parent": 108,
+      "text": "Pegmatite pocket crystal habit catalog",
+      "isPage": false,
+      "time": 1719417600000,
+      "refs": []
+    },
+    {
+      "id": 110,
+      "uid": "b-minerals-0-0",
+      "parent": 109,
+      "text": "Tourmaline prisms showing dichroic green zoning",
+      "isPage": false,
+      "time": 1719504000000,
+      "refs": []
+    },
+    {
+      "id": 111,
+      "uid": "b-minerals-0-0-sub",
+      "parent": 110,
+      "text": "Subnote verifying mineralsfield calibration sample",
+      "isPage": false,
+      "time": 1719590400000,
+      "refs": []
+    },
+    {
+      "id": 112,
+      "uid": "b-minerals-0-1",
+      "parent": 109,
+      "text": "Beryl hexagonal columns embedded inside albite",
+      "isPage": false,
+      "time": 1719676800000,
+      "refs": []
+    },
+    {
+      "id": 113,
+      "uid": "b-minerals-0-2",
+      "parent": 109,
+      "text": "Smoky quartzite matrix cleaned in oxalic bath",
+      "isPage": false,
+      "time": 1719763200000,
+      "refs": []
+    },
+    {
+      "id": 114,
+      "uid": "b-minerals-1",
+      "parent": 108,
+      "text": "Polarizing petrographic thinsection slides",
+      "isPage": false,
+      "time": 1719849600000,
+      "refs": []
+    },
+    {
+      "id": 115,
+      "uid": "b-minerals-1-0",
+      "parent": 114,
+      "text": "Olivine phenocrysts gleaming with high birefringence",
+      "isPage": false,
+      "time": 1719936000000,
+      "refs": []
+    },
+    {
+      "id": 116,
+      "uid": "b-minerals-1-1",
+      "parent": 114,
+      "text": "Plagioclase twinning lamellae aligned under crosshairs",
+      "isPage": false,
+      "time": 1720022400000,
+      "refs": []
+    },
+    {
+      "id": 117,
+      "uid": "b-minerals-1-2",
+      "parent": 114,
+      "text": "Garnet porphyroblasts rimmed by biotite mica",
+      "isPage": false,
+      "time": 1720108800000,
+      "refs": []
+    },
+    {
+      "id": 118,
+      "uid": "b-minerals-2",
+      "parent": 108,
+      "text": "Fluorescent cabinet ultraviolet lamp trials",
+      "isPage": false,
+      "time": 1720195200000,
+      "refs": []
+    },
+    {
+      "id": 119,
+      "uid": "b-minerals-2-0",
+      "parent": 118,
+      "text": "Willemite veins glowing vivid chartreuse emerald",
+      "isPage": false,
+      "time": 1720281600000,
+      "refs": []
+    },
+    {
+      "id": 120,
+      "uid": "b-minerals-2-1",
+      "parent": 118,
+      "text": "Calcite rhombohedra phosphorescing after shortwave",
+      "isPage": false,
+      "time": 1720368000000,
+      "refs": []
+    },
+    {
+      "id": 121,
+      "uid": "p-textiles",
+      "parent": null,
+      "text": "Textile Looms",
+      "isPage": true,
+      "time": 1720454400000,
+      "refs": []
+    },
+    {
+      "id": 122,
+      "uid": "b-textiles-0",
+      "parent": 121,
+      "text": "Countermarch floorloom warp beaming sequence",
+      "isPage": false,
+      "time": 1720540800000,
+      "refs": []
+    },
+    {
+      "id": 123,
+      "uid": "b-textiles-0-0",
+      "parent": 122,
+      "text": "Heddle shafts threaded for herringbone twill",
+      "isPage": false,
+      "time": 1720627200000,
+      "refs": []
+    },
+    {
+      "id": 124,
+      "uid": "b-textiles-0-0-sub",
+      "parent": 123,
+      "text": "Subnote verifying textilesfield calibration sample",
+      "isPage": false,
+      "time": 1720713600000,
+      "refs": []
+    },
+    {
+      "id": 125,
+      "uid": "b-textiles-0-1",
+      "parent": 122,
+      "text": "Raddle spacing checked against reed dentage",
+      "isPage": false,
+      "time": 1720800000000,
+      "refs": []
+    },
+    {
+      "id": 126,
+      "uid": "b-textiles-0-2",
+      "parent": 122,
+      "text": "Shuttle bobbins wound with unbleached linen",
+      "isPage": false,
+      "time": 1720886400000,
+      "refs": []
+    },
+    {
+      "id": 127,
+      "uid": "b-textiles-1",
+      "parent": 121,
+      "text": "Botanical dyebath mordant recipe ledger",
+      "isPage": false,
+      "time": 1720972800000,
+      "refs": []
+    },
+    {
+      "id": 128,
+      "uid": "b-textiles-1-0",
+      "parent": 127,
+      "text": "Madder roots simmered below scalding threshold",
+      "isPage": false,
+      "time": 1721059200000,
+      "refs": []
+    },
+    {
+      "id": 129,
+      "uid": "b-textiles-1-1",
+      "parent": 127,
+      "text": "Indigo fructose vat reduced to ambergreen",
+      "isPage": false,
+      "time": 1721145600000,
+      "refs": []
+    },
+    {
+      "id": 130,
+      "uid": "b-textiles-1-2",
+      "parent": 127,
+      "text": "Weld luteolin producing bright saffron skeins",
+      "isPage": false,
+      "time": 1721232000000,
+      "refs": []
+    },
+    {
+      "id": 131,
+      "uid": "b-textiles-2",
+      "parent": 121,
+      "text": "Handspinning drop spindle twist calibration",
+      "isPage": false,
+      "time": 1721318400000,
+      "refs": []
+    },
+    {
+      "id": 132,
+      "uid": "b-textiles-2-0",
+      "parent": 131,
+      "text": "Merino roving drafted into worsted three-ply",
+      "isPage": false,
+      "time": 1721404800000,
+      "refs": []
+    },
+    {
+      "id": 133,
+      "uid": "b-textiles-2-1",
+      "parent": 131,
+      "text": "Niddy noddy skeins scoured in lukewarm suds",
+      "isPage": false,
+      "time": 1721491200000,
+      "refs": []
+    },
+    {
+      "id": 134,
+      "uid": "p-apiary",
+      "parent": null,
+      "text": "Apiary Ledger",
+      "isPage": true,
+      "time": 1721577600000,
+      "refs": []
+    },
+    {
+      "id": 135,
+      "uid": "b-apiary-0",
+      "parent": 134,
+      "text": "Langstroth broodbox spring inspection sheets",
+      "isPage": false,
+      "time": 1721664000000,
+      "refs": []
+    },
+    {
+      "id": 136,
+      "uid": "b-apiary-0-0",
+      "parent": 135,
+      "text": "Capped brood frames displaying compact oval pattern",
+      "isPage": false,
+      "time": 1721750400000,
+      "refs": []
+    },
+    {
+      "id": 137,
+      "uid": "b-apiary-0-0-sub",
+      "parent": 136,
+      "text": "Subnote verifying apiaryfield calibration sample",
+      "isPage": false,
+      "time": 1721836800000,
+      "refs": []
+    },
+    {
+      "id": 138,
+      "uid": "b-apiary-0-1",
+      "parent": 135,
+      "text": "Pollen stores glistening orange beside nectar arcs",
+      "isPage": false,
+      "time": 1721923200000,
+      "refs": []
+    },
+    {
+      "id": 139,
+      "uid": "b-apiary-0-2",
+      "parent": 135,
+      "text": "Propolis seals loosened gently using hive tool",
+      "isPage": false,
+      "time": 1722009600000,
+      "refs": []
+    },
+    {
+      "id": 140,
+      "uid": "b-apiary-1",
+      "parent": 134,
+      "text": "Forage bloom phenology and scalehive weights",
+      "isPage": false,
+      "time": 1722096000000,
+      "refs": []
+    },
+    {
+      "id": 141,
+      "uid": "b-apiary-1-0",
+      "parent": 140,
+      "text": "Blackberry brambles driving peak June nectarflow",
+      "isPage": false,
+      "time": 1722182400000,
+      "refs": []
+    },
+    {
+      "id": 142,
+      "uid": "b-apiary-1-1",
+      "parent": 140,
+      "text": "Buckwheat blossoms yielding dark molasses honey",
+      "isPage": false,
+      "time": 1722268800000,
+      "refs": []
+    },
+    {
+      "id": 143,
+      "uid": "b-apiary-1-2",
+      "parent": 140,
+      "text": "Clover pasture meadows buzzing through midsummer",
+      "isPage": false,
+      "time": 1722355200000,
+      "refs": []
+    },
+    {
+      "id": 144,
+      "uid": "b-apiary-2",
+      "parent": 134,
+      "text": "Beeswax rendering and candle dipping bench",
+      "isPage": false,
+      "time": 1722441600000,
+      "refs": []
+    },
+    {
+      "id": 145,
+      "uid": "b-apiary-2-0",
+      "parent": 144,
+      "text": "Cappings melted inside solar waxmelter tray",
+      "isPage": false,
+      "time": 1722528000000,
+      "refs": []
+    },
+    {
+      "id": 146,
+      "uid": "b-apiary-2-1",
+      "parent": 144,
+      "text": "Braided cotton wicks primed in filtered tallow",
+      "isPage": false,
+      "time": 1722614400000,
+      "refs": []
+    },
+    {
+      "id": 147,
+      "uid": "p-cross",
+      "parent": null,
+      "text": "Workshop Index",
+      "isPage": true,
+      "time": 1722700800000,
+      "refs": []
+    },
+    {
+      "id": 148,
+      "uid": "b-cross-pageref",
+      "parent": 147,
+      "text": "Cross check [[Botanical Archive]] with [[Marine Atlas]] lantern notes",
+      "isPage": false,
+      "time": 1722787200000,
+      "refs": [
+        1,
+        18
+      ]
+    },
+    {
+      "id": 149,
+      "uid": "b-cross-blockref",
+      "parent": 147,
+      "text": "Quoted reference to ((b-ceramics-0)) and cobaltine glaze trials",
+      "isPage": false,
+      "time": 1722873600000,
+      "refs": [
+        53
+      ]
+    },
+    {
+      "id": 150,
+      "uid": "b-cross-code1",
+      "parent": 147,
+      "text": "```js\nconst bryophyte = \"codeblockonly\";\nconst hydrothermal = 42;\n```",
+      "isPage": false,
+      "time": 1722960000000,
+      "refs": []
+    },
+    {
+      "id": 151,
+      "uid": "b-cross-code2",
+      "parent": 147,
+      "text": "  ```python\n# indented fenced code block\ntourmaline = \"ignored_in_default_search\"\n```",
+      "isPage": false,
+      "time": 1723046400000,
+      "refs": []
+    },
+    {
+      "id": 152,
+      "uid": "p-quality",
+      "parent": null,
+      "text": "Quality Benchmark Notes",
+      "isPage": true,
+      "time": 1723132800000,
+      "refs": []
+    },
+    {
+      "id": 153,
+      "uid": "b-qual-exact",
+      "parent": 152,
+      "text": "Compact bench note on lantern optics",
+      "isPage": false,
+      "time": 1723219200000,
+      "refs": []
+    },
+    {
+      "id": 154,
+      "uid": "b-qual-exact-1",
+      "parent": 153,
+      "text": "Pure cobalt glass prism tested at dusk",
+      "isPage": false,
+      "time": 1723305600000,
+      "refs": []
+    },
+    {
+      "id": 155,
+      "uid": "b-qual-exact-2",
+      "parent": 153,
+      "text": "Clear quartz lens mounted in brass ring",
+      "isPage": false,
+      "time": 1723392000000,
+      "refs": []
+    },
+    {
+      "id": 156,
+      "uid": "b-qual-loose",
+      "parent": 152,
+      "text": "Large catalog mentioning lanternfish and cobaltine",
+      "isPage": false,
+      "time": 1723478400000,
+      "refs": []
+    },
+    {
+      "id": 157,
+      "uid": "b-qual-loose-1",
+      "parent": 156,
+      "text": "Unlanterned corridor beside quartzite wall",
+      "isPage": false,
+      "time": 1723564800000,
+      "refs": []
+    },
+    {
+      "id": 158,
+      "uid": "b-qual-loose-2",
+      "parent": 156,
+      "text": "Extra filler entry one for branch size",
+      "isPage": false,
+      "time": 1723651200000,
+      "refs": []
+    },
+    {
+      "id": 159,
+      "uid": "b-qual-loose-3",
+      "parent": 156,
+      "text": "Extra filler entry two for branch size",
+      "isPage": false,
+      "time": 1723737600000,
+      "refs": []
+    },
+    {
+      "id": 160,
+      "uid": "b-qual-loose-4",
+      "parent": 156,
+      "text": "Extra filler entry three for branch size",
+      "isPage": false,
+      "time": 1723824000000,
+      "refs": []
+    },
+    {
+      "id": 161,
+      "uid": "b-qual-loose-5",
+      "parent": 156,
+      "text": "Extra filler entry four for branch size",
+      "isPage": false,
+      "time": 1723910400000,
+      "refs": []
+    }
+  ]
+}
