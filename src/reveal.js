@@ -188,8 +188,13 @@ export function createRevealController({
     const attempt = () => {
       if (myGen !== generation) return true;
       const article = ownerDoc.querySelector(".roam-article");
-      const firstEl = article?.querySelector(blockSelector(uids[0]));
-      if (!article || !firstEl) return false;
+      if (!article) return false;
+      let firstEl = null;
+      for (const uid of uids) {
+        firstEl = article.querySelector(blockSelector(uid));
+        if (firstEl) break;
+      }
+      if (!firstEl) return false;
       stopWaiting();
       flash(article, normalized, firstEl);
       return true;

@@ -118,7 +118,9 @@ function openTarget(roamApi, target, sidebar) {
 
 function refToken(original, title) {
   if (original.startsWith("#[[")) return `#[[${title}]]`;
-  if (original.startsWith("#")) return /[\s[\]]/.test(title) ? `#[[${title}]]` : `#${title}`;
+  if (original.startsWith("#")) {
+    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
+  }
   return `[[${title}]]`;
 }
 
@@ -129,18 +131,19 @@ export function applySuggestions(text, items) {
   const refs = new Map();
   for (const item of items || []) {
     if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
-    (item.kind === "ref" ? refs : words).set(item.term, item.suggestion);
+    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
+    else words.set(item.term, item.suggestion);
   }
   const edits = [];
   for (const span of parseQuery(text).spans) {
     if (span.excluded || span.ignored) continue;
     if (span.kind === "word" && !span.quoted && words.has(span.term)) {
       edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
-    } else if (span.kind === "ref" && refs.has(span.term)) {
+    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
       edits.push({
         start: span.start,
         end: span.end,
-        value: refToken(text.slice(span.start, span.end), refs.get(span.term)),
+        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase())),
       });
     }
   }
@@ -433,8 +436,11 @@ export function createSearchWindow({
   }
 
   function evidenceUidsOf(result) {
-    const uids = (result.evidence || []).filter((ev) => ev?.uid).map((ev) => ev.uid);
+    const uids = [];
     if (!result.isPage && Array.isArray(result.marks) && result.marks.includes(0)) uids.push(result.uid);
+    const real = (result.evidence || []).filter((ev) => ev?.uid && !ev.viaRef);
+    real.sort((a, b) => (a.mark ?? 0) - (b.mark ?? 0));
+    for (const ev of real) uids.push(ev.uid);
     return uids;
   }
 
@@ -659,7 +665,15 @@ export function createSearchWindow({
   function missingReason(response) {
     const first = (response.missing || [])[0];
     const term = first === undefined ? undefined : response.query.terms?.[first];
-    if (term?.kind === "ref") return `No page named "${term.title}".`;
+    if (term?.kind === "ref" && (response.unresolvedRefs || []).includes(term.title)) {
+      return `No page named "${term.title}".`;
+    }
+    const word = (response.missingTerms || [])[0];
+    if (first !== undefined && word !== undefined && (response.missingFiltered || []).includes(first)) {
+      return (response.scopes || []).length > 0
+        ? `No "${word}" inside the scope.`
+        : `No "${word}" outside the excluded branches.`;
+    }
     if ((response.missingTerms || []).length > 0) return `No block or page has "${response.missingTerms[0]}".`;
     return `These words never meet within ${response.levels} levels.`;
   }
@@ -770,12 +784,32 @@ export function createSearchWindow({
     return true;
   }
 
-  function completePinnedOpen(text, response) {
+  // Seen uids and refreshed uids are both ranked without frecency, so "N new" compares like with like.
+  async function topUidsWithoutFrecency(text) {
+    try {
+      const out = await searchSession.search(text, {
+        ...searchOptions(getSettings()),
+        limit: SEEN_MAX,
+        uidsOnly: true,
+        frecency: false,
+        standalone: true,
+        isCancelled: () => closed,
+      });
+      if (!out || out.cancelled || !Array.isArray(out.topUids)) return null;
+      return out.topUids;
+    } catch {
+      return null;
+    }
+  }
+
+  async function completePinnedOpen(text, response) {
     if (pendingPinnedOpen === null || pendingPinnedOpen !== text) return;
     pendingPinnedOpen = null;
     if (!canPin(settingsApi)) return;
+    const uids = await topUidsWithoutFrecency(text);
+    if (closed || uids === null) return;
     const next = markPinnedOpened(loadPinned(settingsApi), text, {
-      uids: lastRendered ? lastRendered.uids : [],
+      uids,
       total: response.total,
       now: Date.now(),
     });
@@ -803,7 +837,7 @@ export function createSearchWindow({
       if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;
       renderResults(response, trimmed);
-      completePinnedOpen(trimmed, response);
+      void completePinnedOpen(trimmed, response);
       if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId);
     } catch (error) {
       if (closed || myRunId !== searchRunId) return;
@@ -900,6 +934,7 @@ export function createSearchWindow({
           ...searchOptions(currentSettings),
           limit: SEEN_MAX,
           uidsOnly: true,
+          frecency: false,
           isCancelled: () => closed || token !== refreshToken,
         });
       } catch {
@@ -931,28 +966,31 @@ export function createSearchWindow({
       const row = mode === "saved" ? savedRows[selectedIndex] : null;
       if (!row || row.kind !== "pinned") return;
       const index = selectedIndex;
-      await savePinned(settingsApi, unpinSearch(loadPinned(settingsApi), row.query));
+      const removed = await savePinned(settingsApi, unpinSearch(loadPinned(settingsApi), row.query));
       if (closed) return;
-      showSaved(index);
-      flashMessage("Unpinned");
+      if (!input.value.trim()) showSaved(index);
+      flashMessage(removed ? "Unpinned" : "Could not save");
       return;
     }
     if (mode !== "results" || !lastRendered || lastRendered.text !== text) {
       flashMessage("Search first, then pin");
       return;
     }
-    const outcome = pinSearch(loadPinned(settingsApi), {
-      query: text,
-      uids: lastRendered.uids,
-      total: lastRendered.total,
-      now: Date.now(),
-    });
-    if (outcome.status === "full") {
+    const pinArgs = { query: text, uids: lastRendered.uids, total: lastRendered.total, now: Date.now() };
+    const first = pinSearch(loadPinned(settingsApi), pinArgs);
+    if (first.status === "full") {
       flashMessage(`Pinned searches are full (${PINNED_MAX})`);
       return;
     }
-    if (outcome.status === "exists") {
+    if (first.status === "exists") {
       flashMessage("Already pinned");
+      return;
+    }
+    const seeded = await topUidsWithoutFrecency(text);
+    if (closed) return;
+    const outcome = pinSearch(loadPinned(settingsApi), seeded === null ? pinArgs : { ...pinArgs, uids: seeded });
+    if (outcome.status !== "pinned") {
+      flashMessage(outcome.status === "full" ? `Pinned searches are full (${PINNED_MAX})` : "Already pinned");
       return;
     }
     const saved = await savePinned(settingsApi, outcome.list);
@@ -975,6 +1013,7 @@ export function createSearchWindow({
   }
 
   function handleKeydown(event) {
+    cancelRefresh();
     if (event.isComposing || event.keyCode === 229) return;
 
     if (event.key === "Escape") {

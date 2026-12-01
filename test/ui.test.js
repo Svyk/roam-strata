@@ -831,11 +831,37 @@ test("an unresolved scope says No page named and an unresolved ref include names
 
   const terms = [{ kind: "ref", term: "Recipe", title: "Recipe", raw: "[[Recipe]]" }, ...words("stew")];
   const missing = openWindow({
-    respond: () => ({ ...makeResponse(terms), total: 0, results: [], missing: [0], missingTerms: ["Recipe"] }),
+    respond: () => ({ ...makeResponse(terms), total: 0, results: [], missing: [0], missingTerms: ["Recipe"], unresolvedRefs: ["Recipe"] }),
   });
   await runQuery(missing, "[[Recipe]] stew");
   assert.equal(findByClass(missing.handle.dialog, "strata-empty")[0].textContent, 'No page named "Recipe".');
   missing.handle.close();
+});
+
+test("a word or page that exists but is filtered out says so, and only an unresolved page says No page named", async () => {
+  const empty = (extra) => ({ ...makeResponse(words("statin")), total: 0, results: [], missing: [0], missingTerms: ["statin"], ...extra });
+  const scoped = openWindow({ respond: () => empty({ missingFiltered: [0], scopes: ["Peter Attia"] }) });
+  await runQuery(scoped, "statin in:[[Peter Attia]]");
+  assert.equal(findByClass(scoped.handle.dialog, "strata-empty")[0].textContent, 'No "statin" inside the scope.');
+  scoped.handle.close();
+
+  const excluded = openWindow({ respond: () => empty({ missingFiltered: [0] }) });
+  await runQuery(excluded, "statin -[[Archive]]");
+  assert.equal(findByClass(excluded.handle.dialog, "strata-empty")[0].textContent, 'No "statin" outside the excluded branches.');
+  excluded.handle.close();
+
+  const absent = openWindow({ respond: () => empty({ missingFiltered: [] }) });
+  await runQuery(absent, "statin in:[[Peter Attia]]");
+  assert.equal(findByClass(absent.handle.dialog, "strata-empty")[0].textContent, 'No block or page has "statin".');
+  absent.handle.close();
+
+  const terms = [{ kind: "ref", term: "Recipes", title: "recipes", raw: "[[recipes]]" }];
+  const resolved = openWindow({
+    respond: () => ({ ...makeResponse(terms), total: 0, results: [], missing: [0], missingTerms: ["Recipes"], missingFiltered: [0], scopes: ["Work"], unresolvedRefs: [] }),
+  });
+  await runQuery(resolved, "[[recipes]] in:[[Work]]");
+  assert.equal(findByClass(resolved.handle.dialog, "strata-empty")[0].textContent, 'No "Recipes" inside the scope.');
+  resolved.handle.close();
 });
 
 test("the hint names pinning and page syntax and stays one line", () => {
@@ -879,6 +905,19 @@ test("applySuggestions replaces the exact span of every suggested token and noth
     "a hashtag cannot hold a space",
   );
   assert.equal(applySuggestions("pepper", []), "pepper");
+  assert.equal(
+    applySuggestions("[[recipe]] #Recipe", [{ term: "Recipe", suggestion: "Recipes", kind: "ref" }]),
+    "[[Recipes]] #Recipes",
+    "refs match whatever the case the page was typed in",
+  );
+  assert.equal(
+    applySuggestions("#Recipe and #Meal", [
+      { term: "Recipe", suggestion: "Recipes.", kind: "ref" },
+      { term: "Meal", suggestion: "Meals)", kind: "ref" },
+    ]),
+    "#[[Recipes.]] and #[[Meals)]]",
+    "a hashtag cannot end in punctuation",
+  );
 });
 
 test("suggestions patch the status line, Tab (preventDefault) and a click replace the spans and search again", async () => {
@@ -974,6 +1013,28 @@ test("Alt+P (by event.code) pins the current query seeded from the top results; 
   off.handle.close();
 });
 
+test("Alt+P seeds the pin from a frecency-free uids pass, not from the displayed rows", async () => {
+  const settingsApi = fakeSettingsApi();
+  const env = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    respond: (text, options) => (options.uidsOnly
+      ? { cancelled: false, total: 1, topUids: ["plain1", "b1"], results: [], hasMore: false }
+      : makeResponse(words("pepper", "salt"))),
+  });
+  await runQuery(env, "pepper salt");
+  env.key({ key: "π", code: "KeyP", altKey: true });
+  await flush();
+  await flush();
+  const [entry] = settingsApi.store.get(SAVED_SETTING);
+  assert.deepEqual(entry.seenUids, ["plain1", "b1"]);
+  const seed = env.searches.find((item) => item.options.uidsOnly);
+  assert.equal(seed.options.frecency, false);
+  assert.equal(seed.options.limit, 50);
+  assert.equal(textOf(findByClass(env.handle.dialog, "strata-status")[0]), "Pinned");
+  env.handle.close();
+});
+
 test("empty input lists pinned rows then recent rows; Enter runs the query, Shift/Alt+Enter are ignored, preview is cleared", async () => {
   const settingsApi = fakeSettingsApi({
     pinned: [{ query: "pepper salt", pinnedAt: 1, seenUids: ["old"], total: 7, lastOpenedAt: 1 }],
@@ -1013,13 +1074,24 @@ test("opening a pinned row updates seenUids, total and lastOpenedAt when its sea
   const settingsApi = fakeSettingsApi({
     pinned: [{ query: "pepper salt", pinnedAt: 1, seenUids: ["old"], total: 7, lastOpenedAt: 1 }],
   });
-  const env = openWindow({ settingsApi, storage: fakeStorage(), respond: () => makeResponse(words("pepper", "salt")) });
+  const env = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    respond: (text, options) => (options.uidsOnly
+      ? { cancelled: false, total: 1, topUids: ["plain1", "plain2"], results: [], hasMore: false }
+      : makeResponse(words("pepper", "salt"))),
+  });
   env.key({ key: "Enter" });
   await flush();
+  await flush();
   const [entry] = settingsApi.store.get(SAVED_SETTING);
-  assert.deepEqual(entry.seenUids, ["b1"]);
+  assert.deepEqual(entry.seenUids, ["plain1", "plain2"], "seen uids come from the frecency-free pass, not the displayed rows");
   assert.equal(entry.total, 1);
   assert.ok(entry.lastOpenedAt > 1);
+  const seed = env.searches.find((item) => item.options.uidsOnly);
+  assert.equal(seed.options.frecency, false);
+  assert.equal(seed.options.limit, 50);
+  assert.equal(seed.options.standalone, true, "it must not cancel the loadMore of the displayed results");
   env.handle.close();
 });
 
@@ -1065,6 +1137,7 @@ test("pinned rows refresh in the background with uids only, show N new, and any 
   assert.equal(env.searches.length, 2);
   assert.deepEqual(env.searches.map((item) => item.options.uidsOnly), [true, true]);
   assert.equal(env.searches[0].options.limit, 50);
+  assert.equal(env.searches[0].options.frecency, false);
   assert.equal(typeof env.searches[0].options.isCancelled, "function");
   assert.deepEqual(findByClass(env.handle.dialog, "strata-saved-meta").map((el) => el.textContent), ["3 results · 1 new", "3 results · 2 new"]);
   env.handle.close();
@@ -1160,7 +1233,87 @@ test("a result opened with Enter unfolds closed ancestors first, then opens and 
   assert.deepEqual(order[1], ["expand", ["mid"]]);
   assert.deepEqual(env.roamCalls, [["block", "res1"]]);
   assert.equal(order[2], "reveal");
-  assert.deepEqual(starts[0], { resultUid: "res1", evidenceUids: ["ev1", "ev2", "res1"], terms: ["friday", "dentist", "clinic"] });
+  assert.deepEqual(starts[0], { resultUid: "res1", evidenceUids: ["res1", "ev1"], terms: ["friday", "dentist", "clinic"] });
+});
+
+test("reveal evidence is the mark-0 result first, then real evidence by mark, never a reference", async () => {
+  const starts = [];
+  const result = {
+    ...makeItem("res1", "Friday plan"),
+    marks: [0, 3, 1, 2],
+    evidence: [
+      { uid: "near", text: "a", mark: 1, terms: ["a"], viaRef: false },
+      { uid: "ref", text: "b", mark: 1, terms: ["b"], viaRef: true },
+      { uid: "far", text: "c", mark: 3, terms: ["c"], viaRef: false },
+      { uid: "mid", text: "d", mark: 2, terms: ["d"], viaRef: false },
+    ],
+  };
+  const env = openWindow({
+    reveal: { start: (plan) => starts.push(plan), clear() {} },
+    respond: () => makeResponse(words("a", "b", "c", "d"), { results: [result] }),
+    session: { revealPlan: async () => ({ ancestors: [], toExpand: [] }), expandBlocks: async () => 0 },
+  });
+  await runQuery(env, "a b c d");
+  env.key({ key: "Enter" });
+  await flush();
+  assert.deepEqual(starts[0].evidenceUids, ["res1", "near", "mid", "far"]);
+
+  const refOnly = { ...makeItem("res2", "Only a reference"), marks: [1], evidence: [{ uid: "ref", text: "b", mark: 1, terms: ["b"], viaRef: true }] };
+  const second = openWindow({
+    reveal: { start: (plan) => starts.push(plan), clear() {} },
+    respond: () => makeResponse(words("b"), { results: [refOnly] }),
+    session: { revealPlan: async () => ({ ancestors: [], toExpand: [] }), expandBlocks: async () => 0 },
+  });
+  await runQuery(second, "b");
+  const before = starts.length;
+  second.key({ key: "Enter" });
+  await flush();
+  assert.equal(starts.length, before + 1);
+  assert.deepEqual(starts.at(-1).evidenceUids, [], "a reference is never waited for, scrolled to or flashed");
+});
+
+test("Alt+P on a pinned row reports a failed save, and a keystroke during the save keeps the results on screen", async () => {
+  const pinned = [{ query: "a b", pinnedAt: 1, seenUids: [], total: 1, lastOpenedAt: 1 }];
+  const failing = fakeSettingsApi({ pinned });
+  failing.set = async () => {
+    throw new Error("no write");
+  };
+  const env = openWindow({ settingsApi: failing, storage: fakeStorage() });
+  env.key({ key: "p", code: "KeyP", altKey: true });
+  await flush();
+  assert.equal(env.statusText(), "Could not save");
+  assert.equal(findByClass(env.handle.dialog, "strata-saved-row").length, 1, "the row stays pinned");
+  env.handle.close();
+
+  const slow = fakeSettingsApi({ pinned });
+  const gate = deferred();
+  slow.set = async (key, value) => {
+    await gate.promise;
+    slow.store.set(key, value);
+  };
+  const typing = openWindow({ settingsApi: slow, storage: fakeStorage() });
+  typing.key({ key: "p", code: "KeyP", altKey: true });
+  typing.type("pepper");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(findByClass(typing.handle.dialog, "strata-row").length, 1);
+  gate.resolve();
+  await flush();
+  assert.equal(findByClass(typing.handle.dialog, "strata-saved-row").length, 0, "the saved list did not replace the results");
+  assert.equal(findByClass(typing.handle.dialog, "strata-row").length, 1);
+  typing.handle.close();
+});
+
+test("any key cancels the pending background refresh", async () => {
+  const env = openWindow({
+    settingsApi: fakeSettingsApi({ pinned: [{ query: "a b", pinnedAt: 1, seenUids: [], total: 1, lastOpenedAt: 1 }] }),
+    storage: fakeStorage(),
+    respond: () => ({ cancelled: false, total: 3, topUids: ["a"], results: [], hasMore: false }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  env.key({ key: "Shift" });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(env.searches.length, 0);
+  env.handle.close();
 });
 
 test("reveal is skipped for the sidebar, when the setting is off, and unfolds nothing for an evidence-line open", async () => {

@@ -125,6 +125,9 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
   assert.equal(tool.readOnly, true);
   assert.ok(tool.description.length > 0 && tool.description.length <= MAX_DESCRIPTION_LENGTH);
 
+  const queryHelp = tool.parameters.properties.query.description;
+  assert.ok(queryHelp.includes("[[Page]]") && queryHelp.includes("-[[Page]]") && queryHelp.includes("in:[[Page]]"));
+
   assert.deepEqual(tool.parameters, {
     type: "object",
     properties: {

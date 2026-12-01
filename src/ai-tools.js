@@ -105,7 +105,7 @@ function createSearchTool(runtime) {
       properties: {
         query: {
           type: "string",
-          description: 'Search words, "exact phrases", and -excluded terms.',
+          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, and in:[[Page]] to search one page only.',
         },
         levels: {
           type: "integer",

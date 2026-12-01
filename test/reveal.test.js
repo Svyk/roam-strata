@@ -264,3 +264,13 @@ test("the first evidence block is scrolled to about a third from the top", () =>
   // 100 + (850 - 50) - 900 / 3 = 600
   assert.equal(scroller.scrollTop, 600);
 });
+
+test("the first uid that is on screen is the one waited for and scrolled to", () => {
+  const article = createArticle([blockWithText("ev2", "alpha here")]);
+  const block = article.querySelector('.rm-block[data-block-uid="ev2"]');
+  const env = createEnv({ article });
+  env.controller.start({ resultUid: "res", evidenceUids: ["res", "ev1", "ev2"], terms: ["alpha"] });
+  assert.equal(env.observers.length, 0, "no wait: a later uid was already rendered");
+  assert.equal(env.highlights.get("strata-flash-t0").ranges.length, 1);
+  assert.equal(block.scrolled, 1, "scrolled to the rendered block");
+});
