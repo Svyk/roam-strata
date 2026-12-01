@@ -114,7 +114,7 @@ export function createSnapshotAdapter(snapshot) {
 
   // Matches roam-data.js:
   // - buildIndex().referrers includes ONLY block-to-block refs ([?x :block/string])
-  // - scanRef(pageId) includes blocks referencing pageId plus pageId itself
+  // - scanRefs(pageId) includes blocks referencing pageId plus pageId itself
   const referrers = new Map();
   const pageRefBlocks = new Map();
 
@@ -232,10 +232,33 @@ export function createSnapshotAdapter(snapshot) {
     },
 
     async pageTitles() {
-      return pagesList.map((p) => [p.id, p.text]);
+      const exact = new Map();
+      const seenLower = new Map();
+      for (const p of pagesList) {
+        exact.set(p.text, p.id);
+        const lower = p.text.toLowerCase();
+        seenLower.set(lower, seenLower.has(lower) ? null : p.id);
+      }
+      const lower = new Map();
+      for (const [key, id] of seenLower) {
+        if (id !== null) lower.set(key, id);
+      }
+      return { exact, lower };
     },
 
-    async scanRef(pageId) {
+    async pageCount() {
+      return pagesList.length;
+    },
+
+    async allBlockStrings() {
+      const out = [];
+      for (const node of nodeById.values()) {
+        if (!node.isPage && typeof node.text === "string") out.push(node.text);
+      }
+      return out;
+    },
+
+    async scanRefs(pageId) {
       const blocks = [];
       const blockTimes = [];
       const refList = pageRefBlocks.get(pageId) || [];

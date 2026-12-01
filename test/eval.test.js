@@ -67,19 +67,20 @@ test("snapshot adapter implements the full spec §2 contract accurately", async 
   );
   assert.equal(index.referrers.has(uidMap.get("p-botany")), false);
 
-  // scanRef(pageId) returns referencing blocks plus the page itself with parallel times.
-  const botanyRef = await adapter.scanRef(uidMap.get("p-botany"));
+  // scanRefs(pageId) returns referencing blocks plus the page itself with parallel times.
+  const botanyRef = await adapter.scanRefs(uidMap.get("p-botany"));
   assert.deepEqual(botanyRef.blocks, [uidMap.get("b-cross-pageref")]);
   assert.equal(botanyRef.blockTimes.length, botanyRef.blocks.length);
   assert.deepEqual(botanyRef.pages, [uidMap.get("p-botany")]);
   assert.equal(botanyRef.pageTimes.length, 1);
   assert.ok(botanyRef.pageTimes[0] > 0);
 
-  // pageTitles returns all pages as [id, title] pairs.
+  // pageTitles returns { exact, lower } maps from title to page id, like roam-data.js.
   const titles = await adapter.pageTitles();
-  assert.ok(titles.length >= 10);
-  const titleById = new Map(titles);
-  assert.equal(titleById.get(uidMap.get("p-botany")), "Botanical Archive");
+  assert.ok(titles.exact.size >= 10);
+  assert.equal(titles.exact.get("Botanical Archive"), uidMap.get("p-botany"));
+  assert.equal(titles.lower.get("botanical archive"), uidMap.get("p-botany"));
+  assert.equal(await adapter.pageCount(), titles.exact.size);
 
   // scanTerm returns parallel arrays and performs case-insensitive literal substring match.
   const scan = await adapter.scanTerm("LANTERN");

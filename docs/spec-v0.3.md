@@ -67,7 +67,7 @@ Each included term (word, phrase or ref) has one index `i` for its color, in inp
   `[[Title, with comma]]` tokens. Not counted against the 4 exclude slots. A title is not hidden for a
   search that includes it as a ref term or as a scope. Status line shows `hidden: A, B` muted when any hidden
   branch removed at least one hit. `strata_search` applies Hidden branches and returns `hidden: [titles]`.
-- `p_i` denominators (§6.2) use the scoped node count when scopes are present: `|scopeNodes|`.
+- `p_i` denominators (§5.2) use the scoped node count when scopes are present: `|scopeNodes|`.
 
 ## 4. Narrowing as you type (`src/search.js`)
 
