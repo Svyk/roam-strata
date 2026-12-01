@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { rank } from "../src/engine.js";
+import { createComparator, DEFAULT_ORDER, rank } from "../src/engine.js";
 
 function makeGraph(parentEdges, refPairs = []) {
   const parentMap = new Map(parentEdges);
@@ -18,6 +18,12 @@ function makeGraph(parentEdges, refPairs = []) {
     return refs ? [real, ...refs] : [real];
   };
   return { parentOf, parentsOf };
+}
+
+// The v0.2 fields of a result; the v0.3 ranking keys have their own tests.
+function core(result) {
+  const { id, units, points, marks, evidence, viaRef } = result;
+  return { id, units, points, marks, evidence, viaRef };
 }
 
 function makeTree(edges) {
@@ -50,7 +56,7 @@ test("worked example 1: single block holds all three terms -> 3000", () => {
 
   assert.equal(out.total, 1);
   assert.deepEqual(out.missing, []);
-  assert.deepEqual(out.results[0], {
+  assert.deepEqual(core(out.results[0]), {
     id: 2,
     units: 300_000_000,
     points: 3000,
@@ -80,7 +86,7 @@ test("worked example 2: parent holds pepper and steak, child holds salt -> 2100"
   });
 
   assert.equal(out.total, 1);
-  assert.deepEqual(out.results[0], {
+  assert.deepEqual(core(out.results[0]), {
     id: 2,
     units: 210_000_000,
     points: 2100,
@@ -114,7 +120,7 @@ test("worked example 3: terms split across two branches under salad -> 210", () 
   });
 
   assert.equal(out.total, 1);
-  assert.deepEqual(out.results[0], {
+  assert.deepEqual(core(out.results[0]), {
     id: 2,
     units: 21_000_000,
     points: 210,
@@ -150,7 +156,7 @@ test("spec 2.1 example: block reference across pages meets at Friday plan (mark 
   });
 
   assert.equal(out.total, 1);
-  assert.deepEqual(out.results[0], {
+  assert.deepEqual(core(out.results[0]), {
     id: 11,
     units: 101_000_000,
     points: 1010,
@@ -581,11 +587,50 @@ function buildRealDepths(rootId, realChildrenOf, maxLevels) {
   return depths;
 }
 
-function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits, maxLevels, skip }) {
+// Spec 5.2 term, written once here so the oracle and the engine round the same way.
+function significanceTerm(count, p) {
+  if (!(p > 0 && p < 1)) return 0;
+  return -Math.log(-Math.expm1(count * Math.log1p(-p)));
+}
+
+function compareByKeys(keys) {
+  const value = (item, key) => (key === "floorSignificance" ? Math.floor(item.significance) : item[key]);
+  return (a, b) => {
+    for (const key of keys) {
+      const diff = value(b, key) - value(a, key);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  };
+}
+
+function bruteForceRankGraph({
+  nodes,
+  downOf,
+  parentOf,
+  includeHits,
+  excludeHits,
+  maxLevels,
+  skip,
+  excludedNodes,
+  scopeNodes,
+  includeQuality,
+  nodeCount,
+  times,
+  frecency,
+  order,
+}) {
   const termCount = includeHits.length;
   const hasSkip = skip && skip.size > 0;
-  const incSets = includeHits.map((list) => new Set(hasSkip ? list.filter((id) => !skip.has(id)) : list));
+  const dropped = (id) => (
+    (hasSkip && skip.has(id)) || excludedNodes.has(id) || (scopeNodes !== null && !scopeNodes.has(id))
+  );
+  const incSets = includeHits.map((list) => new Set(list.filter((id) => !dropped(id))));
   const excSets = excludeHits.map((list) => new Set(hasSkip ? list.filter((id) => !skip.has(id)) : list));
+  const qualityOf = (i, id) => {
+    const source = includeQuality[i];
+    return typeof source === "number" ? source : (source.get(id) ?? 1);
+  };
 
   const missing = [];
   for (let i = 0; i < termCount; i += 1) {
@@ -602,8 +647,12 @@ function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits
     }
   }
 
+  const universe = scopeNodes !== null ? scopeNodes.size : nodeCount;
   const candidates = new Map();
   for (const rootId of nodes) {
+    if (excludedNodes.has(rootId)) continue;
+    if (scopeNodes !== null && !scopeNodes.has(rootId)) continue;
+
     const bestMarks = new Array(termCount).fill(Infinity);
     const bestEvidence = new Array(termCount).fill(-1);
     let excluded = false;
@@ -615,11 +664,15 @@ function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits
     while (head < queue.length) {
       const [curr, depth] = queue[head++];
       for (let i = 0; i < termCount; i += 1) {
-        if (incSets[i].has(curr)) {
-          if (depth < bestMarks[i] || (depth === bestMarks[i] && curr > bestEvidence[i])) {
-            bestMarks[i] = depth;
-            bestEvidence[i] = curr;
-          }
+        if (!incSets[i].has(curr)) continue;
+        const better = depth < bestMarks[i]
+          || (depth === bestMarks[i] && (
+            qualityOf(i, curr) > qualityOf(i, bestEvidence[i])
+            || (qualityOf(i, curr) === qualityOf(i, bestEvidence[i]) && curr > bestEvidence[i])
+          ));
+        if (better) {
+          bestMarks[i] = depth;
+          bestEvidence[i] = curr;
         }
       }
       for (let j = 0; j < excSets.length; j += 1) {
@@ -645,12 +698,23 @@ function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits
     for (const m of bestMarks) units += 10 ** (8 - m);
     const realDepths = buildRealDepths(rootId, realChildrenOf, maxLevels);
     const viaRef = bestEvidence.map((evId, i) => realDepths.get(evId) !== bestMarks[i]);
+    const qualities = bestEvidence.map((evId, i) => qualityOf(i, evId));
+    let significance = 0;
+    for (let i = 0; i < termCount; i += 1) {
+      const within = buildRealDepths(rootId, realChildrenOf, bestMarks[i]);
+      significance += significanceTerm(within.size, universe > 0 ? incSets[i].size / universe : 0);
+    }
     candidates.set(rootId, {
       id: rootId,
       units,
       points: units / 100_000,
       marks: bestMarks,
       evidence: bestEvidence,
+      qualities,
+      quality: qualities.reduce((sum, q) => sum + q, 0),
+      significance,
+      recency: Math.max(...bestEvidence.map((evId) => times.get(evId) ?? 0)),
+      frecency: frecency.get(rootId) ?? 0,
       viaRef,
     });
   }
@@ -684,14 +748,24 @@ function bruteForceRankGraph({ nodes, downOf, parentOf, includeHits, excludeHits
   for (const [id, res] of candidates) {
     if (!hidden.has(id)) results.push(res);
   }
-  results.sort((a, b) => (b.units - a.units) || (b.id - a.id));
+  results.sort(compareByKeys(order));
   return { results, total: results.length, missing: [] };
 }
+
+const ORDER_VARIANTS = [
+  DEFAULT_ORDER,
+  ["units", "id"],
+  ["units", "floorSignificance", "quality", "frecency", "significance", "recency", "id"],
+  ["units", "quality", "frecency", "recency", "id"],
+  ["units", "quality", "floorSignificance", "significance", "id"],
+];
 
 test("correctness gate: matches graph brute-force reference on 350 seeded random forests with references and cycles", () => {
   const rand = mulberry32(0x57a7a02);
   let totalCheckedResults = 0;
   let totalViaRefTrue = 0;
+  let filteredTrials = 0;
+  let qualityTieBreaks = 0;
 
   for (let trial = 0; trial < 350; trial += 1) {
     const nodeCount = 30 + Math.floor(rand() * 221); // 30..250
@@ -778,6 +852,12 @@ test("correctness gate: matches graph brute-force reference on 350 seeded random
       if (real === undefined) return refs ? [...refs] : [];
       return refs ? [real, ...refs] : [real];
     };
+    const realChildren = new Map();
+    for (const [child, parent] of parentMap) {
+      if (!realChildren.has(parent)) realChildren.set(parent, []);
+      realChildren.get(parent).push(child);
+    }
+    const childrenOf = (id) => realChildren.get(id);
 
     const termCount = 1 + Math.floor(rand() * 4); // 1..4
     const maxLevels = 1 + Math.floor(rand() * 8); // 1..8
@@ -791,6 +871,15 @@ test("correctness gate: matches graph brute-force reference on 350 seeded random
       }
       if (rand() < 0.35) hits.push(rawIds[Math.floor(rand() * pageCount)]);
       return hits;
+    });
+
+    const includeQuality = includeHits.map((hits) => {
+      if (rand() < 0.2) return 3;
+      const map = new Map();
+      for (const id of hits) {
+        if (rand() < 0.9) map.set(id, 1 + Math.floor(rand() * 3));
+      }
+      return map;
     });
 
     const excludeHits = Array.from({ length: excludeCount }, () => {
@@ -809,7 +898,47 @@ test("correctness gate: matches graph brute-force reference on 350 seeded random
       }
     }
 
-    const actual = rank({ includeHits, excludeHits, parentsOf, parentOf, maxLevels, skip });
+    const excludedNodes = new Set();
+    if (rand() < 0.4) {
+      for (const id of nodes) {
+        if (rand() < 0.05) excludedNodes.add(id);
+      }
+    }
+    let scopeNodes = null;
+    if (rand() < 0.3) {
+      scopeNodes = new Set();
+      for (const id of nodes) {
+        if (rand() < 0.65) scopeNodes.add(id);
+      }
+    }
+
+    const times = new Map();
+    const frecency = new Map();
+    for (const id of nodes) {
+      if (rand() < 0.7) times.set(id, Math.floor(rand() * 12));
+      if (rand() < 0.08) frecency.set(id, Math.floor(rand() * 4) * 0.75);
+    }
+
+    const totalNodes = rand() < 0.1 ? 0 : Math.floor(nodeCount * (0.6 + rand() * 1.6));
+    const order = ORDER_VARIANTS[trial % ORDER_VARIANTS.length];
+
+    const actual = rank({
+      includeHits,
+      excludeHits,
+      parentsOf,
+      parentOf,
+      maxLevels,
+      skip,
+      excludedNodes,
+      scopeNodes,
+      includeQuality,
+      nodeCount: totalNodes,
+      childrenOf,
+      countMemo: [],
+      timeOf: (id) => times.get(id) ?? 0,
+      frecencyById: frecency,
+      order,
+    });
     const expected = bruteForceRankGraph({
       nodes,
       downOf,
@@ -818,17 +947,263 @@ test("correctness gate: matches graph brute-force reference on 350 seeded random
       excludeHits,
       maxLevels,
       skip,
+      excludedNodes,
+      scopeNodes,
+      includeQuality,
+      nodeCount: totalNodes,
+      times,
+      frecency,
+      order,
     });
 
     assert.deepEqual(actual, expected, `mismatch on seeded graph trial ${trial}`);
     totalCheckedResults += actual.total;
+    if ((excludedNodes.size > 0 || scopeNodes !== null) && actual.total > 0) filteredTrials += 1;
     for (const r of actual.results) {
       for (const v of r.viaRef) {
         if (v) totalViaRefTrue += 1;
       }
+      if (r.qualities.some((q) => q !== 3)) qualityTieBreaks += 1;
     }
   }
 
   assert.ok(totalCheckedResults > 100, `expected non-trivial matches across trials, got ${totalCheckedResults}`);
   assert.ok(totalViaRefTrue > 50, `expected non-trivial viaRef matches across trials, got ${totalViaRefTrue}`);
+  assert.ok(filteredTrials > 20, `expected filtered trials with results, got ${filteredTrials}`);
+  assert.ok(qualityTieBreaks > 50, `expected results with mixed evidence quality, got ${qualityTieBreaks}`);
+});
+
+test("v0.3 evidence: among hits at the same distance, higher quality wins over a larger id", () => {
+  const { parentOf, parentsOf } = makeGraph([
+    [2, 1],
+    [3, 1],
+    [4, 1],
+  ]);
+  const out = rank({
+    includeHits: [[2, 3], [4]],
+    includeQuality: [new Map([[2, 3], [3, 1]]), 3],
+    parentsOf,
+    parentOf,
+    maxLevels: 2,
+  });
+  const page = out.results.find((r) => r.id === 1);
+  assert.deepEqual(page.evidence, [2, 4]);
+  assert.deepEqual(page.qualities, [3, 3]);
+  assert.equal(page.quality, 6);
+
+  const flipped = rank({
+    includeHits: [[2, 3], [4]],
+    includeQuality: [new Map([[2, 1], [3, 3]]), 3],
+    parentsOf,
+    parentOf,
+    maxLevels: 2,
+  });
+  assert.deepEqual(flipped.results.find((r) => r.id === 1).evidence, [3, 4]);
+});
+
+test("v0.3 evidence: a nearer hit beats a better one further away", () => {
+  const { parentOf, parentsOf } = makeGraph([
+    [2, 1],
+    [3, 2],
+    [4, 1],
+  ]);
+  const out = rank({
+    includeHits: [[2, 3], [4]],
+    includeQuality: [new Map([[2, 1], [3, 3]]), 3],
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+  assert.deepEqual(out.results.find((r) => r.id === 1).evidence, [2, 4]);
+});
+
+test("v0.3 quality outranks id and ties on units break by summed quality", () => {
+  const { parentOf, parentsOf } = makeGraph([
+    [2, 1],
+    [3, 1],
+  ]);
+  const out = rank({
+    includeHits: [[2, 3]],
+    includeQuality: [new Map([[2, 3], [3, 1]])],
+    parentsOf,
+    parentOf,
+    maxLevels: 1,
+  });
+  assert.deepEqual(out.results.map((r) => r.id), [2, 3]);
+});
+
+test("v0.3 filtering: excludedNodes and scopeNodes drop hits and candidates", () => {
+  // Page 1 with child 2 (term a) and child 3 (term b); page 10 with children 11, 12 holding both terms.
+  const { parentOf, parentsOf } = makeGraph([
+    [2, 1],
+    [3, 1],
+    [11, 10],
+    [12, 10],
+  ]);
+  const base = { includeHits: [[2, 11], [3, 12]], parentsOf, parentOf, maxLevels: 2 };
+  assert.deepEqual(rank(base).results.map((r) => r.id).sort(), [1, 10]);
+
+  const excluded = rank({ ...base, excludedNodes: new Set([2]) });
+  assert.deepEqual(excluded.results.map((r) => r.id), [10]);
+
+  const scoped = rank({ ...base, scopeNodes: new Set([10, 11, 12]) });
+  assert.deepEqual(scoped.results.map((r) => r.id), [10]);
+
+  const emptied = rank({ ...base, scopeNodes: new Set([99]) });
+  assert.equal(emptied.total, 0);
+  assert.deepEqual(emptied.missing, [0, 1]);
+});
+
+test("v0.3 filtering: a candidate outside the scope is dropped even when its hits are inside", () => {
+  // Two #tag blocks (2 and 3) on one daily page 1; the page meets both terms but is outside the scope.
+  const { parentOf, parentsOf } = makeGraph([
+    [2, 1],
+    [3, 1],
+  ]);
+  const out = rank({
+    includeHits: [[2], [3]],
+    parentsOf,
+    parentOf,
+    maxLevels: 2,
+    scopeNodes: new Set([2, 3]),
+  });
+  assert.equal(out.total, 0);
+  assert.deepEqual(out.missing, []);
+});
+
+function significanceOf(args) {
+  const { parentOf, parentsOf } = makeGraph(args.edges);
+  const children = new Map();
+  for (const [child, parent] of args.edges) {
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(child);
+  }
+  const out = rank({
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+    childrenOf: (id) => children.get(id),
+    countMemo: [],
+    ...args.rank,
+  });
+  return out.results;
+}
+
+test("v0.3 significance: mark-0 terms ignore children (n = 1)", () => {
+  const withKids = significanceOf({
+    edges: [[2, 1], [3, 2], [4, 2], [5, 2], [6, 2]],
+    rank: { includeHits: [[2], [2]], nodeCount: 100 },
+  });
+  const alone = significanceOf({
+    edges: [[2, 1]],
+    rank: { includeHits: [[2], [2]], nodeCount: 100 },
+  });
+  const a = withKids.find((r) => r.id === 2);
+  const b = alone.find((r) => r.id === 2);
+  assert.equal(a.significance, b.significance);
+  assert.ok(a.significance > 0);
+  assert.ok(Math.abs(a.significance - 2 * -Math.log(1 / 100)) < 1e-12);
+});
+
+test("v0.3 significance: a rarer term scores higher and a deeper mark counts the whole branch", () => {
+  const rare = significanceOf({
+    edges: [[2, 1]],
+    rank: { includeHits: [[2]], nodeCount: 1000 },
+  })[0];
+  const common = significanceOf({
+    edges: [[2, 1]],
+    rank: { includeHits: [[2, ...Array.from({ length: 200 }, (_, i) => 100 + i)]], nodeCount: 1000 },
+  }).find((r) => r.id === 2);
+  assert.ok(rare.significance > common.significance);
+
+  // Mark 1 under node 1 counts node 1 plus its two children: n = 3.
+  const deep = significanceOf({
+    edges: [[2, 1], [3, 1]],
+    rank: { includeHits: [[2], [3]], nodeCount: 50 },
+  }).find((r) => r.id === 1);
+  const p = 1 / 50;
+  assert.ok(Math.abs(deep.significance - 2 * -Math.log(1 - (1 - p) ** 3)) < 1e-12);
+});
+
+test("v0.3 significance: p <= 0 or p >= 1 contributes 0", () => {
+  const noCount = significanceOf({
+    edges: [[2, 1]],
+    rank: { includeHits: [[2]], nodeCount: 0 },
+  })[0];
+  assert.equal(noCount.significance, 0);
+  const everything = significanceOf({
+    edges: [[2, 1]],
+    rank: { includeHits: [[2]], nodeCount: 1 },
+  })[0];
+  assert.equal(everything.significance, 0);
+});
+
+test("v0.3 significance: scopeNodes size replaces the node count", () => {
+  const out = significanceOf({
+    edges: [[2, 1]],
+    rank: { includeHits: [[2]], nodeCount: 1000, scopeNodes: new Set([1, 2, 3, 4]) },
+  }).find((r) => r.id === 2);
+  assert.ok(Math.abs(out.significance - -Math.log(1 / 4)) < 1e-12);
+});
+
+test("v0.3 recency is the newest evidence time and frecency comes from the result id", () => {
+  const { parentOf, parentsOf } = makeGraph([[2, 1], [3, 1]]);
+  const out = rank({
+    includeHits: [[2], [3]],
+    parentsOf,
+    parentOf,
+    maxLevels: 2,
+    timeOf: (id) => ({ 2: 40, 3: 90 }[id] ?? 0),
+    frecencyById: new Map([[1, 2.5]]),
+  });
+  assert.equal(out.results[0].recency, 90);
+  assert.equal(out.results[0].frecency, 2.5);
+});
+
+test("v0.3 default order: units, quality, floor significance, frecency, significance, recency, id", () => {
+  assert.deepEqual([...DEFAULT_ORDER], [
+    "units",
+    "quality",
+    "floorSignificance",
+    "frecency",
+    "significance",
+    "recency",
+    "id",
+  ]);
+  const compare = createComparator();
+  const base = { units: 5, quality: 3, significance: 4.2, frecency: 0, recency: 10, id: 5 };
+  const sorted = [
+    { ...base, id: 1 },
+    { ...base, id: 2, recency: 20 },
+    { ...base, id: 3, significance: 4.9 },
+    { ...base, id: 4, significance: 5.1 },
+    { ...base, id: 5, frecency: 1 },
+    { ...base, id: 6, significance: 5.5, frecency: 1 },
+    { ...base, id: 7, quality: 4 },
+    { ...base, id: 8, units: 6 },
+  ].sort(compare).map((r) => r.id);
+  assert.deepEqual(sorted, [8, 7, 6, 4, 5, 3, 2, 1]);
+});
+
+test("v0.3 order option reorders results and the units-only hidden rule stays", () => {
+  const { parentOf, parentsOf } = makeGraph([[2, 1], [3, 1]]);
+  const args = {
+    includeHits: [[2, 3]],
+    includeQuality: [new Map([[2, 1], [3, 3]])],
+    parentsOf,
+    parentOf,
+    maxLevels: 1,
+  };
+  assert.deepEqual(rank(args).results.map((r) => r.id), [3, 2]);
+  assert.deepEqual(rank({ ...args, order: ["units", "id"] }).results.map((r) => r.id), [3, 2]);
+  const flipped = rank({
+    ...args,
+    includeQuality: [new Map([[2, 3], [3, 1]])],
+    order: ["units", "id"],
+  });
+  assert.deepEqual(flipped.results.map((r) => r.id), [3, 2]);
+  assert.deepEqual(
+    rank({ ...args, includeQuality: [new Map([[2, 3], [3, 1]])] }).results.map((r) => r.id),
+    [2, 3],
+  );
 });
