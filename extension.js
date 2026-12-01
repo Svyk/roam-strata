@@ -1,4 +1,4 @@
-/* Strata v0.2.0 | MIT | generated; edit src/ */
+/* Strata v0.3.0 | MIT | generated; edit src/ */
 
 // src/settings.js
 var SETTING_IDS = Object.freeze({
@@ -4190,7 +4190,7 @@ function createSearchWindow({
     if (response.closest) {
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
-      heading.textContent = response.missingTerms.length === 1 ? `No block or page has "${response.missingTerms[0]}". Without it:` : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
+      heading.textContent = response.missingTerms.length === 1 ? `${missingReason(response)} Without it:` : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
       fragment.append(heading);
     }
     for (let i = 0; i < results.length; i += 1) {
@@ -4742,7 +4742,7 @@ function createLifecycle() {
 }
 
 // src/extension.js
-var BUILD_VERSION = true ? "0.2.0" : null;
+var BUILD_VERSION = true ? "0.3.0" : null;
 var activeLifecycle = null;
 function resolveVersion(extension) {
   return BUILD_VERSION || extension?.version || "development";

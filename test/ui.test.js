@@ -503,6 +503,25 @@ test("near misses render the muted heading, · without word on path lines, and 0
   const paths2 = findByClass(handle.dialog, "strata-path");
   assert.equal(textOf(paths2[0]), "Notes · without zzq");
 
+  // Variant 3: the word exists only outside the scope
+  nextResponse = {
+    ...nextResponse,
+    query: makeQuery({ include: ["pepper", "salt", "statin"], exclude: [], ignored: [] }),
+    missing: [2],
+    missingTerms: ["statin"],
+    missingFiltered: [2],
+    scopes: ["Garden"],
+    results: [{ ...makeItem("b3", "pepper salt"), without: "statin" }],
+  };
+
+  input.value = "pepper salt statin in:[[Garden]]";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  const heading3 = findByClass(handle.dialog, "strata-closest-heading")[0];
+  assert.equal(heading3.textContent, 'No "statin" inside the scope. Without it:');
+
   handle.close();
 });
 

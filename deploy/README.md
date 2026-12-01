@@ -14,6 +14,10 @@ Example for the search `pepper salt steak`:
 2. Block `Pepper Steak` with child `Add Salt to it.` — marks `0, 1, 0` → **2100** points.
 3. Block `Chili and Lime salad` with children `Salt and pepper the dressing` and `Tastes good with:` (child `Steak`) — marks `1, 1, 2` → **210** points.
 
+### How the ranking was tested
+
+`scripts/eval/` holds a known-item test. It picks a block, takes 2 to 4 uncommon words from different blocks under it, searches for them, and records where that block ranks. On 600 such searches per graph (December 2026), the v0.3 tie-breaks raised mean reciprocal rank over v0.2's newest-node-first rule from 0.640 to 0.656 on a 249k-node notes graph and from 0.620 to 0.639 on a 119k-node work graph. Both gains are paired and clear zero (95 % bootstrap intervals 0.005 to 0.028 and 0.011 to 0.027), and the order above beat every other order tried on both graphs. See `scripts/eval/README.md` to run it on your own graph.
+
 ### Block references
 
 When a block references another block (`((uid))`, embed, or alias), the referenced block counts as one level down. Words in the referenced block can meet words in the block that references it, even across pages. Evidence lines that came through a reference use `↗` instead of `↳`. Page links are not followed. Turn this off in Settings with **Follow block references**.
@@ -87,7 +91,7 @@ With the input empty, the list shows your pinned searches, then your recent ones
 
 ## Reveal
 
-When you open a result in the main window (not the sidebar), Strata unfolds exactly the collapsed blocks between the result and each word's evidence block, scrolls the first evidence block to about a third of the way down, and flashes every word in its color for 3 seconds. Blocks that are already open are left alone, and evidence that sits behind a block reference is not unfolded. Opening an evidence line flashes the words in that block without unfolding anything. Turn it off with **Unfold to show findings**. The flash needs the CSS Custom Highlight API; without it the result opens as before.
+When you open a result in the main window (not the sidebar), Strata unfolds exactly the collapsed blocks between the result and each word's evidence block, scrolls the first evidence block to about a third of the way down, and flashes every word in its color for 3 seconds. Blocks that are already open are left alone, a folded result stays folded (Roam shows its children when it zooms in), and evidence that sits behind a block reference is not unfolded. Unfolding changes only the fold state, the same as clicking the arrow; it does not change a block's edit time. Opening an evidence line flashes the words in that block without unfolding anything. Turn it off with **Unfold to show findings**. The flash needs the CSS Custom Highlight API; without it the result opens as before.
 
 ## AI tool
 

@@ -4,8 +4,16 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
+- Page terms: `[[Page]]`, `#[[Page]]` and `#tag` rank by outline distance like words; they hit the page and every block that references it.
+- Branch filters: `-[[Page]]` drops the page, its blocks, the blocks that reference it and everything under them; `in:[[Page]]` keeps only results inside those branches. Results are filtered as well as hits, so a parent outside a scope never becomes a result.
+- Hidden branches setting: titles that stay out of every search unless the search names them; the status line shows what was hidden.
+- Ranking tie-breaks inside a points tier: match quality, co-occurrence rarity (how unlikely it is that the words meet there by chance), frecency, newest evidence edit, then node id.
+- Narrowing as you type: a longer word filters the cached strings of a shorter one instead of scanning the graph again, with a 150,000-row cache budget.
+- Known-item evaluation harness in `scripts/eval/` (CDP export, seeded queries, MRR and success@k per ranking order).
 - Recent and pinned searches: with the input empty the window lists pinned searches, then the last 8 recent ones; `Alt+P` pins or unpins; pinned rows refresh in the background and show `N new`; pins sync through the `saved-searches` setting and turn off when settings cannot be written.
 - Reveal on open: opening a result in the main window unfolds the collapsed blocks that hold the findings, scrolls to the first one and flashes each word in its color for 3 seconds; evidence-line open flashes without unfolding. New setting **Unfold to show findings**.
 - Did you mean: a missing word or page gets a suggestion in the status line; `Tab` or a click replaces the suggested words and searches again.

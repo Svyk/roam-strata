@@ -732,7 +732,7 @@ export function createSearchWindow({
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
       heading.textContent = response.missingTerms.length === 1
-        ? `No block or page has "${response.missingTerms[0]}". Without it:`
+        ? `${missingReason(response)} Without it:`
         : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
       fragment.append(heading);
     }
