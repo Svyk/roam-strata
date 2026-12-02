@@ -18,6 +18,8 @@ Example for the search `pepper salt steak`:
 
 `scripts/eval/` holds a known-item test. It picks a block, takes 2 to 4 uncommon words from different blocks under it, searches for them, and records where that block ranks. On 600 such searches per graph (December 2026), the v0.3 tie-breaks raised mean reciprocal rank over v0.2's newest-node-first rule from 0.640 to 0.656 on a 249k-node notes graph and from 0.620 to 0.639 on a 119k-node work graph. Both gains are paired and clear zero (95 % bootstrap intervals 0.005 to 0.028 and 0.011 to 0.027), and the order above beat every other order tried on both graphs. See `scripts/eval/README.md` to run it on your own graph.
 
+The same test with one word typed in another form (`emails` for `email`, `sleeping` for `sleep`) is what v0.3.1 fixed: the right block reached the top 10 in 49 % of 200 searches without word forms and 84 % with them, while exact-word searches did not change (mean reciprocal rank 0.75 both ways).
+
 ### Block references
 
 When a block references another block (`((uid))`, embed, or alias), the referenced block counts as one level down. Words in the referenced block can meet words in the block that references it, even across pages. Evidence lines that came through a reference use `↗` instead of `↳`. Page links are not followed. Turn this off in Settings with **Follow block references**.

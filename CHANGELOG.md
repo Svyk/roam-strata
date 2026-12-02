@@ -4,6 +4,8 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
 ### Added
 
 - Other word forms: an unquoted plain word is also searched by its stem (`searches` → `search`). Exact results come first; results that need a stem follow under `Other word forms:` and the status line shows `N results · M by word form`. A stemmed word costs one graph scan, and the exact word's hits are filtered out of it. Quoted words, phrases, page terms and excluded words are never stemmed.

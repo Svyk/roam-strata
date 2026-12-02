@@ -1,4 +1,4 @@
-/* Strata v0.3.0 | MIT | generated; edit src/ */
+/* Strata v0.3.1 | MIT | generated; edit src/ */
 
 // src/settings.js
 var SETTING_IDS = Object.freeze({
@@ -4907,7 +4907,7 @@ function createLifecycle() {
 }
 
 // src/extension.js
-var BUILD_VERSION = true ? "0.3.0" : null;
+var BUILD_VERSION = true ? "0.3.1" : null;
 var activeLifecycle = null;
 function resolveVersion(extension) {
   return BUILD_VERSION || extension?.version || "development";
