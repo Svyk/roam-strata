@@ -44,6 +44,7 @@ When you select a row, the preview scrolls to the first finding and shows a coun
 - Unquoted terms shorter than 2 characters are ignored.
 - Stop words (`a an and are as at be by for from in is it of on or that the this to was with`) are ignored unless quoted, or unless nothing else would be left.
 - At most 8 included terms (words and page terms together) and 4 excluded terms; extra terms are ignored and listed in the status line.
+- Other word forms: a plain unquoted word of letters only is also searched by its stem (`searches` → `search`, `planning` → `plan`, `stopped` → `stop`; endings `ies`, `ing`, `ed`, `es`, `s`, `ly`, with a minimum stem length). Results for the exact words come first. Results that need a stem follow under `Other word forms:`, and the status line shows `12 results · 5 by word form`. Quoted words, phrases, page terms and excluded words are never stemmed. Turn it off with **Match other word forms**.
 - A longer word narrows the cached results of a shorter one you already typed, so typing on is cheap.
 - Did you mean: when a word of 4 or more letters (or a `[[Page]]`) matches nothing, the status line offers the closest word or page title, for example `no "ezetimbe" · did you mean ezetimibe?`. Press `Tab` or click it to replace those words and search again.
 
@@ -79,6 +80,7 @@ Open **Settings → Strata**:
 | Follow block references | On | Count a referenced block as one level below the block that references it. |
 | Hidden branches | Empty | Page titles whose blocks, and the blocks that reference them, stay out of results. Separate titles with commas, or write `[[Title, with comma]]`. A branch you name in the search as a page term or `in:` scope is not hidden for that search. The status line shows `hidden: A, B` when a hidden branch removed hits. |
 | Unfold to show findings | On | When you open a result in the main window, unfold the blocks that hold the findings and flash each word. |
+| Match other word forms | On | When a word is typed in another form, also show results with its stem, after the exact ones. |
 
 ## Saved searches
 
@@ -101,7 +103,7 @@ Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]
   - `query` (string, required): search terms, `"exact phrases"`, `-exclude`
   - `levels` (integer `2`–`8`, optional): overrides the Levels setting
   - `limit` (integer `1`–`25`, optional, default `10`): maximum results returned
-- Returns `{ ok, query, levels, total, missing, scopes, hidden, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist. Hidden branches apply, and the order does not use your open history. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). When `total` is `0`, `results` is empty and `closest` returns near misses with the same shape plus `without`. Texts are cut at 300 characters.
+- Returns `{ ok, query, levels, total, form_total, missing, scopes, hidden, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist. Hidden branches apply, and the order does not use your open history. `total` counts every result; `form_total` counts the ones found only through another word form, each marked `word_form: true` and listed after the exact ones. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). When `total` is `0`, `results` is empty and `closest` returns near misses with the same shape plus `without`. Texts are cut at 300 characters.
 
 ## Not yet
 
