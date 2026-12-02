@@ -5,9 +5,11 @@ import { basename, dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
+import { LINK_FAN_IN } from "../../src/engine.js";
 import { isPatternTerm, STOP_WORDS } from "../../src/query.js";
 import { createSearchSession } from "../../src/search.js";
 import { osaDistance } from "../../src/suggest.js";
+import { isDailyPageTitle, localMonthForMs, parseDailyPageTitle } from "../../src/time.js";
 
 export const SCENARIO_NAMES = Object.freeze([
   "precise",
@@ -16,7 +18,11 @@ export const SCENARIO_NAMES = Object.freeze([
   "typo",
   "intrusion",
   "title",
+  "link",
+  "gist-date",
 ]);
+
+const LINK_SCENARIO_MAX_FAN_IN = 200;
 
 // Keep ranking key names in one constant so host can reconcile if src/engine.js names differ.
 export const ORDER_VARIANTS = Object.freeze([
@@ -177,15 +183,28 @@ export function createSnapshotAdapter(snapshot) {
     return meta;
   }
 
+  const hasChild = new Set(parents.values());
+  const pageReferrers = new Map();
+  for (const [pageId, refNodes] of pageRefBlocks) {
+    if (!hasChild.has(pageId)) continue;
+    if (refNodes.length === 0 || refNodes.length > LINK_FAN_IN) continue;
+    pageReferrers.set(pageId, refNodes.map((n) => n.id));
+  }
+
   return {
     async buildIndex() {
       const refCopy = new Map();
       for (const [targetId, list] of referrers) {
         refCopy.set(targetId, [...list]);
       }
+      const pageRefCopy = new Map();
+      for (const [pageId, list] of pageReferrers) {
+        pageRefCopy.set(pageId, [...list]);
+      }
       return {
         parents: new Map(parents),
         referrers: refCopy,
+        pageReferrers: pageRefCopy,
         codeBlocks: new Set(codeBlocks),
       };
     },
@@ -359,6 +378,7 @@ export function buildSnapshotGraph(snapshot, { minDfRatio = 0, maxDfRatio = 0.01
       lowerText: text.toLowerCase(),
       isPage,
       time: Number(raw.time) || 0,
+      refs: Array.isArray(raw.refs) ? raw.refs : [],
     };
     nodeById.set(node.id, node);
     if (parent !== null) {
@@ -839,10 +859,35 @@ function wordsInSubtree(targetId, graph, maxLevels) {
   return found;
 }
 
+function collectBlocksWithinDepth(rootId, graph, maxDepth) {
+  const { children, codeBlocks, eligibleWordsById } = graph;
+  const blocks = [];
+  const seen = new Set([rootId]);
+  const queue = [rootId, 0];
+  let head = 0;
+  while (head < queue.length) {
+    const id = queue[head++];
+    const depth = queue[head++];
+    if (depth > 0 && !codeBlocks.has(id) && (eligibleWordsById.get(id)?.length || 0) > 0) {
+      blocks.push(id);
+    }
+    if (depth >= maxDepth) continue;
+    const kids = children.get(id);
+    if (!kids) continue;
+    for (let i = 0; i < kids.length; i += 1) {
+      if (!seen.has(kids[i])) {
+        seen.add(kids[i]);
+        queue.push(kids[i], depth + 1);
+      }
+    }
+  }
+  return blocks;
+}
+
 export function generateScenarioQueries(
   snapshot,
   scenario,
-  { count = 200, seed = 3, maxLevels = 4 } = {},
+  { count = 200, seed = 3, maxLevels = 4, tzOffsetMinutes = undefined } = {},
 ) {
   if (!SCENARIO_NAMES.includes(scenario)) {
     throw new Error(`Unknown scenario: ${scenario}`);
@@ -1003,38 +1048,211 @@ export function generateScenarioQueries(
     return out;
   }
 
-  // title: 2 words plus one word of 4+ letters from the target's page title; the page or the target counts.
-  const graph = buildSnapshotGraph(snapshot, { maxDfRatio: 0.01 });
+  if (scenario === "title") {
+    // title: 2 words plus one word of 4+ letters from the target's page title; the page or the target counts.
+    const graph = buildSnapshotGraph(snapshot, { maxDfRatio: 0.01 });
+    const base = generateQueries(snapshot, {
+      count: count * 3,
+      seed,
+      maxLevels,
+      maxDfRatio: 0.01,
+      kValues: [2],
+    });
+    const out = [];
+    const seenKeys = new Set();
+    for (const item of base) {
+      if (out.length >= count) break;
+      const page = pageOfNode(item.targetId, graph);
+      if (!page || !page.uid) continue;
+      const titleWords = extractWords(page.text).filter((w) => w.length >= 4 && !item.words.includes(w));
+      if (titleWords.length === 0) continue;
+      const titleWord = titleWords[Math.floor(rng() * titleWords.length)];
+      const nextWords = [...item.words, titleWord];
+      const key = `${item.targetId}|${[...nextWords].sort().join("\0")}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const acceptUids = page.uid === item.targetUid ? [item.targetUid] : [item.targetUid, page.uid];
+      out.push({
+        ...item,
+        scenario,
+        k: 3,
+        words: nextWords,
+        query: nextWords.join(" "),
+        titleWord,
+        pageUid: page.uid,
+        acceptUids,
+      });
+    }
+    return out;
+  }
+
+  if (scenario === "link") {
+    // link: a block B that links [[P]] (P not a daily page, <= 200 linking blocks, P has content);
+    // one word from B, two from P's blocks within 2 levels.
+    const graph = buildSnapshotGraph(snapshot, { maxDfRatio: 0.01 });
+    const linkingBlocksByPage = new Map();
+    for (const node of graph.nodeById.values()) {
+      if (node.isPage || node.refs.length === 0) continue;
+      const seenTargets = new Set();
+      for (let i = 0; i < node.refs.length; i += 1) {
+        const targetId = node.refs[i];
+        if (seenTargets.has(targetId)) continue;
+        seenTargets.add(targetId);
+        const target = graph.nodeById.get(targetId);
+        if (!target || !target.isPage) continue;
+        let list = linkingBlocksByPage.get(targetId);
+        if (!list) {
+          list = [];
+          linkingBlocksByPage.set(targetId, list);
+        }
+        list.push(node.id);
+      }
+    }
+
+    const pairs = [];
+    const blockSubtreeWordsCache = new Map();
+    const getBlockSubtreeWords = (blockId) => {
+      let set = blockSubtreeWordsCache.get(blockId);
+      if (!set) {
+        set = wordsInSubtree(blockId, graph, maxLevels);
+        blockSubtreeWordsCache.set(blockId, set);
+      }
+      return set;
+    };
+
+    for (const [pageId, linkingBlocks] of linkingBlocksByPage) {
+      if (linkingBlocks.length === 0 || linkingBlocks.length > LINK_SCENARIO_MAX_FAN_IN) continue;
+      const page = graph.nodeById.get(pageId);
+      if (!page || isDailyPageTitle(page.text)) continue;
+      const directKids = graph.children.get(pageId);
+      if (!directKids || directKids.length === 0) continue;
+
+      const pBlocks = collectBlocksWithinDepth(pageId, graph, 2);
+      if (pBlocks.length === 0) continue;
+      const pEligibleUnion = new Set();
+      for (let i = 0; i < pBlocks.length; i += 1) {
+        const ws = graph.eligibleWordsById.get(pBlocks[i]) || [];
+        for (let j = 0; j < ws.length; j += 1) pEligibleUnion.add(ws[j]);
+      }
+      if (pEligibleUnion.size < 2) continue;
+
+      const pSubtreeWords = wordsInSubtree(pageId, graph, 2);
+      for (let i = 0; i < linkingBlocks.length; i += 1) {
+        const blockId = linkingBlocks[i];
+        const block = graph.nodeById.get(blockId);
+        if (!block || block.isPage || graph.codeBlocks.has(blockId) || !block.uid) continue;
+        const bWords = (graph.eligibleWordsById.get(blockId) || []).filter((w) => !pSubtreeWords.has(w));
+        if (bWords.length === 0) continue;
+        pairs.push({ blockId, pageId, bWords, pBlocks });
+      }
+    }
+
+    if (pairs.length === 0 || count <= 0) return [];
+
+    const out = [];
+    const seenKeys = new Set();
+    const maxAttempts = Math.max(count * 40, 2000);
+    for (let attempt = 0; attempt < maxAttempts && out.length < count; attempt += 1) {
+      const pair = pairs[Math.floor(rng() * pairs.length)];
+      const bSubtreeWords = getBlockSubtreeWords(pair.blockId);
+      const wB = sampleWeightedWord(pair.bWords, new Set(), graph.df, graph.nodeCount, rng);
+      if (!wB) continue;
+
+      const excludedForP = new Set([wB, ...bSubtreeWords]);
+      let pBlock1 = null;
+      let pBlock2 = null;
+      let wP1 = null;
+      let wP2 = null;
+
+      if (pair.pBlocks.length >= 2) {
+        const [b1, b2] = sampleDistinct(pair.pBlocks, 2, rng);
+        wP1 = sampleWeightedWord(graph.eligibleWordsById.get(b1) || [], excludedForP, graph.df, graph.nodeCount, rng);
+        if (wP1) {
+          excludedForP.add(wP1);
+          wP2 = sampleWeightedWord(graph.eligibleWordsById.get(b2) || [], excludedForP, graph.df, graph.nodeCount, rng);
+          if (wP2) {
+            pBlock1 = b1;
+            pBlock2 = b2;
+          }
+        }
+      }
+      if (!wP2) {
+        const bOnly = pair.pBlocks[Math.floor(rng() * pair.pBlocks.length)];
+        const singleExcl = new Set([wB, ...bSubtreeWords]);
+        const ws = graph.eligibleWordsById.get(bOnly) || [];
+        wP1 = sampleWeightedWord(ws, singleExcl, graph.df, graph.nodeCount, rng);
+        if (wP1) {
+          singleExcl.add(wP1);
+          wP2 = sampleWeightedWord(ws, singleExcl, graph.df, graph.nodeCount, rng);
+          if (wP2) {
+            pBlock1 = bOnly;
+            pBlock2 = bOnly;
+          }
+        }
+      }
+      if (!wP1 || !wP2) continue;
+
+      const words = [wB, wP1, wP2];
+      const key = `${pair.blockId}|${pair.pageId}|${[...words].sort().join("\0")}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+
+      const block = graph.nodeById.get(pair.blockId);
+      const page = graph.nodeById.get(pair.pageId);
+      out.push({
+        targetId: block.id,
+        targetUid: block.uid,
+        linkedPageId: page.id,
+        linkedPageUid: page.uid,
+        k: 3,
+        blockIds: [block.id, pBlock1, pBlock2],
+        words,
+        query: words.join(" "),
+        scenario,
+        acceptUids: [block.uid],
+      });
+    }
+    return out;
+  }
+
+  // gist-date: gist queries with during: the target's month.
+  const graph = buildSnapshotGraph(snapshot, { minDfRatio: 0.001, maxDfRatio: 0.05 });
   const base = generateQueries(snapshot, {
-    count: count * 3,
+    count: count * 2,
     seed,
     maxLevels,
-    maxDfRatio: 0.01,
-    kValues: [2],
+    minDfRatio: 0.001,
+    maxDfRatio: 0.05,
+    kValues: [3],
   });
   const out = [];
-  const seenKeys = new Set();
   for (const item of base) {
     if (out.length >= count) break;
-    const page = pageOfNode(item.targetId, graph);
-    if (!page || !page.uid) continue;
-    const titleWords = extractWords(page.text).filter((w) => w.length >= 4 && !item.words.includes(w));
-    if (titleWords.length === 0) continue;
-    const titleWord = titleWords[Math.floor(rng() * titleWords.length)];
-    const nextWords = [...item.words, titleWord];
-    const key = `${item.targetId}|${[...nextWords].sort().join("\0")}`;
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    const acceptUids = page.uid === item.targetUid ? [item.targetUid] : [item.targetUid, page.uid];
+    let newestTime = 0;
+    for (let i = 0; i < item.blockIds.length; i += 1) {
+      const t = graph.nodeById.get(item.blockIds[i])?.time || 0;
+      if (t > newestTime) newestTime = t;
+    }
+    if (newestTime <= 0) {
+      newestTime = graph.nodeById.get(item.targetId)?.time || 0;
+    }
+    let during = null;
+    if (newestTime > 0) {
+      during = localMonthForMs(newestTime, tzOffsetMinutes);
+    } else {
+      const page = pageOfNode(item.targetId, graph);
+      const daily = page ? parseDailyPageTitle(page.text) : null;
+      if (daily) {
+        during = `${String(daily.year).padStart(4, "0")}-${String(daily.month).padStart(2, "0")}`;
+      }
+    }
+    if (!during) continue;
     out.push({
       ...item,
       scenario,
-      k: 3,
-      words: nextWords,
-      query: nextWords.join(" "),
-      titleWord,
-      pageUid: page.uid,
-      acceptUids,
+      during,
+      query: `${item.query} during:${during}`,
+      acceptUids: [item.targetUid],
     });
   }
   return out;
@@ -1180,11 +1398,13 @@ export async function evaluateScenarios(
     seed = 3,
     maxLevels = 4,
     limit = 50,
+    tzOffsetMinutes = undefined,
   } = {},
 ) {
   const adapter = createSnapshotAdapter(snapshot);
   const session = createSearchSession({
     adapter,
+    tzOffsetMinutes,
     yieldTurn: () => Promise.resolve(),
     indexTtlMs: Number.POSITIVE_INFINITY,
     termTtlMs: Number.POSITIVE_INFINITY,
@@ -1205,6 +1425,7 @@ export async function evaluateScenarios(
       count: queries,
       seed: scenarioSeed,
       maxLevels,
+      tzOffsetMinutes,
     });
     const includeGroups = name === "intrusion" || name === "title";
     const outcomes = [];
@@ -1515,7 +1736,7 @@ export function parseArgs(argv) {
 function printUsage() {
   process.stderr.write(
     [
-      "Usage: node scripts/eval/run.mjs --snapshot <file> [--scenarios precise,gist,form,typo,intrusion,title] [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]",
+      "Usage: node scripts/eval/run.mjs --snapshot <file> [--scenarios precise,gist,form,typo,intrusion,title,link,gist-date] [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]",
       "",
       "Runs known-item ranking evaluation or recall scenarios against an exported Roam graph snapshot.",
       "Always pass --delete when evaluating encrypted graphs (such as Svy).",

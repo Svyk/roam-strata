@@ -26,10 +26,10 @@ Ranking-order comparison:
 node scripts/eval/run.mjs --snapshot <file> [--queries 500] [--seed 1] [--levels 4] [--delete] [--json]
 ```
 
-Recall scenarios (`precise`, `gist`, `form`, `typo`, `intrusion`, `title`):
+Recall scenarios (`precise`, `gist`, `form`, `typo`, `intrusion`, `title`, `link`, `gist-date`):
 
 ```sh
-node scripts/eval/run.mjs --snapshot <file> --scenarios precise,gist,form,typo,intrusion,title [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]
+node scripts/eval/run.mjs --snapshot <file> --scenarios precise,gist,form,typo,intrusion,title,link,gist-date [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]
 ```
 
 ### Encrypted graphs (`Svy`)

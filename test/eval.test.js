@@ -570,7 +570,7 @@ test("v0.4 eval: parseArgs parses --scenarios with spec defaults (queries=200, s
   assert.equal(overridden.seed, 9);
 
   assert.throws(() => parseArgs(["--snapshot", "a.json", "--scenarios", "precise,bogus"]), /Unknown scenario/);
-  assert.deepEqual(SCENARIO_NAMES, ["precise", "gist", "form", "typo", "intrusion", "title"]);
+  assert.deepEqual(SCENARIO_NAMES, ["precise", "gist", "form", "typo", "intrusion", "title", "link", "gist-date"]);
 });
 
 test("v0.4 eval: all 6 scenario generators are deterministic (seeded) and satisfy their invariants on the synthetic fixture", () => {
@@ -626,7 +626,7 @@ test("v0.4 eval: evaluateScenarios runs all 6 scenarios end-to-end and formatSce
     maxLevels: 4,
   });
 
-  assert.equal(report.scenarios.length, 6);
+  assert.equal(report.scenarios.length, 8);
   for (const entry of report.scenarios) {
     assert.ok(entry.metrics.count > 0, `${entry.name} evaluated queries`);
     assert.ok(entry.metrics.mrr >= 0 && entry.metrics.mrr <= 1);
@@ -638,4 +638,49 @@ test("v0.4 eval: evaluateScenarios runs all 6 scenarios end-to-end and formatSce
     assert.ok(table.includes(name), `table includes scenario ${name}`);
   }
   assert.ok(table.includes("S@1") && table.includes("S@10") && table.includes("MRR"));
+});
+
+test("v0.5 eval: snapshot adapter builds pageReferrers, and link + gist-date scenarios respect invariants and pinned TZ", async () => {
+  const adapter = createSnapshotAdapter(fixtureSnapshot);
+  const index = await adapter.buildIndex();
+  const uidMap = await adapter.uidsToIds(["p-botany", "p-marine", "b-cross-pageref"]);
+  assert.ok(index.pageReferrers instanceof Map);
+  assert.deepEqual(index.pageReferrers.get(uidMap.get("p-botany")), [uidMap.get("b-cross-pageref")]);
+  assert.deepEqual(index.pageReferrers.get(uidMap.get("p-marine")), [uidMap.get("b-cross-pageref")]);
+
+  // link scenario: 1 word from linking block B, 2 from linked page P within 2 levels; daily pages excluded.
+  const linkQueries = generateScenarioQueries(fixtureSnapshot, "link", { count: 15, seed: 3, maxLevels: 4 });
+  assert.ok(linkQueries.length > 0);
+  for (const q of linkQueries) {
+    assert.equal(q.scenario, "link");
+    assert.equal(q.targetUid, "b-cross-pageref");
+    assert.equal(q.words.length, 3);
+    assert.deepEqual(q.acceptUids, ["b-cross-pageref"]);
+    assert.ok(q.linkedPageUid === "p-botany" || q.linkedPageUid === "p-marine");
+  }
+
+  // gist-date scenario: appends during:YYYY-MM of target's month in the pinned TZ.
+  const gistDateQueries = generateScenarioQueries(fixtureSnapshot, "gist-date", {
+    count: 15,
+    seed: 3,
+    maxLevels: 4,
+    tzOffsetMinutes: -480,
+  });
+  assert.ok(gistDateQueries.length > 0);
+  for (const q of gistDateQueries) {
+    assert.equal(q.scenario, "gist-date");
+    assert.match(q.during, /^\d{4}-\d{2}$/);
+    assert.equal(q.query, `${q.words.join(" ")} during:${q.during}`);
+  }
+
+  const report = await evaluateScenarios(fixtureSnapshot, {
+    scenarios: ["link", "gist-date"],
+    queries: 15,
+    seed: 3,
+    maxLevels: 4,
+    tzOffsetMinutes: -480,
+  });
+  assert.equal(report.scenarios.length, 2);
+  assert.ok(report.scenarios[0].metrics.successAt10 > 0.5, "link scenario finds linked targets via third pass");
+  assert.ok(report.scenarios[1].metrics.successAt10 > 0.5, "gist-date scenario finds targets inside target month");
 });
