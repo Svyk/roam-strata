@@ -20,13 +20,15 @@ Example for the search `pepper salt steak`:
 
 The same test with one word typed in another form (`emails` for `email`, `sleeping` for `sleep`) is what v0.3.1 fixed: the right block reached the top 10 in 49 % of 200 searches without word forms and 84 % with them, while exact-word searches did not change (mean reciprocal rank 0.75 both ways).
 
+v0.4 adds six seeded recall scenarios to `scripts/eval/run.mjs` (`--scenarios precise,gist,form,typo,intrusion,title`): exact rare words, medium-frequency gist words (0.1–5 % df), other word forms, 1-edit typos (measured with auto-apply), one wrong word from an unrelated block (measured across exact results and weak groups), and two words plus a page-title word. On the 249k-node notes graph (3 rare words), auto-applying 1-edit typos raised top-10 recall from 56 % to about 81 % with no extra keypress, and weak-match groups raised wrong-word top-10 recall from 9 % (27 % with zero-result near misses) to about 45 %, while exact-word searches stayed at 94–95 %.
+
 ### Block references
 
 When a block references another block (`((uid))`, embed, or alias), the referenced block counts as one level down. Words in the referenced block can meet words in the block that references it, even across pages. Evidence lines that came through a reference use `↗` instead of `↳`. Page links are not followed. Turn this off in Settings with **Follow block references**.
 
-### Near misses
+### Weak-match groups
 
-When a search with 3 or more words has zero exact results, Strata looks for the closest blocks missing one word. Each near-miss row notes `· without <word>` on its path line, and the status line shows `0 results · N close`. If one word appears nowhere in the graph, only that word is dropped; if two or more words appear nowhere, no near misses are shown.
+When a search with 3 or more included terms has no exact results or its best exact result scores below 50 points, Strata appends one group per included term after any exact results: `Without "sauna":` (with the dropped word struck through) followed by the top 5 results of the same search without that term (keeping scopes, exclusions, hidden branches, word forms, and normal ranking). Nodes already shown earlier in the list are skipped, empty groups are omitted, and the group whose top result has the most points comes first. If exactly one term appears nowhere, only that term's group is shown, with up to 25 rows; if two or more terms appear nowhere, no groups are shown. The status line shows `0 results · 3 groups` or `2 results · 3 groups`. **Show 50 more** pages exact results first; groups are built once and are not paged further.
 
 ## Highlights and preview
 
@@ -46,13 +48,13 @@ When you select a row, the preview scrolls to the first finding and shows a coun
 - Unquoted terms shorter than 2 characters are ignored.
 - Stop words (`a an and are as at be by for from in is it of on or that the this to was with`) are ignored unless quoted, or unless nothing else would be left.
 - At most 8 included terms (words and page terms together) and 4 excluded terms; extra terms are ignored and listed in the status line.
-- Other word forms: a plain unquoted word of letters only is also searched by its stem (`searches` → `search`, `planning` → `plan`, `stopped` → `stop`; endings `ies`, `ing`, `ed`, `es`, `s`, `ly`, with a minimum stem length). Results for the exact words come first. Results that need a stem follow under `Other word forms:`, and the status line shows `12 results · 5 by word form`. Quoted words, phrases, page terms and excluded words are never stemmed. Turn it off with **Match other word forms**.
+- Other word forms: a plain unquoted word of letters only is also searched by its stem (`searches` → `search`, `planning` → `plan`, `stopped` → `stop`; endings `ies`, `ing`, `ed`, `es`, `s`, `ly`, with a minimum stem length). Words ending in consonant + `ies`/`ied` with a 4-letter stem or consonant + `y` with 5+ letters use a pattern stem matching both `-y` and `-ie` (`studies`, `studied`, `study` → `stud(?:y|ie)`; `copies` stays as typed). Results for the exact words come first. Results that need a stem follow under `Other word forms:`, and the status line shows `12 results · 5 by word form`. Quoted words, phrases, page terms and excluded words are never stemmed. Turn it off with **Match other word forms**.
 - A longer word narrows the cached results of a shorter one you already typed, so typing on is cheap.
-- Did you mean: when a word of 4 or more letters (or a `[[Page]]`) matches nothing, the status line offers the closest word or page title, for example `no "ezetimbe" · did you mean ezetimibe?`. Press `Tab` or click it to replace those words and search again.
+- Auto-fix and did you mean: when an unquoted word of 4 or more letters matches nothing (including word forms) and the closest word in the graph is 1 edit away, Strata automatically re-runs the search with the fix applied while leaving the input unchanged. The status line shows `Showing results for ezetimibe · search "ezetimbe" as typed`; click that link or press `Shift+Tab` to search as typed until the input changes, or press `Tab` to write the fix into the input. Multiple 1-edit typos are fixed together; recent and pinned searches always record what you typed. Suggestions 2 edits away and unresolved `[[Page]]` links stay as offers (`no "ezetmbe" · did you mean ezetimibe?`) that `Tab` or a click applies.
 
 ## Usage and keys
 
-Run **Strata: Search across blocks** from the Command Palette. There is no default hotkey; bind one in Roam's **Edit Hotkey** menu. Running the command while the window is open focuses the search input.
+Run **Strata: Search across blocks** from the Command Palette. There is no default hotkey; bind one in Roam's **Edit Hotkey** menu. Running the command while the window is open focuses the search input. When the private search log is enabled, **Strata: Copy search stats** copies a JSON summary and raw entries to the clipboard and **Strata: Clear search log** empties the log.
 
 | Key | Action |
 |---|---|
@@ -62,7 +64,8 @@ Run **Strata: Search across blocks** from the Command Palette. There is no defau
 | `Enter` | Run search immediately while pending, or open selected result in the main window |
 | `Shift+Enter` | Open selected result in the right sidebar |
 | `Alt+Enter` | Copy `((uid))` (or `[[Title]]` for a page) and keep the window open |
-| `Tab` | Use the did-you-mean suggestion, when the status line offers one |
+| `Tab` | Write the auto-fixed or suggested words into the input |
+| `Shift+Tab` | Revert auto-fix and search as typed until the input changes |
 | `Alt+P` | Pin the current search, or unpin the selected pinned row when the input is empty |
 | `Esc` | Close the window |
 
@@ -83,6 +86,7 @@ Open **Settings → Strata**:
 | Hidden branches | Empty | Page titles whose blocks, and the blocks that reference them, stay out of results. Separate titles with commas, or write `[[Title, with comma]]`. A branch you name in the search as a page term or `in:` scope is not hidden for that search. The status line shows `hidden: A, B` when a hidden branch removed hits. |
 | Unfold to show findings | On | When you open a result in the main window, unfold the blocks that hold the findings and flash each word. |
 | Match other word forms | On | When a word is typed in another form, also show results with its stem, after the exact ones. |
+| Keep a private search log | Off | Record debounced counts and booleans only (no query text, block ids, or titles) in this browser's `localStorage` (`strata:log:<graph>`, up to 2,000 entries). Turning it off stops logging without deleting existing entries. |
 
 ## Saved searches
 
@@ -105,7 +109,8 @@ Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]
   - `query` (string, required): search terms, `"exact phrases"`, `-exclude`
   - `levels` (integer `2`–`8`, optional): overrides the Levels setting
   - `limit` (integer `1`–`25`, optional, default `10`): maximum results returned
-- Returns `{ ok, query, levels, total, form_total, missing, scopes, hidden, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist. Hidden branches apply, and the order does not use your open history. `total` counts every result; `form_total` counts the ones found only through another word form, each marked `word_form: true` and listed after the exact ones. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). When `total` is `0`, `results` is empty and `closest` returns near misses with the same shape plus `without`. Texts are cut at 300 characters.
+  - `autocorrect` (boolean, optional, default `true`): auto-apply 1-edit typo fixes for missing words
+- Returns `{ ok, query, levels, total, form_total, missing, scopes, hidden, corrected, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist and `groups` on weak 3+ term searches. Hidden branches apply, and the order does not use your open history. When `autocorrect` is on and missing unquoted words have 1-edit fixes, `results` are for the corrected query and `corrected` maps `{ typed: fixed }`. `total` counts every result; `form_total` counts the ones found only through another word form, each marked `word_form: true` and listed after the exact ones. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). On weak 3+ term searches (zero exact results or best exact result `< 50` points), `groups` returns `[{ without, results }]` (up to 5 per group, or 25 when exactly one term appears nowhere; **breaking change in v0.4.0**: `closest` was removed and replaced by `groups`). Texts are cut at 300 characters.
 
 ## Not yet
 
