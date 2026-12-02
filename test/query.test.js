@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseQuery as parseFull, STOP_WORDS } from "../src/query.js";
+import { parseQuery as parseFull, STOP_WORDS, stemTerm } from "../src/query.js";
 
 // The v0.2 shape: words only. Refs, scopes and spans are covered by the v0.3 tests below.
 function parseQuery(text) {
@@ -248,8 +248,63 @@ test("v0.3: empty input still returns every field", () => {
     refInclude: [],
     refExclude: [],
     scopes: [],
+    stems: [],
     terms: [],
     spans: [],
     ignored: [],
   });
+});
+
+test("v0.3.1: stemTerm strips the first applicable ending and keeps the word when its floor is not met", () => {
+  const table = [
+    ["categories", "categor"],
+    ["studies", "studies"],
+    ["planning", "plan"],
+    ["running", "runn"],
+    ["seeing", "seeing"],
+    ["agreeing", "agree"],
+    ["stopped", "stop"],
+    ["walked", "walk"],
+    ["need", "need"],
+    ["searches", "search"],
+    ["classes", "class"],
+    ["boxes", "boxes"],
+    ["statins", "statin"],
+    ["cats", "cats"],
+    ["status", "status"],
+    ["analysis", "analysis"],
+    ["glass", "glass"],
+    ["quickly", "quick"],
+    ["slowly", "slowly"],
+    ["dies", "dies"],
+    ["ties", "ties"],
+    ["salt", "salt"],
+  ];
+  for (const [word, stem] of table) assert.equal(stemTerm(word), stem, word);
+});
+
+test("v0.3.1: stemTerm leaves non-plain words alone and keeps a word whose stem is a stop word", () => {
+  assert.equal(stemTerm("covid-19s"), "covid-19s");
+  assert.equal(stemTerm("Studies"), "Studies");
+  assert.equal(stemTerm("naïves"), "naïves");
+  assert.equal(stemTerm("withed"), "withed");
+  assert.equal(stemTerm("thised"), "thised");
+});
+
+test("v0.3.1: parseQuery puts stems on unquoted word terms only and keeps stems aligned with include", () => {
+  const q = parseFull("statins -statins [[Statins]] planning salt");
+  assert.deepEqual(q.terms.map((t) => [t.kind, t.term, t.stem]), [
+    ["word", "statins", "statin"],
+    ["ref", "Statins", undefined],
+    ["word", "planning", "plan"],
+    ["word", "salt", "salt"],
+  ]);
+  assert.deepEqual(q.include, ["statins", "planning", "salt"]);
+  assert.deepEqual(q.stems, ["statin", "plan", "salt"]);
+  assert.deepEqual(q.exclude, ["statins"]);
+
+  const phrase = parseFull('"running shoes" "statins"');
+  assert.equal(phrase.terms[0].stem, undefined);
+  assert.equal(phrase.terms[1].stem, undefined);
+  assert.deepEqual(phrase.stems, ["running shoes", "statins"]);
 });

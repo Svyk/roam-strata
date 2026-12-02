@@ -1370,3 +1370,209 @@ test("reveal is skipped for the sidebar, when the setting is off, and unfolds no
   assert.equal(plans, 0, "no unfolding for an evidence line");
   assert.deepEqual(starts, [{ resultUid: "ev1", evidenceUids: ["ev1"], terms: ["friday", "dentist"] }]);
 });
+
+function formItem(uid, text, extra = {}) {
+  return { ...makeItem(uid, text), wordForm: true, ...extra };
+}
+
+test("v0.3.1 the forms heading appears once before the first forms-only row, also across loadMore", async () => {
+  const exact = makeItem("b1", "she searches daily");
+  const first = formItem("b2", "search only", { terms: ["search"] });
+  const later = formItem("b3", "searching again", { terms: ["search"] });
+  const env = openWindow({
+    respond: () => makeResponse(words("searches"), {
+      results: [exact, first],
+      total: 3,
+      exactTotal: 1,
+      formTotal: 2,
+      hasMore: true,
+      loadMore: async () => ({
+        cancelled: false,
+        results: [later],
+        hasMore: false,
+        total: 3,
+        exactTotal: 1,
+        formTotal: 2,
+      }),
+    }),
+  });
+  await runQuery(env, "searches");
+
+  const list = findByClass(env.handle.dialog, "strata-list")[0];
+  const headings = findByClass(env.handle.dialog, "strata-forms-heading");
+  assert.equal(headings.length, 1);
+  assert.equal(headings[0].textContent, "Other word forms:");
+  const order = list.children.map((child) => (child.classList.contains("strata-forms-heading") ? "heading" : (child.classList.contains("strata-row") ? "row" : "other")));
+  assert.deepEqual(order, ["row", "heading", "row", "other"]);
+
+  env.key({ key: "ArrowDown" });
+  env.key({ key: "ArrowDown" });
+  env.key({ key: "Enter" });
+  await flush();
+  assert.equal(findByClass(env.handle.dialog, "strata-forms-heading").length, 1, "loadMore adds no second heading");
+  assert.equal(findByClass(env.handle.dialog, "strata-row").length, 3);
+  env.handle.close();
+});
+
+test("v0.3.1 a loadMore batch that starts the forms part gets the heading, and none appears without forms rows", async () => {
+  const env = openWindow({
+    respond: () => makeResponse(words("searches"), {
+      results: [makeItem("b1", "searches one")],
+      total: 2,
+      hasMore: true,
+      loadMore: async () => ({ cancelled: false, results: [formItem("b2", "search two", { terms: ["search"] })], hasMore: false, total: 2, exactTotal: 1, formTotal: 1 }),
+    }),
+  });
+  await runQuery(env, "searches");
+  assert.equal(findByClass(env.handle.dialog, "strata-forms-heading").length, 0);
+  env.key({ key: "ArrowDown" });
+  env.key({ key: "Enter" });
+  await flush();
+  assert.equal(findByClass(env.handle.dialog, "strata-forms-heading").length, 1);
+  assert.equal(env.statusText(), "searches · 1 result · 1 by word form");
+  env.handle.close();
+});
+
+test("v0.3.1 the status line shows the exact count first, then the forms count", async () => {
+  const cases = [
+    [{ total: 17, exactTotal: 12, formTotal: 5 }, "searches · 12 results · 5 by word form"],
+    [{ total: 5, exactTotal: 0, formTotal: 5 }, "searches · 0 results · 5 by word form"],
+    [{ total: 2, exactTotal: 1, formTotal: 1 }, "searches · 1 result · 1 by word form"],
+    [{ total: 3, exactTotal: 3, formTotal: 0 }, "searches · 3 results"],
+    [{ total: 3 }, "searches · 3 results"],
+  ];
+  for (const [counts, expected] of cases) {
+    const env = openWindow({ respond: () => makeResponse(words("searches"), counts) });
+    await runQuery(env, "searches");
+    assert.equal(env.statusText(), expected);
+    env.handle.close();
+  }
+});
+
+test("v0.3.1 forms-only rows highlight their own terms and evidence lines use them", async () => {
+  const item = formItem("b2", "Searching the notes", {
+    terms: ["notes", "search"],
+    marks: [1, 0],
+    evidence: [{ uid: "e1", text: "all the notes while searching", mark: 1, terms: ["notes"], viaRef: false }],
+  });
+  const env = openWindow({
+    respond: () => makeResponse(words("notes", "searches"), { results: [item], total: 1, exactTotal: 0, formTotal: 1 }),
+  });
+  await runQuery(env, "notes searches");
+  const lineMarks = findByClass(findByClass(env.handle.dialog, "strata-line")[0], "strata-mark");
+  assert.deepEqual(lineMarks.map((el) => [el.className, el.textContent]), [
+    ["strata-mark strata-t1", "Search"],
+    ["strata-mark strata-t0", "notes"],
+  ]);
+  const evMarks = findByClass(findByClass(env.handle.dialog, "strata-evidence-text")[0], "strata-mark");
+  assert.deepEqual(evMarks.map((el) => [el.className, el.textContent]), [
+    ["strata-mark strata-t0", "notes"],
+    ["strata-mark strata-t1", "search"],
+  ]);
+  env.handle.close();
+});
+
+test("v0.3.1 the preview highlights a forms-only row with its own terms", async () => {
+  const { doc, win } = createStubDom();
+  const highlights = new Map();
+  class StubHighlight {
+    constructor(...ranges) {
+      this.ranges = ranges;
+    }
+  }
+  win.CSS = { highlights };
+  win.Highlight = StubHighlight;
+  doc.createRange = () => {
+    const range = { getBoundingClientRect: () => ({ top: 100, height: 20 }) };
+    range.setStart = (node, offset) => { range.node = node; range.start = offset; };
+    range.setEnd = (node, offset) => { range.end = offset; };
+    return range;
+  };
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ el }) {
+          el.append({ nodeType: 3, data: "Searching the notes", textContent: "Searching the notes" });
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+  const item = formItem("b2", "Searching the notes", { terms: ["search"], marks: [0] });
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return makeResponse(words("searches"), { results: [item], total: 1, exactTotal: 0, formTotal: 1 });
+    },
+  };
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi,
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: true, followRefs: true }),
+  });
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = "searches";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const ranges = highlights.get("strata-t0")?.ranges ?? [];
+  assert.deepEqual(ranges.map((r) => r.node.data.slice(r.start, r.end)), ["Search"]);
+  handle.close();
+});
+
+test("v0.3.1 opening a forms-only result or its evidence line reveals with the item's terms", async () => {
+  const starts = [];
+  const item = formItem("res1", "Searching", {
+    terms: ["search"],
+    marks: [0],
+    evidence: [{ uid: "ev1", text: "search more", mark: 1, terms: ["search"], viaRef: false }],
+  });
+  const reveal = { start: (plan) => starts.push(plan), clear() {} };
+  const respond = () => makeResponse(words("searches"), { results: [item], total: 1, exactTotal: 0, formTotal: 1 });
+  const session = { revealPlan: async () => ({ ancestors: [], toExpand: [] }), expandBlocks: async () => 0 };
+
+  const env = openWindow({ reveal, respond, session });
+  await runQuery(env, "searches");
+  env.key({ key: "Enter" });
+  await flush();
+  assert.deepEqual(starts[0].terms, ["search"]);
+
+  const ev = openWindow({ reveal, respond, session });
+  await runQuery(ev, "searches");
+  findByClass(ev.handle.dialog, "strata-evidence")[0].dispatchEvent({ type: "click" });
+  assert.deepEqual(starts[1], { resultUid: "ev1", evidenceUids: ["ev1"], terms: ["search"] });
+});
+
+test("v0.3.1 the word-forms setting reaches the search options, the pinned refresh and its off state", async () => {
+  const on = openWindow({ settings: { wordForms: true }, respond: () => makeResponse(words("x")) });
+  await runQuery(on, "x");
+  assert.equal(on.searches[0].options.wordForms, true);
+  on.handle.close();
+
+  const off = openWindow({ settings: { wordForms: false } });
+  await runQuery(off, "x");
+  assert.equal(off.searches[0].options.wordForms, false);
+  off.handle.close();
+
+  const unset = openWindow({});
+  await runQuery(unset, "x");
+  assert.equal(unset.searches[0].options.wordForms, true, "an old settings object counts as on");
+  unset.handle.close();
+
+  const settingsApi = fakeSettingsApi({ pinned: [{ query: "one two", pinnedAt: 1, seenUids: ["a"], total: 1, lastOpenedAt: 1 }] });
+  const pinned = openWindow({
+    settingsApi,
+    storage: fakeStorage(),
+    settings: { wordForms: false },
+    respond: () => ({ cancelled: false, total: 1, topUids: ["a"], results: [], hasMore: false }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(pinned.searches.length, 1);
+  assert.equal(pinned.searches[0].options.uidsOnly, true);
+  assert.equal(pinned.searches[0].options.wordForms, false);
+  pinned.handle.close();
+});

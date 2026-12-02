@@ -111,6 +111,7 @@ function buildViewModels(slice, terms, parents, nodeById) {
       marks: item.marks,
       evidence,
       without: item.without ?? null,
+      ...(item.wordForm ? { wordForm: true, terms: item.terms } : {}),
     });
   }
 
@@ -422,6 +423,29 @@ export function createSearchSession({
     return entry;
   }
 
+  // One graph scan for a stemmed word: the stem's hits, with the exact word's hits filtered out of them.
+  async function scanWithStem(word, stem, isCancelled) {
+    const epoch = cacheEpoch;
+    const stemScan = await scanWithCache(stem, isCancelled);
+    if (!stemScan || isCancelled()) return null;
+    const cached = termCache.get(word);
+    if (cached && now() - cached.fetchedAt < termTtlMs) {
+      touch(cached);
+      return { exact: cached, stem: stemScan };
+    }
+    if (!stemScan.hasTexts) {
+      const exact = await scanWithCache(word, isCancelled);
+      return exact ? { exact, stem: stemScan } : null;
+    }
+    const exact = { ...filterEntry(stemScan, word), fetchedAt: stemScan.fetchedAt, hasTexts: true };
+    touch(exact);
+    if (epoch === cacheEpoch) {
+      termCache.set(word, exact);
+      enforceBudget(exact);
+    }
+    return { exact, stem: stemScan };
+  }
+
   async function scanRefsWithCache(pageId, isCancelled) {
     const cached = refCache.get(pageId);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
@@ -501,6 +525,8 @@ export function createSearchSession({
       query: parsed,
       levels: maxLevels,
       total: 0,
+      exactTotal: 0,
+      formTotal: 0,
       closest: false,
       missing: [],
       missingTerms: [],
@@ -512,7 +538,14 @@ export function createSearchSession({
       terms: [],
       results: [],
       hasMore: false,
-      loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 0 }),
+      loadMore: async () => ({
+        cancelled: false,
+        results: [],
+        hasMore: false,
+        total: 0,
+        exactTotal: 0,
+        formTotal: 0,
+      }),
       ...extra,
     };
   }
@@ -635,6 +668,7 @@ export function createSearchSession({
         limit = pageSize,
         standalone = false,
         hiddenBranches = [],
+        wordForms = true,
         frecency = true,
         uidsOnly = false,
         order = DEFAULT_ORDER,
@@ -672,6 +706,7 @@ export function createSearchSession({
         let titles = null;
         let termIds;
         let includeScans;
+        let stemScans;
         let excludeScans;
         let refExcludeEntries;
         let scopeEntries;
@@ -714,17 +749,26 @@ export function createSearchSession({
           }
 
           includeScans = [];
+          stemScans = [];
           for (let i = 0; i < terms.length; i += 1) {
             let scan;
+            let stemScan = null;
             if (terms[i].kind === "ref") {
               scan = termIds[i] === null
                 ? { ...emptyEntry(), hasTexts: false }
                 : await scanRefsWithCache(termIds[i], isCancelled);
+            } else if (wordForms && !terms[i].quoted && terms[i].stem && terms[i].stem !== terms[i].term) {
+              const both = await scanWithStem(terms[i].term, terms[i].stem, isCancelled);
+              if (both) {
+                scan = both.exact;
+                stemScan = both.stem;
+              }
             } else {
               scan = await scanWithCache(terms[i].term, isCancelled);
             }
             if (isCancelled() || !scan) return { cancelled: true };
             includeScans.push(scan);
+            stemScans.push(stemScan);
           }
 
           excludeScans = [];
@@ -758,7 +802,7 @@ export function createSearchSession({
             hiddenEntries.push({ id, title, entry });
           }
 
-          const allScans = [...includeScans, ...excludeScans];
+          const allScans = [...includeScans, ...excludeScans, ...stemScans.filter(Boolean)];
           const unknownMissing = findUnknownMissingParents(allScans, index);
           if (unknownMissing.length > 0) {
             if (!rebuiltInCall) {
@@ -792,7 +836,12 @@ export function createSearchSession({
         const children = getChildren(index);
         const childrenOf = (id) => children.get(id);
 
+        const formsRan = stemScans.some(Boolean);
+        const formNeedles = needles.map((needle, i) => (stemScans[i] ? terms[i].stem : needle));
         const includeHits = includeScans.map((s) => [...s.blocks, ...s.pages]);
+        const formHits = formsRan
+          ? includeHits.map((hits, i) => (stemScans[i] ? [...stemScans[i].blocks, ...stemScans[i].pages] : hits))
+          : includeHits;
         const excludeHits = excludeScans.map((s) => [...s.blocks, ...s.pages]);
         const skip = searchCode ? null : index.codeBlocks;
 
@@ -811,7 +860,9 @@ export function createSearchSession({
         const hiddenUsed = [];
         for (const { id, title, entry } of hiddenEntries) {
           const set = branchSetFor(id, entry, index);
-          if (anyInSet(includeHits, set, scopeNodes, skip)) hiddenUsed.push(title);
+          if (anyInSet(includeHits, set, scopeNodes, skip) || (formsRan && anyInSet(formHits, set, scopeNodes, skip))) {
+            hiddenUsed.push(title);
+          }
           for (const node of set) excludedNodes.add(node);
         }
 
@@ -823,6 +874,23 @@ export function createSearchSession({
           let best = 0;
           for (let i = 0; i < timeMaps.length; i += 1) {
             const t = timeMaps[i].get(id);
+            if (t !== undefined && t > best) best = t;
+          }
+          return best;
+        };
+
+        const formQuality = formsRan
+          ? includeQuality.map((quality, i) => (
+            stemScans[i] ? qualityMapFor(stemScans[i], terms[i].stem) : quality
+          ))
+          : includeQuality;
+        const formTimeMaps = formsRan
+          ? includeScans.map((scan, i) => timeMapFor(stemScans[i] || scan))
+          : timeMaps;
+        const formTimeOf = (id) => {
+          let best = 0;
+          for (let i = 0; i < formTimeMaps.length; i += 1) {
+            const t = formTimeMaps[i].get(id);
             if (t !== undefined && t > best) best = t;
           }
           return best;
@@ -852,12 +920,29 @@ export function createSearchSession({
 
         const ranked = rank({ ...rankArgs, includeHits, includeQuality });
 
-        let activeResults = ranked.results;
+        let formOnly = [];
+        let effectiveMissing = ranked.missing;
+        if (formsRan) {
+          const formRanked = rank({
+            ...rankArgs,
+            includeHits: formHits,
+            includeQuality: formQuality,
+            timeOf: formTimeOf,
+          });
+          const exactIds = new Set(ranked.results.map((item) => item.id));
+          formOnly = formRanked.results
+            .filter((item) => !exactIds.has(item.id))
+            .map((item) => ({ ...item, wordForm: true, terms: formNeedles }));
+          effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
+        }
+
+        let activeResults = [...ranked.results, ...formOnly];
+        let exactRaw = ranked.results.length;
         let isClosest = false;
 
-        if (ranked.total === 0 && terms.length >= 3 && ranked.missing.length <= 1) {
-          const dropIndexes = ranked.missing.length === 1
-            ? [ranked.missing[0]]
+        if (activeResults.length === 0 && terms.length >= 3 && effectiveMissing.length <= 1) {
+          const dropIndexes = effectiveMissing.length === 1
+            ? [effectiveMissing[0]]
             : terms.map((_, idx) => idx);
 
           const runs = [];
@@ -879,13 +964,27 @@ export function createSearchSession({
           const merged = mergeNearMissRuns(runs, order);
           if (merged.length > 0) {
             activeResults = merged;
+            exactRaw = merged.length;
             isClosest = true;
           }
         }
 
         const activeRawTotal = activeResults.length;
+        const formRaw = activeRawTotal - exactRaw;
         let cursor = 0;
-        let dropped = 0;
+        let droppedExact = 0;
+        let droppedForm = 0;
+        const countDropped = (slice, models) => {
+          const sliceForms = slice.filter((item) => item.wordForm).length;
+          const modelForms = models.filter((model) => model.wordForm).length;
+          droppedForm += sliceForms - modelForms;
+          droppedExact += (slice.length - sliceForms) - (models.length - modelForms);
+        };
+        const totals = () => ({
+          total: activeRawTotal - droppedExact - droppedForm,
+          exactTotal: exactRaw - droppedExact,
+          formTotal: formRaw - droppedForm,
+        });
         let loadingMore = false;
         const parentsSnapshot = index.parents;
 
@@ -899,7 +998,7 @@ export function createSearchSession({
             const nodeById = await adapter.pullNodes(idsToPull);
             if (isCancelled()) return { cancelled: true, results: [] };
             const models = buildViewModels(slice, needles, parentsSnapshot, nodeById);
-            dropped += slice.length - models.length;
+            countDropped(slice, models);
             cursor = nextEnd;
             for (const m of models) collected.push(m);
           }
@@ -910,11 +1009,16 @@ export function createSearchSession({
         let topUids = null;
         if (uidsOnly) {
           // Saved-search refresh: only the uids of the top results, no row data.
-          const topIds = activeResults.slice(0, limit).map((item) => item.id);
+          const topItems = activeResults.slice(0, limit);
+          const topIds = topItems.map((item) => item.id);
           const uidById = typeof adapter.pullUids === "function" ? await adapter.pullUids(topIds) : new Map();
           if (isCancelled()) return { cancelled: true };
           topUids = topIds.map((id) => uidById.get(id)).filter((uid) => typeof uid === "string" && uid.length > 0);
-          dropped += topIds.length - topUids.length;
+          for (const item of topItems) {
+            if (typeof uidById.get(item.id) === "string" && uidById.get(item.id).length > 0) continue;
+            if (item.wordForm) droppedForm += 1;
+            else droppedExact += 1;
+          }
         } else {
           firstBatch = await pullBatch(limit);
           if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
@@ -922,7 +1026,7 @@ export function createSearchSession({
 
         const loadMore = async (count = pageSize) => {
           if (isCancelled()) {
-            return { cancelled: true, results: [], hasMore: false, total: activeRawTotal - dropped };
+            return { cancelled: true, results: [], hasMore: false, ...totals() };
           }
           if (loadingMore) {
             return {
@@ -930,35 +1034,36 @@ export function createSearchSession({
               busy: true,
               results: [],
               hasMore: cursor < activeResults.length,
-              total: activeRawTotal - dropped,
+              ...totals(),
             };
           }
           if (cursor >= activeResults.length) {
-            return { cancelled: false, results: [], hasMore: false, total: activeRawTotal - dropped };
+            return { cancelled: false, results: [], hasMore: false, ...totals() };
           }
           loadingMore = true;
           try {
             const batch = await pullBatch(count);
             if (batch.cancelled || isCancelled()) {
-              return { cancelled: true, results: [], hasMore: false, total: activeRawTotal - dropped };
+              return { cancelled: true, results: [], hasMore: false, ...totals() };
             }
             return {
               cancelled: false,
               results: batch.results,
               hasMore: cursor < activeResults.length,
-              total: activeRawTotal - dropped,
+              ...totals(),
             };
           } finally {
             loadingMore = false;
           }
         };
 
-        const resolvedTotal = activeRawTotal - dropped;
+        const resolved = totals();
+        const resolvedTotal = resolved.total;
         const query = ignoredExtra.length > 0
           ? { ...parsed, ignored: [...parsed.ignored, ...ignoredExtra] }
           : parsed;
 
-        ownTargets = ranked.missing.map((i) => ({
+        ownTargets = effectiveMissing.map((i) => ({
           index: i,
           kind: terms[i].kind,
           term: terms[i].term,
@@ -968,12 +1073,12 @@ export function createSearchSession({
         suggestTargets.set(query, { targets: ownTargets });
 
         const hasRawHit = (i) => {
-          const hits = includeHits[i];
+          const hits = formHits[i];
           if (!skip) return hits.length > 0;
           for (let h = 0; h < hits.length; h += 1) if (!skip.has(hits[h])) return true;
           return false;
         };
-        const missingFiltered = ranked.missing.filter(hasRawHit);
+        const missingFiltered = effectiveMissing.filter(hasRawHit);
         const unresolvedRefs = terms
           .filter((t, i) => t.kind === "ref" && termIds[i] === null)
           .map((t) => t.title);
@@ -983,9 +1088,11 @@ export function createSearchSession({
           query,
           levels: maxLevels,
           total: resolvedTotal,
+          exactTotal: resolved.exactTotal,
+          formTotal: resolved.formTotal,
           closest: isClosest && resolvedTotal > 0,
-          missing: ranked.missing,
-          missingTerms: ranked.missing.map((i) => needles[i]),
+          missing: effectiveMissing,
+          missingTerms: effectiveMissing.map((i) => needles[i]),
           missingScopes: [],
           missingFiltered,
           unresolvedRefs,

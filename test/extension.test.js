@@ -44,13 +44,14 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
 
   assert.equal(api.calls.filter(([name]) => name === "command:add").length, 1);
   assert.equal(api.calls.filter(([name]) => name === "command:remove").length, 1);
-  assert.deepEqual(api.calls.slice(0, 8), [
+  assert.deepEqual(api.calls.slice(0, 9), [
     ["setting:set", "levels", "4"],
     ["setting:set", "search-code", false],
     ["setting:set", "preview", true],
     ["setting:set", "follow-refs", true],
     ["setting:set", "hidden-branches", ""],
     ["setting:set", "reveal", true],
+    ["setting:set", "word-forms", true],
     ["panel:create", "Strata"],
     ["command:add", "Strata: Search across blocks"],
   ]);
@@ -77,6 +78,7 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
     followRefs: true,
     hiddenBranches: [],
     reveal: true,
+    wordForms: true,
   });
 
   const offApi = {
@@ -108,6 +110,7 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
     "follow-refs",
     "hidden-branches",
     "reveal",
+    "word-forms",
   ]);
   assert.equal(panel.settings[3].name, "Follow block references");
   assert.equal(panel.settings[3].action.type, "switch");
@@ -115,7 +118,11 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
   assert.equal(panel.settings[4].action.type, "input");
   assert.equal(panel.settings[5].name, "Unfold to show findings");
   assert.equal(panel.settings[5].action.type, "switch");
+  assert.equal(panel.settings[6].name, "Match other word forms");
+  assert.equal(panel.settings[6].description, "When a word is typed in another form, also show results with its stem, after the exact ones.");
+  assert.equal(panel.settings[6].action.type, "switch");
   assert.deepEqual(panel.settings[0].action.items, ["2", "3", "4", "5", "6", "7", "8"]);
+  assert.equal(readSettings({ settings: { get: (id) => (id === "word-forms" ? false : null) } }).wordForms, false);
 });
 
 test("hidden branches parse commas, bracketed titles with commas, blanks and repeats", () => {

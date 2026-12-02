@@ -129,7 +129,8 @@
   padding: 6px 0;
 }
 
-.strata-closest-heading {
+.strata-closest-heading,
+.strata-forms-heading {
   padding: 6px 14px 8px;
   font-size: 12px;
   line-height: 1.4;

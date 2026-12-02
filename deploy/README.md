@@ -18,6 +18,8 @@ Example for the search `pepper salt steak`:
 
 `scripts/eval/` holds a known-item test. It picks a block, takes 2 to 4 uncommon words from different blocks under it, searches for them, and records where that block ranks. On 600 such searches per graph (December 2026), the v0.3 tie-breaks raised mean reciprocal rank over v0.2's newest-node-first rule from 0.640 to 0.656 on a 249k-node notes graph and from 0.620 to 0.639 on a 119k-node work graph. Both gains are paired and clear zero (95 % bootstrap intervals 0.005 to 0.028 and 0.011 to 0.027), and the order above beat every other order tried on both graphs. See `scripts/eval/README.md` to run it on your own graph.
 
+The same test with one word typed in another form (`emails` for `email`, `sleeping` for `sleep`) is what v0.3.1 fixed: the right block reached the top 10 in 49 % of 200 searches without word forms and 84 % with them, while exact-word searches did not change (mean reciprocal rank 0.75 both ways).
+
 ### Block references
 
 When a block references another block (`((uid))`, embed, or alias), the referenced block counts as one level down. Words in the referenced block can meet words in the block that references it, even across pages. Evidence lines that came through a reference use `↗` instead of `↳`. Page links are not followed. Turn this off in Settings with **Follow block references**.
@@ -44,6 +46,7 @@ When you select a row, the preview scrolls to the first finding and shows a coun
 - Unquoted terms shorter than 2 characters are ignored.
 - Stop words (`a an and are as at be by for from in is it of on or that the this to was with`) are ignored unless quoted, or unless nothing else would be left.
 - At most 8 included terms (words and page terms together) and 4 excluded terms; extra terms are ignored and listed in the status line.
+- Other word forms: a plain unquoted word of letters only is also searched by its stem (`searches` → `search`, `planning` → `plan`, `stopped` → `stop`; endings `ies`, `ing`, `ed`, `es`, `s`, `ly`, with a minimum stem length). Results for the exact words come first. Results that need a stem follow under `Other word forms:`, and the status line shows `12 results · 5 by word form`. Quoted words, phrases, page terms and excluded words are never stemmed. Turn it off with **Match other word forms**.
 - A longer word narrows the cached results of a shorter one you already typed, so typing on is cheap.
 - Did you mean: when a word of 4 or more letters (or a `[[Page]]`) matches nothing, the status line offers the closest word or page title, for example `no "ezetimbe" · did you mean ezetimibe?`. Press `Tab` or click it to replace those words and search again.
 
@@ -79,6 +82,7 @@ Open **Settings → Strata**:
 | Follow block references | On | Count a referenced block as one level below the block that references it. |
 | Hidden branches | Empty | Page titles whose blocks, and the blocks that reference them, stay out of results. Separate titles with commas, or write `[[Title, with comma]]`. A branch you name in the search as a page term or `in:` scope is not hidden for that search. The status line shows `hidden: A, B` when a hidden branch removed hits. |
 | Unfold to show findings | On | When you open a result in the main window, unfold the blocks that hold the findings and flash each word. |
+| Match other word forms | On | When a word is typed in another form, also show results with its stem, after the exact ones. |
 
 ## Saved searches
 
@@ -101,7 +105,7 @@ Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]
   - `query` (string, required): search terms, `"exact phrases"`, `-exclude`
   - `levels` (integer `2`–`8`, optional): overrides the Levels setting
   - `limit` (integer `1`–`25`, optional, default `10`): maximum results returned
-- Returns `{ ok, query, levels, total, missing, scopes, hidden, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist. Hidden branches apply, and the order does not use your open history. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). When `total` is `0`, `results` is empty and `closest` returns near misses with the same shape plus `without`. Texts are cut at 300 characters.
+- Returns `{ ok, query, levels, total, form_total, missing, scopes, hidden, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist. Hidden branches apply, and the order does not use your open history. `total` counts every result; `form_total` counts the ones found only through another word form, each marked `word_form: true` and listed after the exact ones. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). When `total` is `0`, `results` is empty and `closest` returns near misses with the same shape plus `without`. Texts are cut at 300 characters.
 
 ## Not yet
 

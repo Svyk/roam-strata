@@ -29,6 +29,37 @@ export const STOP_WORDS = new Set([
 
 const TAG_TRAILING = ".,;:!?)";
 
+const PLAIN_WORD = /^[a-z]+$/;
+const VOWELS = "aeiou";
+
+function collapseDouble(stem) {
+  const n = stem.length;
+  if (n - 1 >= 4 && stem[n - 1] === stem[n - 2] && !VOWELS.includes(stem[n - 1])) {
+    return stem.slice(0, -1);
+  }
+  return stem;
+}
+
+// The first rule whose ending fits decides; when its floor is not met the word stays.
+export function stemTerm(word) {
+  if (typeof word !== "string" || !PLAIN_WORD.test(word)) return word;
+  let stem = word;
+  if (word.endsWith("ies")) {
+    if (word.length - 3 >= 5) stem = word.slice(0, -3);
+  } else if (word.endsWith("ing")) {
+    if (word.length - 3 >= 4) stem = collapseDouble(word.slice(0, -3));
+  } else if (word.endsWith("ed")) {
+    if (word.length - 2 >= 4) stem = collapseDouble(word.slice(0, -2));
+  } else if (/(ch|sh|ss|x|z)es$/.test(word)) {
+    if (word.length - 2 >= 4) stem = word.slice(0, -2);
+  } else if (/[^sui]s$/.test(word)) {
+    if (word.length - 1 >= 4) stem = word.slice(0, -1);
+  } else if (word.endsWith("ly")) {
+    if (word.length - 2 >= 5) stem = word.slice(0, -2);
+  }
+  return STOP_WORDS.has(stem) ? word : stem;
+}
+
 function isSpace(ch) {
   return /\s/.test(ch);
 }
@@ -172,6 +203,7 @@ function emptyQuery() {
     refInclude: [],
     refExclude: [],
     scopes: [],
+    stems: [],
     terms: [],
     spans: [],
     ignored: [],
@@ -253,7 +285,9 @@ export function parseQuery(text) {
   }
 
   const terms = keptInclude.map((item) => (item.kind === "word"
-    ? { kind: "word", term: item.term, quoted: item.quoted }
+    ? (item.quoted
+      ? { kind: "word", term: item.term, quoted: true }
+      : { kind: "word", term: item.term, quoted: false, stem: stemTerm(item.term) })
     : { kind: "ref", term: item.title, title: item.title, raw: item.raw }));
 
   const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
@@ -285,6 +319,7 @@ export function parseQuery(text) {
 
   return {
     include: keptInclude.filter((item) => item.kind === "word").map((item) => item.term),
+    stems: terms.filter((item) => item.kind === "word").map((item) => item.stem ?? item.term),
     exclude: keptExclude.filter((item) => item.kind === "word").map((item) => item.term),
     refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
     refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
