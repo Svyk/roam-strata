@@ -281,6 +281,7 @@ export function createSearchWindow({
       ignored,
       total,
       formTotal,
+      closest,
       groupCount,
       suggestions,
       autoApplied: applied,
@@ -323,9 +324,11 @@ export function createSearchWindow({
 
     const prefix = hasLead ? " · " : "";
     const exactTotal = total - formTotal;
-    let countText = `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
-    if (formTotal > 0) countText += ` · ${formTotal} by word form`;
-    if (groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
+    let countText = closest
+      ? `${prefix}0 results · ${total} close`
+      : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
+    if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (!closest && groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
 
     if (suggestions.length > 0) {
@@ -374,6 +377,7 @@ export function createSearchWindow({
     ignored,
     total,
     formTotal = 0,
+    closest = false,
     groupCount = 0,
     autoApplied: applied = null,
   }) {
@@ -387,6 +391,7 @@ export function createSearchWindow({
       ignored: [...ignored],
       total,
       formTotal,
+      closest: Boolean(closest),
       groupCount,
       autoApplied: applied,
       suggestions: [],
@@ -725,7 +730,7 @@ export function createSearchWindow({
     }
   }
 
-  function queryStatusFor(response, total, groupCount = 0) {
+  function queryStatusFor(response, total, { closest = false, groupCount = 0 } = {}) {
     const query = response.query;
     return {
       legend: (query.terms || []).map((term) => (term.kind === "ref" ? term.raw : term.term)),
@@ -737,6 +742,7 @@ export function createSearchWindow({
       hidden: response.hidden || [],
       ignored: query.ignored || [],
       total,
+      closest,
       groupCount,
     };
   }
@@ -829,7 +835,7 @@ export function createSearchWindow({
         || (response.query.refExclude || []).length > 0
         || (response.query.scopes || []).length > 0
       ) {
-        setQueryStatus(queryStatusFor(response, 0, 0));
+        setQueryStatus(queryStatusFor(response, 0));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
@@ -846,22 +852,26 @@ export function createSearchWindow({
         weak: Boolean(response.weak),
         corrected: Boolean(applied),
       });
-      setQueryStatus({ ...queryStatusFor(response, 0, 0), autoApplied: applied });
+      setQueryStatus({ ...queryStatusFor(response, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
       return;
     }
 
+    const isClosest = Boolean(response.closest);
     logger.noteSearch({
       query: response.query,
-      total: response.total,
-      exactTotal: response.exactTotal,
-      formTotal: response.formTotal || 0,
+      total: isClosest ? 0 : response.total,
+      exactTotal: isClosest ? 0 : response.exactTotal,
+      formTotal: isClosest ? 0 : (response.formTotal || 0),
       weak: Boolean(response.weak),
       corrected: Boolean(applied),
     });
 
     setQueryStatus({
-      ...queryStatusFor(response, response.total, responseGroups.length),
+      ...queryStatusFor(response, response.total, {
+        closest: isClosest,
+        groupCount: isClosest ? 0 : responseGroups.length,
+      }),
       formTotal: response.formTotal || 0,
       autoApplied: applied,
     });
@@ -873,6 +883,15 @@ export function createSearchWindow({
     selectedIndex = -1;
 
     const fragment = doc.createDocumentFragment();
+    if (isClosest) {
+      const heading = doc.createElement("div");
+      heading.className = "strata-closest-heading";
+      heading.textContent = (response.missingTerms || []).length === 1
+        ? `${missingReason(response)} Without it:`
+        : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
+      fragment.append(heading);
+    }
+
     for (let i = 0; i < results.length; i += 1) {
       if (results[i].wordForm && !formsHeadingShown) {
         formsHeadingShown = true;
@@ -885,7 +904,7 @@ export function createSearchWindow({
     listEl.append(fragment);
     renderMoreRow();
 
-    if (responseGroups.length > 0) {
+    if (!isClosest && responseGroups.length > 0) {
       groupsSectionEl = createGroupsSection(response, responseGroups);
       listEl.append(groupsSectionEl);
     }

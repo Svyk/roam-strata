@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { isPatternTerm, makePatternStem } from "../src/query.js";
 import { createRoamDataAdapter, escapeTermPattern } from "../src/roam-data.js";
-import { createSearchSession, matchQuality, WEAK_POINTS } from "../src/search.js";
+import { createSearchSession, matchQuality, mergeNearMissRuns, WEAK_POINTS } from "../src/search.js";
 
 function createFakeOutline(initialNodes, initialRefs = []) {
   const nodes = new Map();
@@ -188,9 +188,9 @@ test("search returns the spec view model shape, page-first path, and merged evid
   const res = await session.search("pepper salt steak", { maxLevels: 4 });
   assert.equal(res.cancelled, false);
   assert.equal(res.total, 1);
+  assert.equal(res.closest, false);
   assert.equal(res.weak, false);
   assert.deepEqual(res.groups, []);
-  assert.equal("closest" in res, false);
   assert.deepEqual(res.missing, []);
   assert.equal(outline.stats.pullCalls.length, 1);
 
@@ -861,68 +861,71 @@ test("referrers reach the engine when followRefs is on, and are ignored when fol
   assert.deepEqual(offRes.results, []);
 });
 
-test("v0.4 weak groups: one absent term builds only that term's group, up to 25 rows, with full-length terms", async () => {
-  const nodes = [{ id: 1, uid: "pg1", text: "Recipes", isPage: true }];
-  for (let i = 2; i <= 30; i += 1) {
-    nodes.push({ id: i, uid: `b${i}`, text: `Pepper Steak ${i}`, parentId: 1 });
-  }
-  const outline = createFakeOutline(nodes);
+test("near misses: one absent term drops only that term and tags results with without", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Recipes", isPage: true },
+    { id: 2, uid: "b2", text: "Pepper Steak", parentId: 1 },
+    { id: 3, uid: "b3", text: "Add salt", parentId: 2 },
+  ]);
+
   const session = createSearchSession({
     adapter: outline.adapter,
     yieldTurn: () => Promise.resolve(),
   });
 
-  const res = await session.search("pepper steak zzq");
-  assert.equal(WEAK_POINTS, 50);
-  assert.equal(res.weak, true);
-  assert.equal(res.total, 0);
-  assert.deepEqual(res.results, []);
+  const res = await session.search("pepper salt zzq");
+  assert.equal(res.closest, true);
+  assert.equal(res.weak, false);
+  assert.deepEqual(res.groups, []);
+  assert.equal(res.total, 1);
   assert.deepEqual(res.missing, [2]);
   assert.deepEqual(res.missingTerms, ["zzq"]);
-  assert.equal(res.groups.length, 1);
-  assert.equal(res.groups[0].without, "zzq");
-  assert.equal(res.groups[0].termIndex, 2);
-  assert.equal(res.groups[0].results.length, 25, "single missing term allows up to 25 rows");
-  assert.equal(res.groups[0].results[0].without, "zzq");
-  assert.deepEqual(res.groups[0].results[0].terms, ["pepper", "steak", "zzq"]);
+  assert.equal(res.results.length, 1);
+  assert.equal(res.results[0].uid, "b2");
+  assert.equal(res.results[0].without, "zzq");
+  assert.deepEqual(res.results[0].evidence, [
+    { uid: "b3", text: "Add salt", mark: 1, terms: ["salt"], viaRef: false, quality: 3 },
+  ]);
 });
 
-test("v0.4 weak groups: zero exact results builds one group per term, ordered by top points, capped at 5, deduped", async () => {
-  const nodes = [
+test("near misses: zero exact results merges all drop-one runs by points rather than grouping by word", async () => {
+  const outline = createFakeOutline([
+    // Without alpha: one 2000-pt hit and one 1010-pt hit
     { id: 1, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 2, uid: "bgHigh", text: "beta gamma", parentId: 1 },
+    { id: 3, uid: "bgLow", text: "beta root", parentId: 1 },
+    { id: 4, uid: "bgLowM", text: "middle", parentId: 3 },
+    { id: 5, uid: "bgLowC", text: "gamma deep", parentId: 4 },
+    // Without beta: one 1100-pt hit (must interleave between bgHigh=2000 and bgLow=1010!)
     { id: 10, uid: "pg2", text: "Page 2", isPage: true },
+    { id: 11, uid: "agMid", text: "alpha root", parentId: 10 },
+    { id: 12, uid: "agMidC", text: "gamma child", parentId: 11 },
+    // Without gamma: one 1001-pt hit
     { id: 20, uid: "pg3", text: "Page 3", isPage: true },
-  ];
-  // Without beta: 7 rows at 1100 pts (parent alpha, child gamma)
-  for (let i = 0; i < 7; i += 1) {
-    const pid = 100 + i * 2;
-    nodes.push({ id: pid, uid: `ag${i}`, text: "alpha only", parentId: 1 });
-    nodes.push({ id: pid + 1, uid: `ag${i}c`, text: "gamma child", parentId: pid });
-  }
-  // Without alpha: 6 rows at 2000 pts (beta gamma in same block)
-  for (let i = 0; i < 6; i += 1) {
-    nodes.push({ id: 200 + i, uid: `bg${i}`, text: "beta gamma", parentId: 10 });
-  }
-  // Without gamma: 2 rows at 1010 pts (alpha at mark 0, beta at mark 2)
-  nodes.push({ id: 300, uid: "ab0", text: "alpha root", parentId: 20 });
-  nodes.push({ id: 301, uid: "ab0m", text: "middle", parentId: 300 });
-  nodes.push({ id: 302, uid: "ab0c", text: "beta deep", parentId: 301 });
+    { id: 21, uid: "abTail", text: "alpha root", parentId: 20 },
+    { id: 22, uid: "abTail1", text: "m1", parentId: 21 },
+    { id: 23, uid: "abTail2", text: "m2", parentId: 22 },
+    { id: 24, uid: "abTail3", text: "beta deep", parentId: 23 },
+  ]);
 
-  const outline = createFakeOutline(nodes);
   const session = newSession(outline);
   const res = await session.search("alpha beta gamma");
 
-  assert.equal(res.weak, true);
-  assert.equal(res.total, 0);
-  assert.deepEqual(res.results, []);
-  assert.deepEqual(res.groups.map((g) => g.without), ["alpha", "beta", "gamma"], "ordered by top points: 2000 > 1100 > 1010");
-  assert.deepEqual(res.groups.map((g) => g.results.length), [5, 5, 1], "each group capped at 5");
-  assert.equal(res.groups[0].results[0].points, 2000);
-  assert.equal(res.groups[1].results[0].points, 1100);
-  assert.equal(res.groups[2].results[0].points, 1010);
-  assert.deepEqual(res.groups[0].results[0].terms, ["alpha", "beta", "gamma"]);
-  assert.equal(res.groups[0].results[0].without, "alpha");
-  assert.deepEqual(res.groups[1].results[0].evidence[0].terms, ["gamma"]);
+  assert.equal(res.closest, true);
+  assert.equal(res.weak, false);
+  assert.deepEqual(res.groups, []);
+  assert.equal(res.total, 4);
+  assert.deepEqual(
+    res.results.map((r) => [r.uid, r.points, r.without]),
+    [
+      ["bgHigh", 2000, "alpha"],
+      ["agMid", 1100, "beta"],
+      ["bgLow", 1010, "alpha"],
+      ["abTail", 1001, "gamma"],
+    ],
+    "zero-result search merges across drop-one runs by points (2000 > 1100 > 1010 > 1001), not grouped by word",
+  );
+  assert.deepEqual(res.results[1].evidence[0].terms, ["gamma"]);
 });
 
 test("v0.4 weak groups: best exact result < 50 points triggers groups, skips exact nodes, and >= 50 does not", async () => {
@@ -935,31 +938,51 @@ test("v0.4 weak groups: best exact result < 50 points triggers groups, skips exa
     { id: 5, uid: "b5", text: "beta hit", parentId: 4 },
     { id: 6, uid: "b6", text: "branch c", parentId: 1 },
     { id: 7, uid: "b7", text: "gamma hit", parentId: 6 },
-    // Strong 2-term match on another page (without gamma -> 2000 pts)
-    { id: 10, uid: "pg2", text: "Strong Pair", isPage: true },
-    { id: 11, uid: "b11", text: "alpha beta together", parentId: 10 },
+    // Strong 2-term matches on other pages
+    // Without alpha: 6 rows at 2000 pts (capped at 5)
+    { id: 10, uid: "pg2", text: "Pair BG", isPage: true },
+    { id: 11, uid: "bg0", text: "beta gamma 0", parentId: 10 },
+    { id: 12, uid: "bg1", text: "beta gamma 1", parentId: 10 },
+    { id: 13, uid: "bg2", text: "beta gamma 2", parentId: 10 },
+    { id: 14, uid: "bg3", text: "beta gamma 3", parentId: 10 },
+    { id: 15, uid: "bg4", text: "beta gamma 4", parentId: 10 },
+    { id: 16, uid: "bg5", text: "beta gamma 5", parentId: 10 },
+    // Without beta: 1100 pts
+    { id: 20, uid: "pg3", text: "Pair AG", isPage: true },
+    { id: 21, uid: "ag0", text: "alpha root", parentId: 20 },
+    { id: 22, uid: "ag0c", text: "gamma child", parentId: 21 },
+    // Without gamma: 1010 pts
+    { id: 30, uid: "pg4", text: "Pair AB", isPage: true },
+    { id: 31, uid: "ab0", text: "alpha root", parentId: 30 },
+    { id: 32, uid: "ab0m", text: "mid", parentId: 31 },
+    { id: 33, uid: "ab0c", text: "beta deep", parentId: 32 },
   ]);
 
   const session = newSession(outline);
   const weakRes = await session.search("alpha beta gamma");
+  assert.equal(WEAK_POINTS, 50);
+  assert.equal(weakRes.closest, false);
   assert.equal(weakRes.weak, true);
   assert.equal(weakRes.total, 1);
   assert.equal(weakRes.results[0].uid, "pg1");
   assert.equal(weakRes.results[0].points, 30);
-  assert.ok(weakRes.groups.length >= 1);
+  assert.deepEqual(weakRes.groups.map((g) => g.without), ["alpha", "beta", "gamma"], "ordered by top points: 2000 > 1100 > 1010");
+  assert.deepEqual(weakRes.groups.map((g) => g.results.length), [5, 1, 1], "each group capped at 5");
+  assert.deepEqual(weakRes.groups[0].results[0].terms, ["alpha", "beta", "gamma"]);
+  assert.equal(weakRes.groups[0].results[0].without, "alpha");
+  assert.deepEqual(weakRes.groups[1].results[0].evidence[0].terms, ["gamma"]);
   // Exact result pg1 must be skipped from every group
   for (const g of weakRes.groups) {
     assert.ok(!g.results.some((r) => r.uid === "pg1"), "exact result skipped in groups");
   }
-  assert.equal(weakRes.groups[0].without, "gamma");
-  assert.equal(weakRes.groups[0].results[0].uid, "b11");
 
   // Add a strong exact match (>= 50 pts: marks 1, 2, 2 -> 120 pts) -> no longer weak
-  outline.addNode({ id: 20, uid: "pg3", text: "Good Page", isPage: true });
-  outline.addNode({ id: 21, uid: "b21", text: "alpha beta", parentId: 20 });
-  outline.addNode({ id: 22, uid: "b22", text: "gamma child", parentId: 21 });
+  outline.addNode({ id: 40, uid: "pg5", text: "Good Page", isPage: true });
+  outline.addNode({ id: 41, uid: "b41", text: "alpha beta", parentId: 40 });
+  outline.addNode({ id: 42, uid: "b42", text: "gamma child", parentId: 41 });
   session.clearAllCaches();
   const strongRes = await session.search("alpha beta gamma");
+  assert.equal(strongRes.closest, false);
   assert.equal(strongRes.weak, false);
   assert.deepEqual(strongRes.groups, []);
 });
@@ -967,45 +990,65 @@ test("v0.4 weak groups: best exact result < 50 points triggers groups, skips exa
 test("v0.4 weak groups: dedupes across groups, drops empty groups, honors scopes/exclusions/hidden/wordForms, and uidsOnly ignores groups", async () => {
   const outline = createFakeOutline([
     { id: 1, uid: "pg1", text: "Allowed", isPage: true },
-    { id: 2, uid: "b2", text: "statin therapy", parentId: 1 }, // matches statins via word form + therapy (without sauna)
-    { id: 3, uid: "b3", text: "therapy sauna excludedword", parentId: 1 }, // excluded by -excludedword
+    // Weak forms-only match inside Allowed (marks [2, 2, 2] -> 30 pts < 50), separate from excluded block b3
+    { id: 40, uid: "wroot", text: "weak container", parentId: 1 },
+    { id: 4, uid: "w1", text: "m", parentId: 40 },
+    { id: 5, uid: "w2", text: "statin note", parentId: 4 },
+    { id: 6, uid: "w3", text: "m", parentId: 40 },
+    { id: 7, uid: "w4", text: "therapy note", parentId: 6 },
+    { id: 8, uid: "w5", text: "m", parentId: 40 },
+    { id: 9, uid: "w6", text: "sauna note", parentId: 8 },
+    // Strong 2-term match inside Allowed (matches statins via word form + therapy, without sauna)
+    { id: 2, uid: "b2", text: "statin therapy", parentId: 1 },
+    // Excluded by -excludedword (also excludes pg1, leaving only wroot as the weak match)
+    { id: 3, uid: "b3", text: "therapy sauna excludedword", parentId: 1 },
+    // Hidden branch
     { id: 10, uid: "pg2", text: "Private", isPage: true },
-    { id: 11, uid: "b11", text: "statin sauna", parentId: 10 }, // hidden branch
+    { id: 11, uid: "b11", text: "statin sauna", parentId: 10 },
   ]);
   const session = newSession(outline);
   const res = await session.search("statins therapy sauna -excludedword in:[[Allowed]]", {
     hiddenBranches: ["Private"],
   });
+  assert.equal(res.closest, false);
   assert.equal(res.weak, true);
-  assert.equal(res.total, 0);
+  assert.equal(res.total, 1);
+  assert.equal(res.exactTotal, 0);
+  assert.equal(res.formTotal, 1);
+  assert.equal(res.results[0].uid, "wroot");
   assert.equal(res.groups.length, 1, "groups with no surviving rows are omitted");
   assert.equal(res.groups[0].without, "sauna");
   assert.equal(res.groups[0].results[0].uid, "b2");
   assert.equal(res.groups[0].results[0].wordForm, true);
   assert.deepEqual(res.groups[0].results[0].terms, ["statin", makePatternStem("therap"), "sauna"]);
 
-  // Cross-group dedupe: a node appearing in two groups is kept only in the earlier group
+  // Cross-group dedupe: exact result skipped from all groups and no node repeated across groups
   const dedupeOutline = createFakeOutline([
-    { id: 1, uid: "pg1", text: "P1", isPage: true },
-    { id: 2, uid: "shared", text: "alpha beta", parentId: 1 }, // in Without gamma (2000 pts)
-    { id: 3, uid: "c1", text: "m", parentId: 2 },
-    { id: 4, uid: "c2", text: "m", parentId: 3 },
-    { id: 5, uid: "c3", text: "m", parentId: 4 },
-    { id: 6, uid: "c4", text: "m", parentId: 5 },
-    { id: 7, uid: "c5", text: "gamma far", parentId: 6 }, // mark 5 > maxLevels 4, so not exact
-    // Make 'shared' also match Without beta? Add a ref or child: wait, if shared has gamma at mark 5, not in Without beta.
-    // Instead put alpha at mark 0, beta at mark 1, delta at mark 0:
+    // Weak exact match for alpha beta gamma delta (4 terms at mark 2 -> 40 pts < 50)
+    { id: 1, uid: "pgWeak", text: "Weak Four", isPage: true },
+    { id: 2, uid: "wa", text: "m", parentId: 1 },
+    { id: 3, uid: "wa2", text: "alpha", parentId: 2 },
+    { id: 4, uid: "wb", text: "m", parentId: 1 },
+    { id: 5, uid: "wb2", text: "beta", parentId: 4 },
+    { id: 6, uid: "wc", text: "m", parentId: 1 },
+    { id: 7, uid: "wc2", text: "gamma", parentId: 6 },
+    { id: 8, uid: "wd", text: "m", parentId: 1 },
+    { id: 9, uid: "wd2", text: "delta", parentId: 8 },
     { id: 20, uid: "pg2", text: "P2", isPage: true },
     { id: 21, uid: "both", text: "alpha", parentId: 20 },
     { id: 22, uid: "both_b", text: "beta", parentId: 21 },
     { id: 23, uid: "both_d", text: "delta", parentId: 21 },
     { id: 30, uid: "pg3", text: "P3", isPage: true },
-    { id: 31, uid: "only_cd", text: "gamma delta", parentId: 30 },
+    { id: 31, uid: "only_cd", text: "gamma delta beta", parentId: 30 },
   ]);
   const dedupeRes = await newSession(dedupeOutline).search("alpha beta gamma delta");
+  assert.equal(dedupeRes.weak, true);
+  assert.equal(dedupeRes.results[0].uid, "pgWeak");
   const allGroupUids = dedupeRes.groups.flatMap((g) => g.results.map((r) => r.uid));
   assert.equal(new Set(allGroupUids).size, allGroupUids.length, "no node is repeated across groups");
+  assert.ok(!allGroupUids.includes("pgWeak"), "exact result skipped from all groups");
   assert.ok(allGroupUids.includes("both"));
+  assert.ok(allGroupUids.includes("only_cd"));
 
   // uidsOnly (pinned refresh) ignores groups
   const lean = await session.search("statins therapy sauna -excludedword in:[[Allowed]]", {
@@ -1013,10 +1056,10 @@ test("v0.4 weak groups: dedupes across groups, drops empty groups, honors scopes
     uidsOnly: true,
   });
   assert.deepEqual(lean.groups, []);
-  assert.deepEqual(lean.topUids, []);
+  assert.deepEqual(lean.topUids, ["wroot"]);
 });
 
-test("v0.4 weak groups: two absent terms and 2-term queries produce no groups", async () => {
+test("near misses and weak groups: two absent terms and 2-term queries produce neither closest nor groups", async () => {
   const outline = createFakeOutline([
     { id: 1, uid: "pg1", text: "Page 1", isPage: true },
     { id: 2, uid: "b2", text: "pepper note", parentId: 1 },
@@ -1027,15 +1070,19 @@ test("v0.4 weak groups: two absent terms and 2-term queries produce no groups", 
   const session = newSession(outline);
 
   const twoMissing = await session.search("pepper zzq1 zzq2");
+  assert.equal(twoMissing.closest, false);
+  assert.equal(twoMissing.weak, false);
   assert.deepEqual(twoMissing.groups, []);
   assert.equal(twoMissing.total, 0);
   assert.deepEqual(twoMissing.missingTerms, ["zzq1", "zzq2"]);
 
   const twoTermAbsent = await session.search("pepper zzq1");
+  assert.equal(twoTermAbsent.closest, false);
   assert.equal(twoTermAbsent.weak, false);
   assert.deepEqual(twoTermAbsent.groups, []);
 
   const twoTermSplit = await session.search("pepper salt");
+  assert.equal(twoTermSplit.closest, false);
   assert.equal(twoTermSplit.weak, false);
   assert.deepEqual(twoTermSplit.groups, []);
 });
@@ -1348,7 +1395,7 @@ test("v0.3 cache budget evicts the oldest-used entries and never the one just us
   assert.deepEqual(outline.stats.scanCalls, ["alpha", "beta", "gamma", "alpha"], "the oldest was evicted");
 });
 
-test("v0.4 weak groups use the normal comparator and report scopes, hidden and terms", async () => {
+test("v0.3 near misses use the same ordering and report scopes, hidden and terms", async () => {
   const outline = createFakeOutline([
     { id: 1, uid: "pg1", text: "Page one", isPage: true },
     { id: 2, uid: "b2", text: "alpha beta", parentId: 1 },
@@ -1358,15 +1405,25 @@ test("v0.4 weak groups use the normal comparator and report scopes, hidden and t
     { id: 4, uid: "b4", text: "beta gamma", parentId: 6 },
   ]);
   const res = await newSession(outline).search("alpha beta gamma");
-  assert.equal(res.weak, true);
+  assert.equal(res.closest, true);
+  assert.equal(res.weak, false);
+  assert.deepEqual(res.groups, []);
   assert.deepEqual(res.terms, ["alpha", "beta", "gamma"]);
   assert.deepEqual(res.scopes, []);
   assert.deepEqual(res.hidden, []);
-  assert.deepEqual(res.groups.map((g) => [g.without, g.results.map((r) => r.uid)]), [
-    ["alpha", ["b4"]],
-    ["gamma", ["b2"]],
-    ["beta", ["b3"]],
-  ], "equal points: quality and id break ties across groups");
+  assert.deepEqual(uids(res), ["b4", "b2", "b3"], "equal units and quality: id breaks the tie; the weaker word quality comes last");
+  assert.deepEqual(res.results.map((r) => r.without), ["alpha", "gamma", "beta"]);
+});
+
+test("v0.3 mergeNearMissRuns keeps the better key tuple, then the lower drop index, and sorts by the full comparator", () => {
+  const base = { points: 0, marks: [], evidence: [], viaRef: [] };
+  const runs = [
+    { dropIndex: 2, without: "c", terms: ["a", "b"], results: [{ ...base, id: 5, units: 10, quality: 5, significance: 1, recency: 0, frecency: 0 }] },
+    { dropIndex: 0, without: "a", terms: ["b", "c"], results: [{ ...base, id: 5, units: 10, quality: 6, significance: 1, recency: 0, frecency: 0 }, { ...base, id: 6, units: 10, quality: 6, significance: 1, recency: 0, frecency: 0 }] },
+    { dropIndex: 1, without: "b", terms: ["a", "c"], results: [{ ...base, id: 6, units: 10, quality: 6, significance: 1, recency: 0, frecency: 0 }] },
+  ];
+  const merged = mergeNearMissRuns(runs);
+  assert.deepEqual(merged.map((m) => [m.id, m.without]), [[6, "a"], [5, "a"]]);
 });
 
 test("v0.3 suggest: a typo word gets the closest known word, quoted and short words do not", async () => {
@@ -1830,7 +1887,7 @@ test("v0.3.1 word forms: with the setting off the output equals the v0.3.0 outpu
   const session = newSession(outline);
   const off = await session.search("searches", { wordForms: false });
   const quoted = await session.search('"searches"');
-  for (const key of ["total", "weak", "groups", "missing", "missingTerms", "missingFiltered", "terms", "hasMore", "hidden", "scopes"]) {
+  for (const key of ["total", "closest", "weak", "groups", "missing", "missingTerms", "missingFiltered", "terms", "hasMore", "hidden", "scopes"]) {
     assert.deepEqual(off[key], quoted[key], key);
   }
   assert.deepEqual(off.results, quoted.results);
@@ -1881,7 +1938,7 @@ test("v0.3.1 word forms: the forms pass ranks by recency from the stem scans and
   assert.deepEqual(uids(res), ["b2", "b3", "b5", "b4"]);
 });
 
-test("v0.3.1 word forms: strong forms results are not weak; zero results trigger weak groups", async () => {
+test("v0.3.1 word forms: near misses run only when both parts are empty", async () => {
   const outline = createFakeOutline([
     { id: 1, uid: "pg1", text: "Notes", isPage: true },
     { id: 2, uid: "b2", text: "salt and pepper", parentId: 1 },
@@ -1889,6 +1946,7 @@ test("v0.3.1 word forms: strong forms results are not weak; zero results trigger
   ]);
   const session = newSession(outline);
   const formsHit = await session.search("salt pepper steaks");
+  assert.equal(formsHit.closest, false, "the stem hits are real results, not near misses");
   assert.equal(formsHit.weak, false, "strong stem hits are real results, not weak");
   assert.deepEqual(formsHit.groups, []);
   assert.deepEqual(uids(formsHit), ["pg1"]);
@@ -1897,14 +1955,14 @@ test("v0.3.1 word forms: strong forms results are not weak; zero results trigger
   assert.equal(formsHit.formTotal, 1);
 
   const nothing = await session.search("salt pepper zzzs");
-  assert.equal(nothing.weak, true);
-  assert.equal(nothing.total, 0);
-  assert.equal(nothing.exactTotal, 0);
+  assert.equal(nothing.closest, true);
+  assert.equal(nothing.weak, false);
+  assert.deepEqual(nothing.groups, []);
+  assert.deepEqual(uids(nothing), ["b2"]);
+  assert.equal(nothing.exactTotal, 1);
   assert.equal(nothing.formTotal, 0);
-  assert.equal(nothing.groups.length, 1);
-  assert.equal(nothing.groups[0].without, "zzzs");
-  assert.deepEqual(nothing.groups[0].results.map((r) => r.uid), ["b2"]);
-  assert.deepEqual(nothing.groups[0].results[0].terms, ["salt", "pepper", "zzzs"]);
+  assert.equal("wordForm" in nothing.results[0], false);
+  assert.equal("terms" in nothing.results[0], false, "near-miss models keep the full needle list");
 });
 
 test("v0.3.1 word forms: a word with only stem hits is not missing and gets no suggestion", async () => {

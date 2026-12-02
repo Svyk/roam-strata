@@ -119,8 +119,8 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
   assert.ok(entry.guide.length > 0 && entry.guide.length <= MAX_GUIDE_LENGTH);
   assert.match(entry.guide, /blocks under it/i);
   assert.match(entry.guide, /via_reference/);
+  assert.match(entry.guide, /closest/);
   assert.match(entry.guide, /groups/);
-  assert.doesNotMatch(entry.guide, /\bclosest\b/);
   assert.match(entry.description, /blocks under it/i);
 
   assert.equal(entry.tools.length, 1);
@@ -380,51 +380,80 @@ test("strata_search reports via_reference on reference evidence and honors follo
   assert.equal(withoutRefs.ok, true);
   assert.equal(withoutRefs.total, 0);
   assert.deepEqual(withoutRefs.results, []);
-  assert.equal("closest" in withoutRefs, false);
+  assert.deepEqual(withoutRefs.closest, []);
   assert.equal("groups" in withoutRefs, false);
 });
 
-test("v0.4 strata_search returns groups on weak searches (5 per group, 25 for one missing) and removes closest", async () => {
-  const nodes = [
+test("v0.4 strata_search returns closest (merged near misses) when total is 0 and groups on weak non-zero searches", async () => {
+  // Zero exact results -> v0.3.1 closest merged by points, respecting limit, no groups
+  const zeroRuntime = makeRuntime([
     { id: 1, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 2, uid: "b2", text: "alpha beta", parentId: 1 },
     { id: 10, uid: "pg2", text: "Page 2", isPage: true },
+    { id: 11, uid: "b11", text: "beta gamma", parentId: 10 },
     { id: 20, uid: "pg3", text: "Page 3", isPage: true },
-  ];
-  for (let i = 0; i < 6; i += 1) {
-    nodes.push({ id: 100 + i, uid: `ab${i}`, text: "alpha beta", parentId: 1 });
-  }
-  nodes.push({ id: 200, uid: "bg0", text: "beta gamma", parentId: 10 });
-  nodes.push({ id: 300, uid: "ag0", text: "alpha only", parentId: 20 });
-  nodes.push({ id: 301, uid: "ag0c", text: "gamma child", parentId: 300 });
+    { id: 21, uid: "b21", text: "alpha gamma", parentId: 20 },
+  ]);
+  const [zeroTool] = createStrataExtensionTools({ runtime: zeroRuntime, version: "0.4.0" }).tools;
 
-  const runtime = makeRuntime(nodes);
-  const [tool] = createStrataExtensionTools({ runtime, version: "0.4.0" }).tools;
-
-  const out = await tool.execute({ query: "alpha beta gamma", limit: 2 });
+  const out = await zeroTool.execute({ query: "alpha beta gamma", limit: 2 });
   assert.equal(out.ok, true);
   assert.equal(out.total, 0);
   assert.deepEqual(out.results, []);
   assert.deepEqual(out.missing, []);
-  assert.equal("closest" in out, false);
-  assert.equal(out.groups.length, 3);
-  assert.deepEqual(out.groups.map((g) => g.without), ["alpha", "gamma", "beta"]);
-  assert.equal(out.groups[1].results.length, 5, "each group caps at 5 regardless of tool limit");
-  assert.equal(out.groups[0].results[0].uid, "bg0");
+  assert.equal("groups" in out, false);
+  assert.equal(out.closest.length, 2);
+  assert.deepEqual(
+    out.closest.map((r) => ({ uid: r.uid, without: r.without, points: r.points })),
+    [
+      { uid: "b21", without: "beta", points: 2000 },
+      { uid: "b11", without: "alpha", points: 2000 },
+    ],
+  );
 
-  // Single missing term gets up to 25 rows
-  const many = [{ id: 1, uid: "pg1", text: "Page 1", isPage: true }];
-  for (let i = 0; i < 27; i += 1) {
-    many.push({ id: 10 + i, uid: `m${i}`, text: `alpha beta ${i}`, parentId: 1 });
-  }
-  const [manyTool] = createStrataExtensionTools({ runtime: makeRuntime(many), version: "0.4.0" }).tools;
-  const oneMissing = await manyTool.execute({ query: "alpha beta zzq" });
+  // One missing term -> closest drops only that term
+  const oneMissing = await zeroTool.execute({ query: "alpha beta zzq" });
   assert.equal(oneMissing.ok, true);
   assert.equal(oneMissing.total, 0);
+  assert.deepEqual(oneMissing.results, []);
   assert.deepEqual(oneMissing.missing, ["zzq"]);
-  assert.equal("closest" in oneMissing, false);
-  assert.equal(oneMissing.groups.length, 1);
-  assert.equal(oneMissing.groups[0].without, "zzq");
-  assert.equal(oneMissing.groups[0].results.length, 25);
+  assert.equal("groups" in oneMissing, false);
+  assert.equal(oneMissing.closest.length, 1);
+  assert.equal(oneMissing.closest[0].uid, "b2");
+  assert.equal(oneMissing.closest[0].without, "zzq");
+
+  // Weak exact result (< 50 points) -> returns results AND groups (capped at 5 per group), omits closest
+  const weakNodes = [
+    { id: 1, uid: "pgWeak", text: "Weak Page", isPage: true },
+    { id: 2, uid: "wa1", text: "mid", parentId: 1 },
+    { id: 3, uid: "wa2", text: "alpha", parentId: 2 },
+    { id: 4, uid: "wb1", text: "mid", parentId: 1 },
+    { id: 5, uid: "wb2", text: "beta", parentId: 4 },
+    { id: 6, uid: "wc1", text: "mid", parentId: 1 },
+    { id: 7, uid: "wc2", text: "gamma", parentId: 6 },
+    { id: 10, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 20, uid: "pg2", text: "Page 2", isPage: true },
+    { id: 30, uid: "pg3", text: "Page 3", isPage: true },
+  ];
+  for (let i = 0; i < 6; i += 1) {
+    weakNodes.push({ id: 100 + i, uid: `ab${i}`, text: "alpha beta", parentId: 10 });
+  }
+  weakNodes.push({ id: 200, uid: "bg0", text: "beta gamma", parentId: 20 });
+  weakNodes.push({ id: 300, uid: "ag0", text: "alpha only", parentId: 30 });
+  weakNodes.push({ id: 301, uid: "ag0c", text: "gamma child", parentId: 300 });
+
+  const [weakTool] = createStrataExtensionTools({ runtime: makeRuntime(weakNodes), version: "0.4.0" }).tools;
+  const weakOut = await weakTool.execute({ query: "alpha beta gamma", limit: 2 });
+  assert.equal(weakOut.ok, true);
+  assert.equal(weakOut.total, 1);
+  assert.equal(weakOut.results.length, 1);
+  assert.equal(weakOut.results[0].uid, "pgWeak");
+  assert.equal(weakOut.results[0].points, 30);
+  assert.equal("closest" in weakOut, false);
+  assert.equal(weakOut.groups.length, 3);
+  assert.deepEqual(weakOut.groups.map((g) => g.without), ["alpha", "gamma", "beta"]);
+  assert.equal(weakOut.groups[1].results.length, 5, "each group caps at 5 regardless of tool limit");
+  assert.equal(weakOut.groups[0].results[0].uid, "bg0");
 });
 
 test("v0.3 guide stays under 900 characters and names the new syntax and the 1-point mark", () => {

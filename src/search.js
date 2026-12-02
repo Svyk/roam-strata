@@ -75,6 +75,25 @@ function collectIdsForSlice(slice, parents) {
   return [...ids];
 }
 
+export function mergeNearMissRuns(runs, order = DEFAULT_ORDER) {
+  const compare = createComparator(order);
+  const mergedById = new Map();
+  for (const { dropIndex, without, terms, results } of runs) {
+    for (const item of results) {
+      const prev = mergedById.get(item.id);
+      if (!prev) {
+        mergedById.set(item.id, { ...item, without, dropIndex, terms });
+        continue;
+      }
+      const diff = compare(item, prev);
+      if (diff < 0 || (diff === 0 && dropIndex < prev.dropIndex)) {
+        mergedById.set(item.id, { ...item, without, dropIndex, terms });
+      }
+    }
+  }
+  return [...mergedById.values()].sort(compare);
+}
+
 function buildViewModels(slice, terms, parents, nodeById) {
   const parentOf = (id) => parents.get(id);
   const models = [];
@@ -539,6 +558,7 @@ export function createSearchSession({
       total: 0,
       exactTotal: 0,
       formTotal: 0,
+      closest: false,
       weak: false,
       groups: [],
       corrected: {},
@@ -952,10 +972,44 @@ export function createSearchSession({
           effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
         }
 
-        const activeResults = [...ranked.results, ...formOnly];
-        const exactRaw = ranked.results.length;
-        const bestPoints = activeResults.reduce((best, item) => (item.points > best ? item.points : best), 0);
-        const isWeak = terms.length >= 3 && (activeResults.length === 0 || bestPoints < WEAK_POINTS);
+        let activeResults = [...ranked.results, ...formOnly];
+        let exactRaw = ranked.results.length;
+        let isClosest = false;
+        let isWeak = false;
+
+        if (activeResults.length === 0) {
+          if (terms.length >= 3 && effectiveMissing.length <= 1) {
+            const dropIndexes = effectiveMissing.length === 1
+              ? [effectiveMissing[0]]
+              : terms.map((_, idx) => idx);
+
+            const runs = [];
+            for (const dropIdx of dropIndexes) {
+              const keep = (_, idx) => idx !== dropIdx;
+              const subRanked = rank({
+                ...rankArgs,
+                includeHits: includeHits.filter(keep),
+                includeQuality: includeQuality.filter(keep),
+              });
+              runs.push({
+                dropIndex: dropIdx,
+                without: needles[dropIdx],
+                terms: needles.filter(keep),
+                results: subRanked.results,
+              });
+            }
+
+            const merged = mergeNearMissRuns(runs, order);
+            if (merged.length > 0) {
+              activeResults = merged;
+              exactRaw = merged.length;
+              isClosest = true;
+            }
+          }
+        } else if (terms.length >= 3) {
+          const bestPoints = activeResults.reduce((best, item) => (item.points > best ? item.points : best), 0);
+          isWeak = bestPoints < WEAK_POINTS;
+        }
 
         const activeRawTotal = activeResults.length;
         const formRaw = activeRawTotal - exactRaw;
@@ -1175,6 +1229,7 @@ export function createSearchSession({
           total: resolvedTotal,
           exactTotal: resolved.exactTotal,
           formTotal: resolved.formTotal,
+          closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
           groups,
           corrected: {},

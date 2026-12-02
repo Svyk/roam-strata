@@ -555,7 +555,7 @@ var MIN_TOOL_LIMIT = 1;
 var MAX_TOOL_LIMIT = 25;
 var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
 var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
-var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Weak 3+ word searches return groups (each without one word). 1-edit word typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.`;
+var GUIDE = `Roam's search matches one block at a time. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Use strata_search when concepts span parents, children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a branch, in:[[Page]] to scope to a branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 start, 1 inside). Zero total returns closest (merged near misses for 3+ words); weak 3+ word matches (<50 pts) return groups (each without one word). 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.`;
 var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit", "autocorrect"]);
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
@@ -682,7 +682,8 @@ function createSearchTool(runtime) {
           const suggested = await session.suggest(response.query, { standalone: true });
           if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
         }
-        const total = response.total;
+        const isClosest = Boolean(response.closest);
+        const total = isClosest ? 0 : response.total;
         const payload = {
           ok: true,
           query: {
@@ -692,20 +693,22 @@ function createSearchTool(runtime) {
           },
           levels,
           total,
-          form_total: response.formTotal ?? 0,
+          form_total: isClosest ? 0 : response.formTotal ?? 0,
           missing: [...response.missingTerms || []],
           scopes: [...response.scopes || []],
           hidden: [...response.hidden || []],
           corrected: { ...response.corrected || {} },
           suggestions,
-          results: response.results.map(formatResult)
+          results: isClosest ? [] : response.results.map(formatResult)
         };
         if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
         if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
         if (response.missingScopes?.length > 0) {
           payload.missing_scopes = [...response.missingScopes];
         }
-        if (response.weak) {
+        if (total === 0) {
+          payload.closest = isClosest ? response.results.map((item) => ({ ...formatResult(item), without: item.without })) : [];
+        } else if (response.weak) {
           payload.groups = (response.groups || []).map((group) => ({
             without: group.without,
             results: group.results.map(formatResult)
@@ -2408,6 +2411,24 @@ function collectIdsForSlice(slice, parents) {
   }
   return [...ids];
 }
+function mergeNearMissRuns(runs, order = DEFAULT_ORDER) {
+  const compare = createComparator(order);
+  const mergedById = /* @__PURE__ */ new Map();
+  for (const { dropIndex, without, terms, results } of runs) {
+    for (const item of results) {
+      const prev = mergedById.get(item.id);
+      if (!prev) {
+        mergedById.set(item.id, { ...item, without, dropIndex, terms });
+        continue;
+      }
+      const diff = compare(item, prev);
+      if (diff < 0 || diff === 0 && dropIndex < prev.dropIndex) {
+        mergedById.set(item.id, { ...item, without, dropIndex, terms });
+      }
+    }
+  }
+  return [...mergedById.values()].sort(compare);
+}
 function buildViewModels(slice, terms, parents, nodeById) {
   const parentOf = (id) => parents.get(id);
   const models = [];
@@ -2833,6 +2854,7 @@ function createSearchSession({
       total: 0,
       exactTotal: 0,
       formTotal: 0,
+      closest: false,
       weak: false,
       groups: [],
       corrected: {},
@@ -3188,10 +3210,39 @@ function createSearchSession({
           formOnly = formRanked.results.filter((item) => !exactIds.has(item.id)).map((item) => ({ ...item, wordForm: true, terms: formNeedles }));
           effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
         }
-        const activeResults = [...ranked.results, ...formOnly];
-        const exactRaw = ranked.results.length;
-        const bestPoints = activeResults.reduce((best, item) => item.points > best ? item.points : best, 0);
-        const isWeak = terms.length >= 3 && (activeResults.length === 0 || bestPoints < WEAK_POINTS);
+        let activeResults = [...ranked.results, ...formOnly];
+        let exactRaw = ranked.results.length;
+        let isClosest = false;
+        let isWeak = false;
+        if (activeResults.length === 0) {
+          if (terms.length >= 3 && effectiveMissing.length <= 1) {
+            const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
+            const runs = [];
+            for (const dropIdx of dropIndexes) {
+              const keep = (_, idx) => idx !== dropIdx;
+              const subRanked = rank({
+                ...rankArgs,
+                includeHits: includeHits.filter(keep),
+                includeQuality: includeQuality.filter(keep)
+              });
+              runs.push({
+                dropIndex: dropIdx,
+                without: needles[dropIdx],
+                terms: needles.filter(keep),
+                results: subRanked.results
+              });
+            }
+            const merged = mergeNearMissRuns(runs, order);
+            if (merged.length > 0) {
+              activeResults = merged;
+              exactRaw = merged.length;
+              isClosest = true;
+            }
+          }
+        } else if (terms.length >= 3) {
+          const bestPoints = activeResults.reduce((best, item) => item.points > best ? item.points : best, 0);
+          isWeak = bestPoints < WEAK_POINTS;
+        }
         const activeRawTotal = activeResults.length;
         const formRaw = activeRawTotal - exactRaw;
         let cursor = 0;
@@ -3384,6 +3435,7 @@ function createSearchSession({
           total: resolvedTotal,
           exactTotal: resolved.exactTotal,
           formTotal: resolved.formTotal,
+          closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
           groups,
           corrected: {},
@@ -4434,6 +4486,7 @@ function createSearchWindow({
       ignored,
       total,
       formTotal,
+      closest,
       groupCount,
       suggestions,
       autoApplied: applied
@@ -4474,9 +4527,9 @@ function createSearchWindow({
     }
     const prefix = hasLead ? " · " : "";
     const exactTotal = total - formTotal;
-    let countText = `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
-    if (formTotal > 0) countText += ` · ${formTotal} by word form`;
-    if (groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
+    let countText = closest ? `${prefix}0 results · ${total} close` : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
+    if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (!closest && groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
     if (suggestions.length > 0) {
       const missing = suggestions.map((item) => item.kind === "ref" ? `[[${item.term}]]` : `"${item.term}"`);
@@ -4518,6 +4571,7 @@ function createSearchWindow({
     ignored,
     total,
     formTotal = 0,
+    closest = false,
     groupCount = 0,
     autoApplied: applied = null
   }) {
@@ -4531,6 +4585,7 @@ function createSearchWindow({
       ignored: [...ignored],
       total,
       formTotal,
+      closest: Boolean(closest),
       groupCount,
       autoApplied: applied,
       suggestions: []
@@ -4828,7 +4883,7 @@ function createSearchWindow({
       listEl.append(emptyEl);
     }
   }
-  function queryStatusFor(response, total, groupCount = 0) {
+  function queryStatusFor(response, total, { closest = false, groupCount = 0 } = {}) {
     const query = response.query;
     return {
       legend: (query.terms || []).map((term) => term.kind === "ref" ? term.raw : term.term),
@@ -4840,6 +4895,7 @@ function createSearchWindow({
       hidden: response.hidden || [],
       ignored: query.ignored || [],
       total,
+      closest,
       groupCount
     };
   }
@@ -4910,7 +4966,7 @@ function createSearchWindow({
     if (activeTerms.length === 0) {
       lastRendered = null;
       if (response.query.exclude.length > 0 || (response.query.refExclude || []).length > 0 || (response.query.scopes || []).length > 0) {
-        setQueryStatus(queryStatusFor(response, 0, 0));
+        setQueryStatus(queryStatusFor(response, 0));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
@@ -4926,20 +4982,24 @@ function createSearchWindow({
         weak: Boolean(response.weak),
         corrected: Boolean(applied)
       });
-      setQueryStatus({ ...queryStatusFor(response, 0, 0), autoApplied: applied });
+      setQueryStatus({ ...queryStatusFor(response, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
       return;
     }
+    const isClosest = Boolean(response.closest);
     logger.noteSearch({
       query: response.query,
-      total: response.total,
-      exactTotal: response.exactTotal,
-      formTotal: response.formTotal || 0,
+      total: isClosest ? 0 : response.total,
+      exactTotal: isClosest ? 0 : response.exactTotal,
+      formTotal: isClosest ? 0 : response.formTotal || 0,
       weak: Boolean(response.weak),
       corrected: Boolean(applied)
     });
     setQueryStatus({
-      ...queryStatusFor(response, response.total, responseGroups.length),
+      ...queryStatusFor(response, response.total, {
+        closest: isClosest,
+        groupCount: isClosest ? 0 : responseGroups.length
+      }),
       formTotal: response.formTotal || 0,
       autoApplied: applied
     });
@@ -4949,6 +5009,12 @@ function createSearchWindow({
     formsHeadingShown = false;
     selectedIndex = -1;
     const fragment = doc.createDocumentFragment();
+    if (isClosest) {
+      const heading = doc.createElement("div");
+      heading.className = "strata-closest-heading";
+      heading.textContent = (response.missingTerms || []).length === 1 ? `${missingReason(response)} Without it:` : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
+      fragment.append(heading);
+    }
     for (let i = 0; i < results.length; i += 1) {
       if (results[i].wordForm && !formsHeadingShown) {
         formsHeadingShown = true;
@@ -4960,7 +5026,7 @@ function createSearchWindow({
     }
     listEl.append(fragment);
     renderMoreRow();
-    if (responseGroups.length > 0) {
+    if (!isClosest && responseGroups.length > 0) {
       groupsSectionEl = createGroupsSection(response, responseGroups);
       listEl.append(groupsSectionEl);
     }

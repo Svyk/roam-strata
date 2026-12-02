@@ -10,19 +10,15 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 - Auto-apply 1-edit typo fixes: when an unquoted word of 4+ letters is effectively missing and its closest did-you-mean word is 1 edit away, the window re-runs with the fix applied (leaving the input unchanged) and shows `Showing results for <word> · search "<typed>" as typed`. Clicking that link or pressing `Shift+Tab` reverts to the as-typed search until the input changes; `Tab` writes the fix into the input. Multiple 1-edit typos are applied together; recent and pinned queries record what was typed.
 - `strata_search` and `session.search` accept `autocorrect` (default `true`) and return `corrected: { typed: word }` alongside results for the corrected query.
-- Weak-match groups: for 3+ term searches with zero exact results or a best exact result below 50 points (`WEAK_POINTS = 50`), one group per term (`Without "<word>":` with the dropped word struck through) shows up to 5 deduped results after any exact results, ordered by each group's top points (or up to 25 rows for the single missing term when exactly one term appears nowhere; no groups when 2+ appear nowhere). Groups respect scopes, exclusions, hidden branches, word forms, and the normal comparator; `loadMore` pages exact results first; pinned refreshes (`uidsOnly`) ignore groups.
+- Weak-match groups: for 3+ term searches where exact or word-form results exist (`total > 0`) and the best scores below 50 points (`WEAK_POINTS = 50`), one group per term (`Without "<word>":` with the dropped word struck through) shows up to 5 deduped results after the exact results, ordered by each group's top points. Groups respect scopes, exclusions, hidden branches, word forms, and the normal comparator; `loadMore` pages exact results first; pinned refreshes (`uidsOnly`) ignore groups. Zero-result 3+ term searches keep the v0.3.1 merged near-miss list (`closest`).
 - `-ies`/`-ied`/`-y` pattern stems: plain words ending in consonant + `ies`/`ied` with a 4-letter stem or consonant + `y` with 5+ letters produce a safe internal pattern stem (`studies`, `studied`, `study` → `stud(?:y|ie)`) supported across scanning, narrowing, match quality, row/preview highlighting, reveal flash, and the eval snapshot adapter.
 - Recall scenarios in `scripts/eval/run.mjs`: `--scenarios precise,gist,form,typo,intrusion,title [--queries 200] [--seed 3]` reports S@1, S@10, MRR and median latency per scenario with deterministic seeded generators.
 - Opt-in private search log: setting **Keep a private search log** (`search-log`, default off) appends debounced counts-and-booleans-only entries (no query text, uids, or titles; cap 2,000) to `localStorage` `strata:log:<graph>`, with `rephrased` detection within 60 s and Command Palette actions **Strata: Copy search stats** and **Strata: Clear search log**.
 
 ### Changed
 
-- `strata_search` returns `groups: [{ without, results }]` on weak 3+ term searches; the status line shows `N results · M groups`.
+- `strata_search` returns `groups: [{ without, results }]` on weak non-zero 3+ term searches (best `< 50` points) and retains `closest` on zero-result searches; the status line shows `N results · M groups` for weak matches and `0 results · N close` for zero-result near misses.
 - Distance-2 word suggestions and unresolved `[[Page]]` suggestions keep the existing offer/`Tab` behavior.
-
-### Removed
-
-- **Breaking change**: removed `closest` from `strata_search` and search responses (replaced by `groups` on weak searches).
 
 ## [0.3.1] - 2026-12-01
 

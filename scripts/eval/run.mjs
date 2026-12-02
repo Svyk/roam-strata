@@ -1130,8 +1130,11 @@ export async function supportsOrderOption() {
   return baseFirst === "b2" && qualFirst === "b1";
 }
 
-async function findTargetRank(searchResponse, targetUidOrList, { includeGroups = false } = {}) {
+async function findTargetRank(searchResponse, targetUidOrList, { includeGroups = false, includeClosest = true } = {}) {
   if (!searchResponse || searchResponse.cancelled) {
+    return null;
+  }
+  if (!includeClosest && searchResponse.closest) {
     return null;
   }
 
@@ -1203,7 +1206,7 @@ export async function evaluateScenarios(
       seed: scenarioSeed,
       maxLevels,
     });
-    const includeGroups = name === "intrusion";
+    const includeGroups = name === "intrusion" || name === "title";
     const outcomes = [];
     for (let i = 0; i < querySet.length; i += 1) {
       const item = querySet[i];
@@ -1324,7 +1327,7 @@ export async function evaluateSnapshot(
         order: variant.order,
       });
       const latencyMs = performance.now() - start;
-      const rank = await findTargetRank(response, item.targetUid);
+      const rank = await findTargetRank(response, item.targetUid, { includeClosest: false });
       outcomes.push({
         k: item.k,
         targetId: item.targetId,

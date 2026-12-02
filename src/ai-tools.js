@@ -17,7 +17,7 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Weak 3+ word searches return groups (each without one word). 1-edit word typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.";
+  "Roam's search matches one block at a time. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Use strata_search when concepts span parents, children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a branch, in:[[Page]] to scope to a branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 start, 1 inside). Zero total returns closest (merged near misses for 3+ words); weak 3+ word matches (<50 pts) return groups (each without one word). 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.";
 
 const ALLOWED_PARAMS = new Set(["query", "levels", "limit", "autocorrect"]);
 
@@ -171,7 +171,8 @@ function createSearchTool(runtime) {
           if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
         }
 
-        const total = response.total;
+        const isClosest = Boolean(response.closest);
+        const total = isClosest ? 0 : response.total;
         const payload = {
           ok: true,
           query: {
@@ -181,20 +182,24 @@ function createSearchTool(runtime) {
           },
           levels,
           total,
-          form_total: response.formTotal ?? 0,
+          form_total: isClosest ? 0 : (response.formTotal ?? 0),
           missing: [...(response.missingTerms || [])],
           scopes: [...(response.scopes || [])],
           hidden: [...(response.hidden || [])],
           corrected: { ...(response.corrected || {}) },
           suggestions,
-          results: response.results.map(formatResult),
+          results: isClosest ? [] : response.results.map(formatResult),
         };
         if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
         if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
         if (response.missingScopes?.length > 0) {
           payload.missing_scopes = [...response.missingScopes];
         }
-        if (response.weak) {
+        if (total === 0) {
+          payload.closest = isClosest
+            ? response.results.map((item) => ({ ...formatResult(item), without: item.without }))
+            : [];
+        } else if (response.weak) {
           payload.groups = (response.groups || []).map((group) => ({
             without: group.without,
             results: group.results.map(formatResult),

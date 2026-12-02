@@ -124,6 +124,7 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     ".strata-saved-query",
     ".strata-saved-meta",
     ".strata-saved-heading",
+    ".strata-closest-heading",
     ".strata-groups-heading",
     ".strata-group-heading",
     ".strata-dropped",
