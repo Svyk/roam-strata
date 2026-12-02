@@ -1,5 +1,77 @@
 /* Strata v0.4.1 | MIT | generated; edit src/ */
 
+// src/time.js
+var FULL_MONTHS = Object.freeze([
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December"
+]);
+var SHORT_MONTHS = Object.freeze([
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec"
+]);
+var MONTH_INDEX = new Map(FULL_MONTHS.map((name, i) => [name, i + 1]));
+var TIME_PREFIX_RE = /^(after|before|during|last):(.*)$/i;
+var ISO_DATE_RE = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/;
+var RELATIVE_RE = /^(\d+)([dwm])$/i;
+var MAX_RELATIVE = Object.freeze({ d: 36500, w: 5200, m: 1200 });
+function isLeapYear(year) {
+  return year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+}
+function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+function parseTimeToken(raw) {
+  if (typeof raw !== "string") return null;
+  const match = TIME_PREFIX_RE.exec(raw);
+  if (!match) return null;
+  const kind = match[1].toLowerCase();
+  const value = match[2];
+  if (kind === "last") {
+    const rel = RELATIVE_RE.exec(value);
+    if (!rel) return { valid: false, kind, raw };
+    const amount = Number.parseInt(rel[1], 10);
+    const unit = rel[2].toLowerCase();
+    if (!Number.isFinite(amount) || amount < 1 || amount > MAX_RELATIVE[unit]) {
+      return { valid: false, kind, raw };
+    }
+    return { valid: true, kind, amount, unit, raw };
+  }
+  const dateMatch = ISO_DATE_RE.exec(value);
+  if (!dateMatch) return { valid: false, kind, raw };
+  const year = Number.parseInt(dateMatch[1], 10);
+  if (year < 1) return { valid: false, kind, raw };
+  const hasMonth = dateMatch[2] !== void 0;
+  const hasDay = dateMatch[3] !== void 0;
+  const month = hasMonth ? Number.parseInt(dateMatch[2], 10) : 1;
+  const day = hasDay ? Number.parseInt(dateMatch[3], 10) : 1;
+  if (month < 1 || month > 12) return { valid: false, kind, raw };
+  if (day < 1 || day > daysInMonth(year, month)) return { valid: false, kind, raw };
+  const precision = hasDay ? "day" : hasMonth ? "month" : "year";
+  return { valid: true, kind, precision, year, month, day, raw };
+}
+
 // src/query.js
 var MAX_INCLUDE_TERMS = 8;
 var MAX_EXCLUDE_TERMS = 4;
@@ -169,6 +241,22 @@ function tokenize(text) {
       raw = text.slice(wordStart, i);
     }
     if (raw.trim().length === 0) continue;
+    if (!excluded && !quoted) {
+      const timeFilter = parseTimeToken(raw);
+      if (timeFilter) {
+        tokens.push({
+          kind: "time",
+          timeFilter,
+          term: raw.toLowerCase(),
+          raw: text.slice(start, i),
+          excluded: false,
+          quoted: false,
+          start,
+          end: i
+        });
+        continue;
+      }
+    }
     tokens.push({
       kind: "word",
       term: raw.toLowerCase(),
@@ -209,6 +297,7 @@ function emptyQuery() {
     refInclude: [],
     refExclude: [],
     scopes: [],
+    timeFilters: [],
     stems: [],
     terms: [],
     spans: [],
@@ -280,6 +369,19 @@ function parseQuery(text) {
   for (const extra of rawScopes.slice(MAX_SCOPES)) {
     addIgnored(extra.raw);
   }
+  const timeFilters = [];
+  const seenTime = /* @__PURE__ */ new Set();
+  for (const token of tokens) {
+    if (token.kind !== "time") continue;
+    if (!token.timeFilter.valid) {
+      addIgnored(token.raw);
+      continue;
+    }
+    if (!seenTime.has(token.term)) {
+      seenTime.add(token.term);
+      timeFilters.push(token.timeFilter);
+    }
+  }
   const terms = keptInclude.map((item) => item.kind === "word" ? item.quoted ? { kind: "word", term: item.term, quoted: true } : { kind: "word", term: item.term, quoted: false, stem: stemTerm(item.term) } : { kind: "ref", term: item.title, title: item.title, raw: item.raw });
   const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
   const kept = /* @__PURE__ */ new Map();
@@ -293,6 +395,18 @@ function parseQuery(text) {
     kept.set(keyOf("scope", false, item.title.toLowerCase()), -1);
   }
   const spans = tokens.map((token) => {
+    if (token.kind === "time") {
+      return {
+        start: token.start,
+        end: token.end,
+        kind: "time",
+        excluded: false,
+        quoted: false,
+        term: token.raw,
+        index: -1,
+        ignored: !token.timeFilter.valid
+      };
+    }
     const key = keyOf(token.kind, token.excluded, token.term);
     const index = kept.get(key);
     return {
@@ -313,6 +427,7 @@ function parseQuery(text) {
     refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
     refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
     scopes: keptScopes.map((item) => item.title),
+    timeFilters,
     terms,
     spans,
     ignored
