@@ -3,7 +3,13 @@ import test from "node:test";
 
 import { isPatternTerm, makePatternStem } from "../src/query.js";
 import { createRoamDataAdapter, escapeTermPattern } from "../src/roam-data.js";
-import { createSearchSession, matchQuality, mergeNearMissRuns, WEAK_POINTS } from "../src/search.js";
+import {
+  createSearchSession,
+  DEFAULT_WORD_COUNTS_TTL_MS,
+  matchQuality,
+  mergeNearMissRuns,
+  WEAK_POINTS,
+} from "../src/search.js";
 
 function createFakeOutline(initialNodes, initialRefs = []) {
   const nodes = new Map();
@@ -1486,18 +1492,134 @@ test("v0.3 suggest: the word map is built once per window, cancel drops the part
   assert.equal(outline.stats.wordFetchCalls, fetchesAfterFirst + 1, "clearAllCaches drops the word map");
 });
 
-test("v0.3 suggest: a standalone call clears the word map when no window is open", async () => {
+function makeFakeClock(start = 10_000) {
+  let clock = start;
+  let nextId = 1;
+  const timers = new Map();
+  let setCount = 0;
+  let clearCount = 0;
+  return {
+    now: () => clock,
+    setTimer(fn, ms) {
+      const id = nextId++;
+      setCount += 1;
+      timers.set(id, { fn, due: clock + ms, ms });
+      return id;
+    },
+    clearTimer(id) {
+      if (timers.delete(id)) clearCount += 1;
+    },
+    advance(ms) {
+      const target = clock + ms;
+      for (;;) {
+        let earliestId = null;
+        let earliest = null;
+        for (const [id, entry] of timers) {
+          if (entry.due <= target && (!earliest || entry.due < earliest.due)) {
+            earliestId = id;
+            earliest = entry;
+          }
+        }
+        if (!earliest) break;
+        clock = earliest.due;
+        timers.delete(earliestId);
+        earliest.fn();
+      }
+      clock = target;
+    },
+    get liveCount() {
+      return timers.size;
+    },
+    get setCount() {
+      return setCount;
+    },
+    get clearCount() {
+      return clearCount;
+    },
+    nextDue() {
+      let min = null;
+      for (const entry of timers.values()) {
+        if (min === null || entry.due < min) min = entry.due;
+      }
+      return min;
+    },
+  };
+}
+
+test("v0.4.1 suggest: standalone word map lives for 60 s after last use, resets on use, clears on clearAllCaches, and keeps window lifetime", async () => {
   const outline = createFakeOutline([
     { id: 1, uid: "pg1", text: "Drugs", isPage: true },
     { id: 2, uid: "b2", text: "ezetimibe lowers cholesterol", parentId: 1 },
   ]);
-  const session = newSession(outline, { isWindowOpen: () => false });
-  for (let i = 0; i < 2; i += 1) {
-    const res = await session.search("ezetimbe", { standalone: true, autocorrect: false });
-    const hint = await session.suggest(res.query, { standalone: true });
-    assert.deepEqual(hint.suggestions, { ezetimbe: "ezetimibe" });
-  }
-  assert.equal(outline.stats.wordFetchCalls, 2);
+  const fake = makeFakeClock(0);
+  let windowOpen = false;
+  const session = newSession(outline, {
+    isWindowOpen: () => windowOpen,
+    now: fake.now,
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+
+  // First standalone typo call builds the word map and schedules one 60 s timer
+  const first = await session.search("ezetimbe", { standalone: true });
+  assert.deepEqual(first.corrected, { ezetimbe: "ezetimibe" });
+  assert.equal(outline.stats.wordFetchCalls, 1);
+  assert.equal(fake.liveCount, 1);
+  assert.equal(fake.nextDue(), DEFAULT_WORD_COUNTS_TTL_MS);
+
+  // 10 s later: second standalone typo call reuses the map and resets the single timer
+  fake.advance(10_000);
+  const second = await session.search("cholestrol", { standalone: true });
+  assert.deepEqual(second.corrected, { cholestrol: "cholesterol" });
+  assert.equal(outline.stats.wordFetchCalls, 1, "two standalone typo calls 10 s apart build once");
+  assert.equal(fake.liveCount, 1, "still only one live timer");
+  assert.equal(fake.nextDue(), 70_000, "timer reset to 60 s after the second use");
+
+  // Non-typo standalone call at +20 s does not clear the map or extend the timer
+  fake.advance(20_000);
+  const plain = await session.search("lowers", { standalone: true });
+  assert.equal(plain.total, 1);
+  assert.equal(fake.liveCount, 1);
+  assert.equal(fake.nextDue(), 70_000, "non-typo call leaves timer unchanged");
+
+  // 35 s later (t = 65 s, 55 s after second use, 65 s after first): still cached because timer reset
+  fake.advance(35_000);
+  const third = await session.search("ezetimbe", { standalone: true, autocorrect: false });
+  const thirdHint = await session.suggest(third.query, { standalone: true });
+  assert.deepEqual(thirdHint.suggestions, { ezetimbe: "ezetimibe" });
+  assert.equal(outline.stats.wordFetchCalls, 1, "reused across standalone suggest and reset");
+  assert.equal(fake.liveCount, 1);
+  assert.equal(fake.nextDue(), 125_000);
+
+  // 61 s later (t = 126 s): timer fired at 125 s, map dropped, next call rebuilds
+  fake.advance(61_000);
+  assert.equal(fake.liveCount, 0, "timer evicted map after 60 s");
+  const fourth = await session.search("ezetimbe", { standalone: true });
+  assert.deepEqual(fourth.corrected, { ezetimbe: "ezetimibe" });
+  assert.equal(outline.stats.wordFetchCalls, 2, "call 61 s later rebuilds");
+  assert.equal(fake.liveCount, 1);
+
+  // clearAllCaches clears the timer immediately and drops the map
+  session.clearAllCaches();
+  assert.equal(fake.liveCount, 0, "clearAllCaches clears the pending timer");
+  fake.advance(1_000);
+  await session.search("ezetimbe", { standalone: true });
+  assert.equal(outline.stats.wordFetchCalls, 3, "rebuilt after clearAllCaches");
+
+  // Window lifetime rule is unchanged: no standalone timer while window is open, lives > 60 s, close clears it
+  session.clearAllCaches();
+  windowOpen = true;
+  const winRes = await session.search("ezetimbe", { autocorrect: false });
+  assert.deepEqual((await session.suggest(winRes.query)).suggestions, { ezetimbe: "ezetimibe" });
+  assert.equal(outline.stats.wordFetchCalls, 4);
+  assert.equal(fake.liveCount, 0, "no eviction timer while window is open");
+  fake.advance(120_000);
+  assert.deepEqual((await session.suggest(winRes.query)).suggestions, { ezetimbe: "ezetimibe" });
+  assert.equal(outline.stats.wordFetchCalls, 4, "window keeps map past 60 s");
+  session.clearAllCaches();
+  const afterClose = await session.search("ezetimbe", { autocorrect: false });
+  await session.suggest(afterClose.query);
+  assert.equal(outline.stats.wordFetchCalls, 5, "window close clears the map");
 });
 
 test("v0.3 clearAllCaches drops ref scans, titles, the index with its children, count memo and uid ids, and a running word build", async () => {
@@ -2210,4 +2332,76 @@ test("v0.4 autocorrect: auto-applies 1-edit missing words (including multiple to
   const form = await session.search("statins");
   assert.deepEqual(form.corrected, {});
   assert.deepEqual(uids(form), ["b3"]);
+});
+
+test("v0.4.1 autocorrect and suggest: words with raw hits anywhere (filtered by scope, exclusion, hidden branch, code skip, or word form) get no correction or suggestion; unscoped typos still do", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Peter Attia", isPage: true },
+    { id: 2, uid: "b2", text: "podcast notes on lipids", parentId: 1 },
+    { id: 3, uid: "pg3", text: "Archive", isPage: true },
+    { id: 4, uid: "b4", text: "statin dosing history", parentId: 3 },
+    { id: 5, uid: "b5", text: "moldy ledger", parentId: 3 },
+    { id: 10, uid: "pg2", text: "Daily", isPage: true },
+    { id: 11, uid: "b11", text: "statins and stain remover", parentId: 10 },
+    { id: 12, uid: "b12", text: "ezetimibe lowers cholesterol", parentId: 10 },
+    { id: 13, uid: "b13", text: "molds in basement", parentId: 10 },
+    { id: 14, uid: "b14", text: "```js\nconst paprika = 1;\n```", parentId: 10, isCode: true },
+    { id: 15, uid: "b15", text: "papriko spice jar", parentId: 10 },
+    { id: 16, uid: "b16", text: "sleep study protocol and sturdied", parentId: 10 },
+  ]);
+  const session = newSession(outline, { isWindowOpen: () => true });
+
+  // Scoped miss: "statin" exists outside scope (and "statins"/"stain" are 1 edit away) -> no correction, no suggestion
+  const scoped = await session.search("statin in:[[Peter Attia]]");
+  assert.equal(scoped.total, 0);
+  assert.deepEqual(scoped.corrected, {});
+  assert.deepEqual(scoped.missing, [0]);
+  assert.deepEqual(scoped.missingTerms, ["statin"]);
+  assert.deepEqual(scoped.missingFiltered, [0]);
+  assert.deepEqual((await session.suggest(scoped.query)).suggestions, {});
+  assert.equal(outline.stats.wordFetchCalls, 0, "scoped miss never builds word map");
+
+  // Excluded branch miss: "moldy" exists only in Archive (and "molds" is 1 edit away) -> no correction, no suggestion
+  const excluded = await session.search("moldy -[[Archive]]");
+  assert.equal(excluded.total, 0);
+  assert.deepEqual(excluded.corrected, {});
+  assert.deepEqual(excluded.missingFiltered, [0]);
+  assert.deepEqual((await session.suggest(excluded.query)).suggestions, {});
+
+  // Hidden branch miss: "moldy" exists only in hidden Archive -> no correction, no suggestion
+  const hidden = await session.search("moldy", { hiddenBranches: ["Archive"] });
+  assert.equal(hidden.total, 0);
+  assert.deepEqual(hidden.corrected, {});
+  assert.deepEqual(hidden.missingFiltered, [0]);
+  assert.deepEqual((await session.suggest(hidden.query)).suggestions, {});
+
+  // Code-block-only miss (before code skip): "paprika" only in code block while "papriko" exists outside -> no correction, no suggestion
+  const codeOnly = await session.search("paprika", { searchCode: false });
+  assert.equal(codeOnly.total, 0);
+  assert.deepEqual(codeOnly.corrected, {});
+  assert.deepEqual(codeOnly.missingTerms, ["paprika"]);
+  assert.deepEqual((await session.suggest(codeOnly.query)).suggestions, {});
+
+  // Word-form hit outside scope: "studied" matches "study" in Daily (and "sturdied" is 1 edit away) -> no correction, no suggestion
+  const formScoped = await session.search("studied in:[[Peter Attia]]");
+  assert.equal(formScoped.total, 0);
+  assert.deepEqual(formScoped.corrected, {});
+  assert.deepEqual(formScoped.missingFiltered, [0]);
+  assert.deepEqual((await session.suggest(formScoped.query)).suggestions, {});
+  assert.equal(outline.stats.wordFetchCalls, 0, "none of the filtered misses built the word map");
+
+  // Mixed query: scoped miss ("statin") stays untouched while genuine typo ("ezetimbe") still corrects
+  const mixed = await session.search("statin ezetimbe in:[[Peter Attia]]");
+  assert.deepEqual(mixed.corrected, { ezetimbe: "ezetimibe" });
+  assert.deepEqual(mixed.missingTerms, ["statin", "ezetimibe"]);
+  assert.deepEqual(mixed.missingFiltered, [0, 1]);
+
+  // Unscoped typo: still auto-corrected (distance 1) and still suggested (distance 2)
+  const unscoped = await session.search("ezetimbe");
+  assert.deepEqual(unscoped.corrected, { ezetimbe: "ezetimibe" });
+  assert.deepEqual(uids(unscoped), ["b12"]);
+
+  const dist2 = await session.search("ezetmbe");
+  assert.deepEqual(dist2.corrected, {});
+  assert.deepEqual((await session.suggest(dist2.query)).suggestions, { ezetmbe: "ezetimibe" });
 });

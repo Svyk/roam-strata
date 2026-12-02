@@ -235,5 +235,70 @@ test("v0.4 commands: Copy search stats copies JSON summary + entries and Clear s
   }
 });
 
+test("v0.4.1 unload clears the pending standalone word-count eviction timer", async () => {
+  const previousWindow = globalThis.window;
+  const previousSetTimeout = globalThis.setTimeout;
+  const previousClearTimeout = globalThis.clearTimeout;
+  const liveLongTimers = new Set();
+  const clearedLongTimers = new Set();
+
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = previousSetTimeout(fn, ms, ...args);
+    if (ms === 60_000) liveLongTimers.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (liveLongTimers.delete(id)) clearedLongTimers.add(id);
+    return previousClearTimeout(id);
+  };
+
+  const fakeRoamApi = {
+    graph: { name: "TestGraph" },
+    data: {
+      fast: {
+        q(query, pat) {
+          if (query.includes(":block/children")) return [[2, 1]];
+          if (query.includes(":block/refs")) return [];
+          if (query.includes(":node/title ?title")) return [[1, "Drugs"]];
+          if (query.includes("(count ?p)")) return [[1]];
+          if (query.includes(":block/string ?s") && !pat) return [[2, "ezetimibe lowers cholesterol"]];
+          if (typeof pat === "string" && new RegExp(pat.replace(/^\(\?i\)/, ""), "i").test("ezetimibe lowers cholesterol")) {
+            return query.includes(":node/title") ? [] : [[2, "ezetimibe lowers cholesterol", 0]];
+          }
+          return [];
+        },
+      },
+      pull_many(_pattern, ids) {
+        return ids.map((id) => (id === 1
+          ? { ":db/id": 1, ":block/uid": "pg1", ":node/title": "Drugs" }
+          : { ":db/id": 2, ":block/uid": "b2", ":block/string": "ezetimibe lowers cholesterol", ":block/page": { ":node/title": "Drugs", ":block/uid": "pg1" } }));
+      },
+    },
+  };
+  const fakeWindow = { roamAlphaAPI: fakeRoamApi };
+  globalThis.window = fakeWindow;
+
+  try {
+    const api = fakeExtensionApi();
+    const cleanup = await extension.onload({ extensionAPI: api, extension: { version: "0.4.0" } });
+    const [tool] = fakeWindow.RoamExtensionTools["roam-strata"].tools;
+    const out = await tool.execute({ query: "ezetimbe" });
+    assert.equal(out.ok, true);
+    assert.deepEqual(out.corrected, { ezetimbe: "ezetimibe" });
+    assert.equal(liveLongTimers.size, 1, "standalone typo call scheduled one 60 s eviction timer");
+
+    await cleanup();
+    await extension.onunload();
+    assert.equal(liveLongTimers.size, 0, "unload cleared the standalone word-count timer");
+    assert.equal(clearedLongTimers.size, 1);
+  } finally {
+    for (const id of liveLongTimers) previousClearTimeout(id);
+    globalThis.setTimeout = previousSetTimeout;
+    globalThis.clearTimeout = previousClearTimeout;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
 
 
