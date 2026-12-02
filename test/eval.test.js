@@ -16,16 +16,23 @@ import {
 } from "../scripts/eval/export.mjs";
 import {
   ORDER_VARIANTS,
+  SCENARIO_NAMES,
   buildSnapshotGraph,
   cleanupSnapshot,
   computeMetrics,
   createSnapshotAdapter,
+  evaluateScenarios,
   evaluateSnapshot,
+  formatScenarioTable,
   formatTable,
   generateQueries,
+  generateScenarioQueries,
   hasProperDescendantWithAllWords,
   median,
+  mutateTypo,
+  mutateWordForm,
   outlineLca,
+  parseArgs,
   summarizeOutcomes,
   supportsOrderOption,
 } from "../scripts/eval/run.mjs";
@@ -550,3 +557,85 @@ if (orderSupported) {
     async () => {},
   );
 }
+
+test("v0.4 eval: parseArgs parses --scenarios with spec defaults (queries=200, seed=3) and rejects unknown scenarios", () => {
+  const withScenarios = parseArgs(["--snapshot", "a.json", "--scenarios", "precise,typo"]);
+  assert.deepEqual(withScenarios.scenarios, ["precise", "typo"]);
+  assert.equal(withScenarios.queries, 200);
+  assert.equal(withScenarios.seed, 3);
+
+  const overridden = parseArgs(["--snapshot=a.json", "--scenarios=gist,title", "--queries=25", "--seed=9"]);
+  assert.deepEqual(overridden.scenarios, ["gist", "title"]);
+  assert.equal(overridden.queries, 25);
+  assert.equal(overridden.seed, 9);
+
+  assert.throws(() => parseArgs(["--snapshot", "a.json", "--scenarios", "precise,bogus"]), /Unknown scenario/);
+  assert.deepEqual(SCENARIO_NAMES, ["precise", "gist", "form", "typo", "intrusion", "title"]);
+});
+
+test("v0.4 eval: all 6 scenario generators are deterministic (seeded) and satisfy their invariants on the synthetic fixture", () => {
+  const graph = buildSnapshotGraph(fixtureSnapshot);
+  const minGistDf = Math.max(1, Math.ceil(graph.nodeCount * 0.001));
+  const maxGistDf = Math.max(minGistDf, Math.floor(graph.nodeCount * 0.05));
+
+  for (const scenario of SCENARIO_NAMES) {
+    const runA = generateScenarioQueries(fixtureSnapshot, scenario, { count: 15, seed: 3, maxLevels: 4 });
+    const runB = generateScenarioQueries(fixtureSnapshot, scenario, { count: 15, seed: 3, maxLevels: 4 });
+    assert.deepEqual(runA, runB, `${scenario} must be deterministic`);
+    assert.ok(runA.length > 0, `${scenario} generated queries on the synthetic fixture`);
+
+    for (const item of runA) {
+      assert.equal(item.words.length, 3, `${scenario} produces 3-word queries`);
+      assert.ok(Array.isArray(item.acceptUids) && item.acceptUids.length >= 1, `${scenario} has acceptUids`);
+      if (scenario === "gist") {
+        for (const w of item.words) {
+          const freq = graph.df.get(w) || 0;
+          assert.ok(freq >= minGistDf && freq <= maxGistDf, `gist word "${w}" df=${freq} in [${minGistDf}, ${maxGistDf}]`);
+        }
+      } else if (scenario === "form") {
+        assert.notEqual(item.mutatedWord, item.originalWord);
+        assert.ok(item.words.includes(item.mutatedWord));
+      } else if (scenario === "typo") {
+        assert.ok(item.originalWord.length >= 5);
+        assert.notEqual(item.mutatedWord, item.originalWord);
+        assert.ok(item.words.includes(item.mutatedWord));
+      } else if (scenario === "intrusion") {
+        assert.ok(item.intrusionWord && item.words.includes(item.intrusionWord));
+        assert.notEqual(item.intrusionWord, item.replacedWord);
+      } else if (scenario === "title") {
+        assert.ok(item.titleWord && item.titleWord.length >= 4);
+        assert.ok(item.words.includes(item.titleWord));
+        assert.ok(item.acceptUids.includes(item.targetUid));
+        assert.ok(item.acceptUids.includes(item.pageUid));
+      }
+    }
+  }
+
+  // Direct helper checks for form and typo mutations
+  assert.equal(mutateWordForm("studies", () => 0.1), "study");
+  assert.equal(mutateWordForm("study", () => 0.1), "studies");
+  const typo = mutateTypo("botanical", () => 0.2);
+  assert.notEqual(typo, "botanical");
+});
+
+test("v0.4 eval: evaluateScenarios runs all 6 scenarios end-to-end and formatScenarioTable renders top 1, top 10 and MRR", async () => {
+  const report = await evaluateScenarios(fixtureSnapshot, {
+    scenarios: SCENARIO_NAMES,
+    queries: 15,
+    seed: 3,
+    maxLevels: 4,
+  });
+
+  assert.equal(report.scenarios.length, 6);
+  for (const entry of report.scenarios) {
+    assert.ok(entry.metrics.count > 0, `${entry.name} evaluated queries`);
+    assert.ok(entry.metrics.mrr >= 0 && entry.metrics.mrr <= 1);
+    assert.ok(entry.metrics.successAt1 >= 0 && entry.metrics.successAt1 <= 1);
+    assert.ok(entry.metrics.successAt10 >= entry.metrics.successAt1);
+  }
+  const table = formatScenarioTable(report);
+  for (const name of SCENARIO_NAMES) {
+    assert.ok(table.includes(name), `table includes scenario ${name}`);
+  }
+  assert.ok(table.includes("S@1") && table.includes("S@10") && table.includes("MRR"));
+});
