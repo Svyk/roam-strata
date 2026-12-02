@@ -257,6 +257,7 @@ export function createSnapshotAdapter(snapshot) {
           text: node.text,
           pageTitle: pageMeta.pageTitle,
           pageUid: pageMeta.pageUid,
+          time: node.time,
         });
       }
       return map;
@@ -1390,6 +1391,46 @@ async function findTargetRank(searchResponse, targetUidOrList, { includeGroups =
   return null;
 }
 
+function subtreeAcceptUids(snapshot, targetUid, maxDepth = 4) {
+  const byId = new Map();
+  const children = new Map();
+  let targetId = null;
+  for (let i = 0; i < snapshot.nodes.length; i += 1) {
+    const n = snapshot.nodes[i];
+    if (!n || typeof n.id !== "number") continue;
+    byId.set(n.id, n);
+    if (n.uid === targetUid) targetId = n.id;
+    if (n.parent !== null && n.parent !== undefined) {
+      let kids = children.get(n.parent);
+      if (!kids) {
+        kids = [];
+        children.set(n.parent, kids);
+      }
+      kids.push(n.id);
+    }
+  }
+  const accept = [targetUid];
+  if (targetId === null) return accept;
+  const seen = new Set([targetId]);
+  const queue = [[targetId, 0]];
+  let head = 0;
+  while (head < queue.length) {
+    const [cur, depth] = queue[head++];
+    if (depth >= maxDepth) continue;
+    const kids = children.get(cur);
+    if (!kids) continue;
+    for (let i = 0; i < kids.length; i += 1) {
+      const kid = kids[i];
+      if (seen.has(kid)) continue;
+      seen.add(kid);
+      const node = byId.get(kid);
+      if (node?.uid) accept.push(node.uid);
+      queue.push([kid, depth + 1]);
+    }
+  }
+  return accept;
+}
+
 export async function evaluateScenarios(
   snapshot,
   {
@@ -1399,6 +1440,8 @@ export async function evaluateScenarios(
     maxLevels = 4,
     limit = 50,
     tzOffsetMinutes = undefined,
+    paraphraseQueries = null,
+    paraphraseSubtreeDepth = 4,
   } = {},
 ) {
   const adapter = createSnapshotAdapter(snapshot);
@@ -1420,14 +1463,29 @@ export async function evaluateScenarios(
   const scenarioResults = [];
   for (let s = 0; s < scenarios.length; s += 1) {
     const name = scenarios[s];
-    const scenarioSeed = seed * 1009 + SCENARIO_NAMES.indexOf(name) * 37;
-    const querySet = generateScenarioQueries(snapshot, name, {
-      count: queries,
-      seed: scenarioSeed,
-      maxLevels,
-      tzOffsetMinutes,
-    });
-    const includeGroups = name === "intrusion" || name === "title";
+    let querySet;
+    if (name === "paraphrase") {
+      if (!Array.isArray(paraphraseQueries)) {
+        throw new Error('Scenario "paraphrase" requires paraphraseQueries (pass --paraphrase <file>).');
+      }
+      querySet = paraphraseQueries.map((item) => ({
+        targetId: null,
+        targetUid: item.targetUid,
+        k: 0,
+        query: item.query,
+        scenario: "paraphrase",
+        acceptUids: subtreeAcceptUids(snapshot, item.targetUid, paraphraseSubtreeDepth),
+      }));
+    } else {
+      const scenarioSeed = seed * 1009 + SCENARIO_NAMES.indexOf(name) * 37;
+      querySet = generateScenarioQueries(snapshot, name, {
+        count: queries,
+        seed: scenarioSeed,
+        maxLevels,
+        tzOffsetMinutes,
+      });
+    }
+    const includeGroups = name === "intrusion" || name === "title" || name === "paraphrase";
     const outcomes = [];
     for (let i = 0; i < querySet.length; i += 1) {
       const item = querySet[i];
@@ -1665,6 +1723,7 @@ export function parseArgs(argv) {
   const opts = {
     snapshot: null,
     scenarios: null,
+    paraphrase: null,
     queries: null,
     seed: null,
     levels: 4,
@@ -1685,6 +1744,10 @@ export function parseArgs(argv) {
       opts.scenarios = (argv[++i] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith("--scenarios=")) {
       opts.scenarios = arg.slice("--scenarios=".length).split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (arg === "--paraphrase") {
+      opts.paraphrase = argv[++i] ?? null;
+    } else if (arg.startsWith("--paraphrase=")) {
+      opts.paraphrase = arg.slice("--paraphrase=".length);
     } else if (arg === "--queries") {
       opts.queries = Number(argv[++i]);
     } else if (arg.startsWith("--queries=")) {
@@ -1711,6 +1774,12 @@ export function parseArgs(argv) {
       throw new Error("Invalid --scenarios value: must name at least one scenario");
     }
     for (const name of opts.scenarios) {
+      if (name === "paraphrase") {
+        if (!opts.paraphrase) {
+          throw new Error('Scenario "paraphrase" requires --paraphrase <file>');
+        }
+        continue;
+      }
       if (!SCENARIO_NAMES.includes(name)) {
         throw new Error(`Unknown scenario: ${name}`);
       }
@@ -1758,11 +1827,18 @@ async function main() {
     const raw = await readFile(snapshotPath, "utf8");
     const snapshot = JSON.parse(raw);
     if (opts.scenarios) {
+      let paraphraseQueries = null;
+      if (opts.scenarios.includes("paraphrase")) {
+        const rawParaphrase = await readFile(resolve(opts.paraphrase), "utf8");
+        const parsed = JSON.parse(rawParaphrase);
+        paraphraseQueries = Array.isArray(parsed) ? parsed : (parsed?.queries || parsed?.items || []);
+      }
       const report = await evaluateScenarios(snapshot, {
         scenarios: opts.scenarios,
         queries: opts.queries,
         seed: opts.seed,
         maxLevels: opts.levels,
+        paraphraseQueries,
       });
       if (opts.json) {
         process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);

@@ -22,6 +22,22 @@ function installVersionFlag(win, version) {
   };
 }
 
+function installTestHook(win, runtime) {
+  if (!win) return () => {};
+  const hook = {
+    getSession: () => runtime.getSession(),
+    getSettings: () => runtime.getSettings(),
+    openWindow: () => runtime.openWindow(),
+    closeWindow: () => runtime.closeWindow(),
+  };
+  win.__STRATA_TEST__ = hook;
+  return () => {
+    if (win.__STRATA_TEST__ === hook) {
+      delete win.__STRATA_TEST__;
+    }
+  };
+}
+
 export async function onload({ extensionAPI, extension }) {
   if (!extensionAPI) throw new TypeError("Roam did not provide extensionAPI");
   if (activeLifecycle) await activeLifecycle.dispose();
@@ -39,6 +55,9 @@ export async function onload({ extensionAPI, extension }) {
     const registration = createStrataExtensionTools({ runtime, version });
     lifecycle.add(installStrataExtensionTools(win, registration));
     lifecycle.add(installVersionFlag(win, version));
+    if (extensionAPI.__test === true) {
+      lifecycle.add(installTestHook(win, runtime));
+    }
 
     console.info(`[strata] Loaded v${version}`);
   } catch (error) {

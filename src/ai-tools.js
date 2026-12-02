@@ -17,9 +17,9 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Zero total returns closest (3+ words); weak 3+ word matches (<50 pts) return groups. 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. levels 2-8; limit 1-25 (10).';
+  'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Zero total returns closest (3+ words); weak 3+ word matches (<50 pts) return groups. 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. by_meaning: true adds Roam semantic hits in meaning. levels 2-8; limit 1-25 (10).';
 
-const ALLOWED_PARAMS = new Set(["query", "levels", "limit", "autocorrect"]);
+const ALLOWED_PARAMS = new Set(["query", "levels", "limit", "autocorrect", "by_meaning"]);
 
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
@@ -82,7 +82,25 @@ function validateArgs(args) {
     autocorrect = args.autocorrect;
   }
 
-  return { ok: true, query: args.query, levels, limit, autocorrect };
+  let byMeaning = false;
+  if (args.by_meaning !== undefined) {
+    if (typeof args.by_meaning !== "boolean") {
+      return { ok: false, error: "by_meaning must be a boolean." };
+    }
+    byMeaning = args.by_meaning;
+  }
+
+  return { ok: true, query: args.query, levels, limit, autocorrect, byMeaning };
+}
+
+function formatMeaningResult(item) {
+  return {
+    uid: item.uid,
+    type: item.isPage ? "page" : "block",
+    page: clipText(item.pageTitle),
+    path: (item.path || []).map((step) => clipText(step.text)),
+    text: clipText(item.text),
+  };
 }
 
 function formatResult(item) {
@@ -137,6 +155,11 @@ function createSearchTool(runtime) {
           default: true,
           description: "Auto-apply 1-edit typo fixes for missing words (default true).",
         },
+        by_meaning: {
+          type: "boolean",
+          default: false,
+          description: "Also query Roam semantic search (costs one network call) and return filtered hits in meaning.",
+        },
       },
       required: ["query"],
       additionalProperties: false,
@@ -170,6 +193,7 @@ function createSearchTool(runtime) {
           hiddenBranches: settings.hiddenBranches ?? [],
           wordForms: settings.wordForms ?? true,
           autocorrect: checked.autocorrect,
+          byMeaning: checked.byMeaning,
           frecency: false,
           limit: checked.limit,
           standalone: true,
@@ -218,6 +242,11 @@ function createSearchTool(runtime) {
             without: group.without,
             results: group.results.map(formatResult),
           }));
+        }
+        if (checked.byMeaning) {
+          payload.meaning = Array.isArray(response.meaning)
+            ? response.meaning.map(formatMeaningResult)
+            : [];
         }
         return payload;
       } catch (error) {

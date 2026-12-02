@@ -444,3 +444,26 @@ export function applySuggestions(text, items) {
   }
   return out;
 }
+
+// Plain words and phrases for Roam semantic search: never sends scope tokens,
+// [[...]] brackets, - exclusions, or time tokens.
+export function buildSemanticQuery(parsedOrText) {
+  const parsed = typeof parsedOrText === "string" ? parseQuery(parsedOrText) : parsedOrText;
+  if (!parsed || typeof parsed !== "object") return "";
+  const parts = [];
+  if (Array.isArray(parsed.spans) && parsed.spans.length > 0) {
+    for (const span of parsed.spans) {
+      if (!span || span.excluded) continue;
+      if (span.kind !== "word" && span.kind !== "ref") continue;
+      const clean = String(span.term ?? "").replace(/\[\[|\]\]/g, "").replace(/\s+/g, " ").trim();
+      if (clean.length > 0) parts.push(clean);
+    }
+  } else if (Array.isArray(parsed.terms)) {
+    for (const term of parsed.terms) {
+      if (!term) continue;
+      const clean = String(term.term ?? "").replace(/\[\[|\]\]/g, "").replace(/\s+/g, " ").trim();
+      if (clean.length > 0) parts.push(clean);
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}

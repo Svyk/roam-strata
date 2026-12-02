@@ -21,11 +21,13 @@ function sanitizeEntry(raw) {
     total: num(raw.total),
     exactTotal: num(raw.exactTotal),
     formTotal: num(raw.formTotal),
+    meaningCount: num(raw.meaningCount),
     weak: Boolean(raw.weak),
     corrected: Boolean(raw.corrected),
     opened: Boolean(raw.opened),
     openedRank: rank,
     openedFromGroup: Boolean(raw.openedFromGroup),
+    openedFromMeaning: Boolean(raw.openedFromMeaning),
     sidebar: Boolean(raw.sidebar),
     copied: Boolean(raw.copied),
     rephrased: Boolean(raw.rephrased),
@@ -118,6 +120,7 @@ export function summarizeLog(entries) {
   let corrected = 0;
   let weak = 0;
   let openedFromGroup = 0;
+  let openedFromMeaning = 0;
   const openedRankHistogram = { "1": 0, "2-3": 0, "4-10": 0, "11+": 0 };
 
   for (let i = 0; i < list.length; i += 1) {
@@ -133,6 +136,7 @@ export function summarizeLog(entries) {
         else openedRankHistogram["11+"] += 1;
       }
       if (entry.openedFromGroup) openedFromGroup += 1;
+      if (entry.openedFromMeaning) openedFromMeaning += 1;
     }
     if (entry.rephrased) rephrased += 1;
     if (entry.corrected) corrected += 1;
@@ -149,6 +153,7 @@ export function summarizeLog(entries) {
       shareCorrected: share(corrected),
       shareWeak: share(weak),
       shareOpenedFromGroup: share(openedFromGroup),
+      shareOpenedFromMeaning: share(openedFromMeaning),
     },
     entries: list,
   };
@@ -237,11 +242,13 @@ export function createSearchLogger({
         total: Math.max(0, Number(total) || 0),
         exactTotal: Math.max(0, Number(resolvedExact) || 0),
         formTotal: Math.max(0, Number(formTotal) || 0),
+        meaningCount: 0,
         weak: Boolean(weak),
         corrected: Boolean(corrected),
         opened: false,
         openedRank: null,
         openedFromGroup: false,
+        openedFromMeaning: false,
         sidebar: false,
         copied: false,
         rephrased: false,
@@ -253,11 +260,17 @@ export function createSearchLogger({
     }, LOG_IDLE_MS);
   }
 
-  function noteOpen({ rank = null, sidebar = false, fromGroup = false } = {}) {
+  function noteMeaning(count = 0) {
+    if (!isEnabled() || !pending) return;
+    pending.entry.meaningCount = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
+  }
+
+  function noteOpen({ rank = null, sidebar = false, fromGroup = false, fromMeaning = false } = {}) {
     if (!isEnabled() || !pending) return;
     pending.entry.opened = true;
     pending.entry.openedRank = typeof rank === "number" && rank >= 1 ? Math.trunc(rank) : null;
     pending.entry.openedFromGroup = Boolean(fromGroup);
+    pending.entry.openedFromMeaning = Boolean(fromMeaning);
     pending.entry.sidebar = Boolean(sidebar);
     flush();
   }
@@ -274,5 +287,5 @@ export function createSearchLogger({
     lastUnopened = null;
   }
 
-  return { noteSearch, noteOpen, noteCopy, flush, reset };
+  return { noteSearch, noteMeaning, noteOpen, noteCopy, flush, reset };
 }

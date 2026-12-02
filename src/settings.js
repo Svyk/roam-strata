@@ -8,6 +8,7 @@ export const SETTING_IDS = Object.freeze({
   wordForms: "word-forms",
   searchLog: "search-log",
   followPageLinks: "follow-page-links",
+  searchByMeaning: "search-by-meaning",
 });
 
 export const SETTING_DEFAULTS = Object.freeze({
@@ -20,6 +21,7 @@ export const SETTING_DEFAULTS = Object.freeze({
   wordForms: true,
   searchLog: false,
   followPageLinks: true,
+  searchByMeaning: true,
 });
 
 export const LEVEL_MIN = 2;
@@ -90,6 +92,7 @@ export function readSettings(extensionAPI) {
   const rawWordForms = get(SETTING_IDS.wordForms);
   const rawSearchLog = get(SETTING_IDS.searchLog);
   const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
+  const rawSearchByMeaning = get(SETTING_IDS.searchByMeaning);
 
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
@@ -101,6 +104,7 @@ export function readSettings(extensionAPI) {
     wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
     searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
     followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks),
+    searchByMeaning: rawSearchByMeaning == null ? SETTING_DEFAULTS.searchByMeaning : Boolean(rawSearchByMeaning),
   };
 }
 
@@ -133,6 +137,9 @@ export async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.followPageLinks) == null) {
     await extensionAPI.settings.set(SETTING_IDS.followPageLinks, SETTING_DEFAULTS.followPageLinks);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchByMeaning) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchByMeaning, SETTING_DEFAULTS.searchByMeaning);
   }
 }
 
@@ -210,6 +217,14 @@ export function createSettingsPanel() {
         id: SETTING_IDS.followPageLinks,
         name: "Follow page links",
         description: "Also find words across non-daily pages linked with [[Page]] (up to 50 links), after exact and word-form results.",
+        action: {
+          type: "switch",
+        },
+      },
+      {
+        id: SETTING_IDS.searchByMeaning,
+        name: "Search by meaning",
+        description: "After typing settles, show Roam semantic search hits in a By meaning section (at the top on weak or empty searches, otherwise below the first 10 results).",
         action: {
           type: "switch",
         },

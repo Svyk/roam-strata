@@ -116,7 +116,15 @@ function makeRuntime(
           text: n.text,
           pageTitle: page ? page.text : "",
           pageUid: page ? page.uid : "",
+          time: n.time ?? 0,
         });
+      }
+      return map;
+    },
+    async uidsToIds(uids) {
+      const map = new Map();
+      for (const n of nodes.values()) {
+        if (uids.includes(n.uid)) map.set(n.uid, n.id);
       }
       return map;
     },
@@ -182,6 +190,11 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
         type: "boolean",
         default: true,
         description: tool.parameters.properties.autocorrect.description,
+      },
+      by_meaning: {
+        type: "boolean",
+        default: false,
+        description: tool.parameters.properties.by_meaning.description,
       },
     },
     required: ["query"],
@@ -770,4 +783,158 @@ test("v0.5 strata_search reports via_page_link, link_total, window, honors follo
   assert.equal(offRes.total, 1);
   assert.equal(offRes.link_total, 0);
   assert.deepEqual(offRes.results.map((r) => r.uid), ["b21"]);
+});
+
+test("v0.6 strata_search: by_meaning defaults false, validates boolean, returns filtered meaning [{uid,type,page,path,text}], and handles unavailable", async () => {
+  const longText = `semantic ${"x".repeat(350)}`;
+  const nodes = [
+    { id: 1, uid: "pg-health", text: "Health", isPage: true },
+    { id: 2, uid: "b-sec", text: "Sleep section", parentId: 1 },
+    { id: 3, uid: "b-exact", text: "insomnia protocol", parentId: 2 },
+    { id: 4, uid: "b-sem-1", text: longText, parentId: 2 },
+    { id: 5, uid: "pg-sem", text: "Circadian Rhythm", isPage: true },
+    { id: 6, uid: "pg-hidden", text: "Private", isPage: true },
+    { id: 7, uid: "b-hidden", text: "secret bedtime", parentId: 6 },
+  ];
+
+  const semCalls = [];
+  let semEnabled = true;
+  const baseRuntime = makeRuntime(nodes, {
+    levels: 4,
+    searchCode: false,
+    followRefs: true,
+    followPageLinks: true,
+    hiddenBranches: ["Private"],
+  });
+
+  // Build a session with fake semanticSearch on the adapter
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const parentMap = new Map(nodes.filter((n) => n.parentId !== undefined).map((n) => [n.id, n.parentId]));
+  const pageOf = (id) => {
+    let cur = id;
+    while (parentMap.has(cur)) cur = parentMap.get(cur);
+    return nodeMap.get(cur);
+  };
+  const session = createSearchSession({
+    yieldTurn: () => Promise.resolve(),
+    adapter: {
+      async buildIndex() {
+        return { parents: new Map(parentMap), referrers: new Map(), pageReferrers: new Map(), codeBlocks: new Set() };
+      },
+      async scanTerm(term) {
+        const needle = String(term).toLowerCase();
+        const out = { blocks: [], blockTexts: [], blockTimes: [], pages: [], pageTexts: [], pageTimes: [] };
+        for (const n of nodes) {
+          if (n.text.toLowerCase().includes(needle)) {
+            const side = n.isPage ? "page" : "block";
+            out[`${side}s`].push(n.id);
+            out[`${side}Texts`].push(n.text);
+            out[`${side}Times`].push(0);
+          }
+        }
+        return out;
+      },
+      async scanRefs(pageId) {
+        return { blocks: [], blockTimes: [], pages: [pageId], pageTimes: [0] };
+      },
+      async pageTitles() {
+        const exact = new Map();
+        const lower = new Map();
+        for (const n of nodes) {
+          if (!n.isPage) continue;
+          exact.set(n.text, n.id);
+          lower.set(n.text.toLowerCase(), n.id);
+        }
+        return { exact, lower };
+      },
+      async pageCount() {
+        return nodes.filter((n) => n.isPage).length;
+      },
+      async allBlockStrings() {
+        return nodes.filter((n) => !n.isPage).map((n) => n.text);
+      },
+      async uidsToIds(uids) {
+        const map = new Map();
+        for (const n of nodes) if (uids.includes(n.uid)) map.set(n.uid, n.id);
+        return map;
+      },
+      async pullNodes(ids) {
+        const map = new Map();
+        for (const id of ids) {
+          const n = nodeMap.get(id);
+          if (!n) continue;
+          const pg = pageOf(id);
+          map.set(id, {
+            id: n.id,
+            uid: n.uid,
+            isPage: Boolean(n.isPage),
+            text: n.text,
+            pageTitle: pg ? pg.text : "",
+            pageUid: pg ? pg.uid : "",
+            time: 0,
+          });
+        }
+        return map;
+      },
+      semanticSearchEnabled: () => semEnabled,
+      async semanticSearch(searchStr, opts) {
+        semCalls.push({ searchStr, opts });
+        return {
+          available: true,
+          hits: [
+            { type: "block", uid: "b-exact", topUids: ["b-exact"] }, // already in results -> skipped
+            { type: "chunk", uid: "b-sem-1", topUids: ["b-sem-1", "b-sec"] }, // first uid only
+            { type: "page", uid: "pg-sem", topUids: ["pg-sem"] },
+            { type: "block", uid: "b-hidden", topUids: ["b-hidden"] }, // hidden branch -> dropped
+          ],
+        };
+      },
+    },
+  });
+
+  const reg = createStrataExtensionTools({
+    runtime: { ...baseRuntime, getSession: () => session },
+    version: "0.5.0",
+  });
+  assert.ok(reg.guide.length <= MAX_GUIDE_LENGTH, `guide too long: ${reg.guide.length}`);
+  assert.ok(reg.guide.includes("by_meaning"), "guide should mention by_meaning");
+  const [tool] = reg.tools;
+
+  // Rejects non-boolean by_meaning
+  const bad = await tool.execute({ query: "insomnia", by_meaning: "yes" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /by_meaning/);
+
+  // Default (by_meaning omitted/false): zero semantic calls, no meaning key
+  const def = await tool.execute({ query: "insomnia" });
+  assert.equal(def.ok, true);
+  assert.equal("meaning" in def, false);
+  assert.equal(semCalls.length, 0);
+
+  // by_meaning: true returns exact meaning shape, clipped text, deduped against results, filtered by hidden branches
+  const withMeaning = await tool.execute({ query: "insomnia", by_meaning: true });
+  assert.equal(withMeaning.ok, true);
+  assert.equal(semCalls.length, 1);
+  assert.deepEqual(semCalls[0], { searchStr: "insomnia", opts: { k: 25 } });
+  assert.equal(withMeaning.meaning.length, 2);
+  assert.deepEqual(Object.keys(withMeaning.meaning[0]).sort(), ["page", "path", "text", "type", "uid"]);
+  assert.equal(withMeaning.meaning[0].uid, "b-sem-1");
+  assert.equal(withMeaning.meaning[0].type, "block");
+  assert.equal(withMeaning.meaning[0].page, "Health");
+  assert.deepEqual(withMeaning.meaning[0].path, ["Health", "Sleep section"]);
+  assert.equal(withMeaning.meaning[0].text.length, MAX_TEXT_LENGTH);
+  assert.equal(withMeaning.meaning[0].text.endsWith("…"), true);
+  assert.deepEqual(withMeaning.meaning[1], {
+    uid: "pg-sem",
+    type: "page",
+    page: "Circadian Rhythm",
+    path: [],
+    text: "Circadian Rhythm",
+  });
+
+  // Unavailable semantic search returns meaning: [] gracefully
+  semEnabled = false;
+  const unavailable = await tool.execute({ query: "insomnia", by_meaning: true });
+  assert.equal(unavailable.ok, true);
+  assert.deepEqual(unavailable.meaning, []);
 });
