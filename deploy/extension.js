@@ -1,5 +1,358 @@
 /* Strata v0.3.1 | MIT | generated; edit src/ */
 
+// src/query.js
+var MAX_INCLUDE_TERMS = 8;
+var MAX_EXCLUDE_TERMS = 4;
+var MAX_SCOPES = 4;
+var STOP_WORDS = /* @__PURE__ */ new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "by",
+  "for",
+  "from",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "this",
+  "to",
+  "was",
+  "with"
+]);
+var TAG_TRAILING = ".,;:!?)";
+var PLAIN_WORD = /^[a-z]+$/;
+var VOWELS = "aeiou";
+function makePatternStem(base) {
+  const clean = String(base);
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return Object.freeze({ base: clean, pattern: `${escaped}(?:y|ie)` });
+}
+function isPatternTerm(value) {
+  return Boolean(
+    value && typeof value === "object" && typeof value.pattern === "string" && value.pattern.length > 0 && typeof value.base === "string"
+  );
+}
+function termKey(term) {
+  if (isPatternTerm(term)) return `p:${term.pattern.toLowerCase()}`;
+  if (typeof term === "string" && term.length > 0) return `s:${term.toLowerCase()}`;
+  return "";
+}
+function collapseDouble(stem) {
+  const n = stem.length;
+  if (n - 1 >= 4 && stem[n - 1] === stem[n - 2] && !VOWELS.includes(stem[n - 1])) {
+    return stem.slice(0, -1);
+  }
+  return stem;
+}
+function stemTerm(word) {
+  if (typeof word !== "string" || !PLAIN_WORD.test(word)) return word;
+  let stem = word;
+  if (word.endsWith("ies")) {
+    const baseLen = word.length - 3;
+    if (baseLen >= 5) {
+      stem = word.slice(0, -3);
+    } else if (baseLen === 4 && !VOWELS.includes(word[3])) {
+      return makePatternStem(word.slice(0, 4));
+    }
+  } else if (word.endsWith("ied") && word.length === 7 && !VOWELS.includes(word[3])) {
+    return makePatternStem(word.slice(0, 4));
+  } else if (word.endsWith("ing")) {
+    if (word.length - 3 >= 4) stem = collapseDouble(word.slice(0, -3));
+  } else if (word.endsWith("ed")) {
+    if (word.length - 2 >= 4) stem = collapseDouble(word.slice(0, -2));
+  } else if (/(ch|sh|ss|x|z)es$/.test(word)) {
+    if (word.length - 2 >= 4) stem = word.slice(0, -2);
+  } else if (/[^sui]s$/.test(word)) {
+    if (word.length - 1 >= 4) stem = word.slice(0, -1);
+  } else if (word.endsWith("ly")) {
+    if (word.length - 2 >= 5) stem = word.slice(0, -2);
+  } else if (word.endsWith("y") && word.length >= 5 && !VOWELS.includes(word[word.length - 2])) {
+    return makePatternStem(word.slice(0, -1));
+  }
+  return STOP_WORDS.has(stem) ? word : stem;
+}
+function isSpace(ch) {
+  return /\s/.test(ch);
+}
+function findClosingBrackets(text, open) {
+  let depth = 1;
+  let i = open + 2;
+  while (i < text.length) {
+    if (text.startsWith("[[", i)) {
+      depth += 1;
+      i += 2;
+    } else if (text.startsWith("]]", i)) {
+      depth -= 1;
+      i += 2;
+      if (depth === 0) return i;
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+function readRef(text, at) {
+  const length = text.length;
+  if (text.startsWith("#[[", at)) {
+    const close = findClosingBrackets(text, at + 1);
+    if (close < 0) return null;
+    const title = text.slice(at + 3, close - 2);
+    return title.trim().length === 0 ? null : { title, end: close };
+  }
+  if (text.startsWith("[[", at)) {
+    const close = findClosingBrackets(text, at);
+    if (close < 0) return null;
+    const title = text.slice(at + 2, close - 2);
+    return title.trim().length === 0 ? null : { title, end: close };
+  }
+  if (text[at] === "#" && at + 1 < length && !isSpace(text[at + 1])) {
+    let end = at + 1;
+    while (end < length && !isSpace(text[end])) end += 1;
+    let tagEnd = end;
+    while (tagEnd > at + 1 && TAG_TRAILING.includes(text[tagEnd - 1])) tagEnd -= 1;
+    const title = text.slice(at + 1, tagEnd);
+    return title.length === 0 ? null : { title, end };
+  }
+  return null;
+}
+function tokenize(text) {
+  const tokens = [];
+  const length = text.length;
+  let i = 0;
+  while (i < length) {
+    while (i < length && isSpace(text[i])) i += 1;
+    if (i >= length) break;
+    const start = i;
+    let excluded = false;
+    if (text[i] === "-" && i + 1 < length && !isSpace(text[i + 1])) {
+      excluded = true;
+      i += 1;
+    }
+    const isScope = !excluded && text.slice(i, i + 3).toLowerCase() === "in:";
+    const refAt = isScope ? i + 3 : i;
+    const ref = readRef(text, refAt);
+    if (ref) {
+      tokens.push({
+        kind: isScope ? "scope" : "ref",
+        title: ref.title,
+        term: ref.title.toLowerCase(),
+        raw: text.slice(start, ref.end),
+        excluded,
+        quoted: false,
+        start,
+        end: ref.end
+      });
+      i = ref.end;
+      continue;
+    }
+    let quoted = false;
+    let raw = "";
+    if (text[i] === '"') {
+      quoted = true;
+      i += 1;
+      const phraseStart = i;
+      while (i < length && text[i] !== '"') i += 1;
+      raw = text.slice(phraseStart, i);
+      if (i < length && text[i] === '"') i += 1;
+    } else {
+      const wordStart = i;
+      while (i < length && !isSpace(text[i])) i += 1;
+      raw = text.slice(wordStart, i);
+    }
+    if (raw.trim().length === 0) continue;
+    tokens.push({
+      kind: "word",
+      term: raw.toLowerCase(),
+      raw: text.slice(start, i),
+      excluded,
+      quoted,
+      start,
+      end: i
+    });
+  }
+  return tokens;
+}
+function dedupeWords(tokens) {
+  const map = /* @__PURE__ */ new Map();
+  for (const token of tokens) {
+    const existing = map.get(token.term);
+    if (existing) {
+      if (token.quoted) existing.quoted = true;
+    } else {
+      map.set(token.term, { term: token.term, quoted: token.quoted, start: token.start, raw: token.raw });
+    }
+  }
+  return [...map.values()];
+}
+function dedupeRefs(tokens) {
+  const map = /* @__PURE__ */ new Map();
+  for (const token of tokens) {
+    if (!map.has(token.term)) {
+      map.set(token.term, { title: token.title, term: token.term, start: token.start, raw: token.raw });
+    }
+  }
+  return [...map.values()];
+}
+function emptyQuery() {
+  return {
+    include: [],
+    exclude: [],
+    refInclude: [],
+    refExclude: [],
+    scopes: [],
+    stems: [],
+    terms: [],
+    spans: [],
+    ignored: []
+  };
+}
+function parseQuery(text) {
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return emptyQuery();
+  }
+  const tokens = tokenize(text);
+  const rawInclude = dedupeWords(tokens.filter((t) => t.kind === "word" && !t.excluded));
+  const rawExclude = dedupeWords(tokens.filter((t) => t.kind === "word" && t.excluded));
+  const rawRefInclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && !t.excluded));
+  const rawRefExclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && t.excluded));
+  const rawScopes = dedupeRefs(tokens.filter((t) => t.kind === "scope"));
+  const ignored = [];
+  const ignoredSet = /* @__PURE__ */ new Set();
+  const addIgnored = (label) => {
+    if (!ignoredSet.has(label)) {
+      ignoredSet.add(label);
+      ignored.push(label);
+    }
+  };
+  const sizedInclude = [];
+  for (const item of rawInclude) {
+    if (!item.quoted && item.term.length < 2) {
+      addIgnored(item.term);
+    } else {
+      sizedInclude.push(item);
+    }
+  }
+  const hasNonStopInclude = rawRefInclude.length > 0 || sizedInclude.some(
+    (item) => item.quoted || !STOP_WORDS.has(item.term)
+  );
+  const filteredInclude = [];
+  for (const item of sizedInclude) {
+    if (hasNonStopInclude && !item.quoted && STOP_WORDS.has(item.term)) {
+      addIgnored(item.term);
+    } else {
+      filteredInclude.push({ kind: "word", ...item });
+    }
+  }
+  const combinedInclude = [
+    ...filteredInclude,
+    ...rawRefInclude.map((item) => ({ kind: "ref", ...item }))
+  ].sort((a, b) => a.start - b.start);
+  const keptInclude = combinedInclude.slice(0, MAX_INCLUDE_TERMS);
+  for (const extra of combinedInclude.slice(MAX_INCLUDE_TERMS)) {
+    addIgnored(extra.kind === "word" ? extra.term : extra.raw);
+  }
+  const filteredExclude = [];
+  for (const item of rawExclude) {
+    if (!item.quoted && (item.term.length < 2 || STOP_WORDS.has(item.term))) {
+      addIgnored(`-${item.term}`);
+    } else {
+      filteredExclude.push({ kind: "word", ...item });
+    }
+  }
+  const combinedExclude = [
+    ...filteredExclude,
+    ...rawRefExclude.map((item) => ({ kind: "ref", ...item }))
+  ].sort((a, b) => a.start - b.start);
+  const keptExclude = combinedExclude.slice(0, MAX_EXCLUDE_TERMS);
+  for (const extra of combinedExclude.slice(MAX_EXCLUDE_TERMS)) {
+    addIgnored(extra.kind === "word" ? `-${extra.term}` : extra.raw);
+  }
+  const keptScopes = rawScopes.slice(0, MAX_SCOPES);
+  for (const extra of rawScopes.slice(MAX_SCOPES)) {
+    addIgnored(extra.raw);
+  }
+  const terms = keptInclude.map((item) => item.kind === "word" ? item.quoted ? { kind: "word", term: item.term, quoted: true } : { kind: "word", term: item.term, quoted: false, stem: stemTerm(item.term) } : { kind: "ref", term: item.title, title: item.title, raw: item.raw });
+  const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
+  const kept = /* @__PURE__ */ new Map();
+  keptInclude.forEach((item, index) => {
+    kept.set(keyOf(item.kind, false, item.kind === "word" ? item.term : item.title.toLowerCase()), index);
+  });
+  for (const item of keptExclude) {
+    kept.set(keyOf(item.kind, true, item.kind === "word" ? item.term : item.title.toLowerCase()), -1);
+  }
+  for (const item of keptScopes) {
+    kept.set(keyOf("scope", false, item.title.toLowerCase()), -1);
+  }
+  const spans = tokens.map((token) => {
+    const key = keyOf(token.kind, token.excluded, token.term);
+    const index = kept.get(key);
+    return {
+      start: token.start,
+      end: token.end,
+      kind: token.kind,
+      excluded: token.excluded,
+      quoted: token.quoted,
+      term: token.kind === "word" ? token.term : token.title,
+      index: index === void 0 ? -1 : index,
+      ignored: index === void 0
+    };
+  });
+  return {
+    include: keptInclude.filter((item) => item.kind === "word").map((item) => item.term),
+    stems: terms.filter((item) => item.kind === "word").map((item) => item.stem ?? item.term),
+    exclude: keptExclude.filter((item) => item.kind === "word").map((item) => item.term),
+    refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
+    refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
+    scopes: keptScopes.map((item) => item.title),
+    terms,
+    spans,
+    ignored
+  };
+}
+function refToken(original, title) {
+  if (original.startsWith("#[[")) return `#[[${title}]]`;
+  if (original.startsWith("#")) {
+    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
+  }
+  return `[[${title}]]`;
+}
+function applySuggestions(text, items) {
+  const words = /* @__PURE__ */ new Map();
+  const refs = /* @__PURE__ */ new Map();
+  for (const item of items || []) {
+    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
+    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
+    else words.set(item.term, item.suggestion);
+  }
+  const edits = [];
+  for (const span of parseQuery(text).spans) {
+    if (span.excluded || span.ignored) continue;
+    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
+      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
+    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
+      edits.push({
+        start: span.start,
+        end: span.end,
+        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase()))
+      });
+    }
+  }
+  let out = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
+  }
+  return out;
+}
+
 // src/settings.js
 var SETTING_IDS = Object.freeze({
   levels: "levels",
@@ -8,7 +361,8 @@ var SETTING_IDS = Object.freeze({
   followRefs: "follow-refs",
   hiddenBranches: "hidden-branches",
   reveal: "reveal",
-  wordForms: "word-forms"
+  wordForms: "word-forms",
+  searchLog: "search-log"
 });
 var SETTING_DEFAULTS = Object.freeze({
   levels: 4,
@@ -17,7 +371,8 @@ var SETTING_DEFAULTS = Object.freeze({
   followRefs: true,
   hiddenBranches: "",
   reveal: true,
-  wordForms: true
+  wordForms: true,
+  searchLog: false
 });
 var LEVEL_MIN = 2;
 var LEVEL_MAX = 8;
@@ -79,6 +434,7 @@ function readSettings(extensionAPI) {
   const rawHiddenBranches = get(SETTING_IDS.hiddenBranches);
   const rawReveal = get(SETTING_IDS.reveal);
   const rawWordForms = get(SETTING_IDS.wordForms);
+  const rawSearchLog = get(SETTING_IDS.searchLog);
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
     searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
@@ -86,7 +442,8 @@ function readSettings(extensionAPI) {
     followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs),
     hiddenBranches: parseHiddenBranches(rawHiddenBranches),
     reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
-    wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms)
+    wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
+    searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog)
   };
 }
 async function initializeSettings(extensionAPI) {
@@ -111,6 +468,9 @@ async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.wordForms) == null) {
     await extensionAPI.settings.set(SETTING_IDS.wordForms, SETTING_DEFAULTS.wordForms);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchLog) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchLog, SETTING_DEFAULTS.searchLog);
   }
 }
 function createSettingsPanel() {
@@ -174,6 +534,14 @@ function createSettingsPanel() {
         action: {
           type: "switch"
         }
+      },
+      {
+        id: SETTING_IDS.searchLog,
+        name: "Keep a private search log",
+        description: "Record anonymous search counts and open ranks in this browser only. No query text, block ids or titles are stored.",
+        action: {
+          type: "switch"
+        }
       }
     ]
   };
@@ -187,8 +555,8 @@ var MIN_TOOL_LIMIT = 1;
 var MAX_TOOL_LIMIT = 25;
 var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
 var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
-var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Zero total: closest lists near misses for 3+ words, suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10). word_form results match another form of a word and follow the exact ones; form_total counts them.`;
-var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit"]);
+var GUIDE = `Roam's search matches one block at a time. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Use strata_search when concepts span parents, children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a branch, in:[[Page]] to scope to a branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 start, 1 inside). Zero total returns closest (merged near misses for 3+ words); weak 3+ word matches (<50 pts) return groups (each without one word). 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.`;
+var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit", "autocorrect"]);
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
   if (text.length <= maxLen) return text;
@@ -226,7 +594,14 @@ function validateArgs(args) {
     }
     limit = args.limit;
   }
-  return { ok: true, query: args.query, levels, limit };
+  let autocorrect = true;
+  if (args.autocorrect !== void 0) {
+    if (typeof args.autocorrect !== "boolean") {
+      return { ok: false, error: "autocorrect must be a boolean." };
+    }
+    autocorrect = args.autocorrect;
+  }
+  return { ok: true, query: args.query, levels, limit, autocorrect };
 }
 function formatResult(item) {
   return {
@@ -241,7 +616,7 @@ function formatResult(item) {
       uid: ev.uid,
       text: clipText(ev.text),
       levels_down: ev.mark,
-      terms: [...ev.terms],
+      terms: (ev.terms || []).map((t) => isPatternTerm(t) ? t.pattern : t),
       via_reference: Boolean(ev.viaRef),
       quality: ev.quality ?? null
     }))
@@ -271,6 +646,11 @@ function createSearchTool(runtime) {
           maximum: MAX_TOOL_LIMIT,
           default: DEFAULT_TOOL_LIMIT,
           description: "Maximum number of results to return (1 to 25, default 10)."
+        },
+        autocorrect: {
+          type: "boolean",
+          default: true,
+          description: "Auto-apply 1-edit typo fixes for missing words (default true)."
         }
       },
       required: ["query"],
@@ -292,12 +672,13 @@ function createSearchTool(runtime) {
           followRefs: settings.followRefs ?? true,
           hiddenBranches: settings.hiddenBranches ?? [],
           wordForms: settings.wordForms ?? true,
+          autocorrect: checked.autocorrect,
           frecency: false,
           limit: checked.limit,
           standalone: true
         });
         let suggestions = {};
-        if (typeof session.suggest === "function" && !response.cancelled) {
+        if (typeof session.suggest === "function" && !response.cancelled && (response.missing || []).length > 0) {
           const suggested = await session.suggest(response.query, { standalone: true });
           if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
         }
@@ -316,6 +697,7 @@ function createSearchTool(runtime) {
           missing: [...response.missingTerms || []],
           scopes: [...response.scopes || []],
           hidden: [...response.hidden || []],
+          corrected: { ...response.corrected || {} },
           suggestions,
           results: isClosest ? [] : response.results.map(formatResult)
         };
@@ -326,6 +708,11 @@ function createSearchTool(runtime) {
         }
         if (total === 0) {
           payload.closest = isClosest ? response.results.map((item) => ({ ...formatResult(item), without: item.without })) : [];
+        } else if (response.weak) {
+          payload.groups = (response.groups || []).map((group) => ({
+            without: group.without,
+            results: group.results.map(formatResult)
+          }));
         }
         return payload;
       } catch (error) {
@@ -415,6 +802,253 @@ function recordOpen(entries, uid, now, maxEntries = FRECENCY_MAX_ENTRIES) {
   return next;
 }
 
+// src/log.js
+var LOG_MAX_ENTRIES = 2e3;
+var LOG_IDLE_MS = 3e3;
+var LOG_REPHRASE_WINDOW_MS = 6e4;
+function logKey(graphName) {
+  return `strata:log:${graphName}`;
+}
+function sanitizeEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (!Number.isFinite(raw.at)) return null;
+  const num = (v) => Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0;
+  const rank2 = Number.isFinite(raw.openedRank) && raw.openedRank >= 1 ? Math.trunc(raw.openedRank) : null;
+  return {
+    at: raw.at,
+    words: num(raw.words),
+    phrases: num(raw.phrases),
+    refs: num(raw.refs),
+    scopes: num(raw.scopes),
+    excludes: num(raw.excludes),
+    total: num(raw.total),
+    exactTotal: num(raw.exactTotal),
+    formTotal: num(raw.formTotal),
+    weak: Boolean(raw.weak),
+    corrected: Boolean(raw.corrected),
+    opened: Boolean(raw.opened),
+    openedRank: rank2,
+    openedFromGroup: Boolean(raw.openedFromGroup),
+    sidebar: Boolean(raw.sidebar),
+    copied: Boolean(raw.copied),
+    rephrased: Boolean(raw.rephrased)
+  };
+}
+function loadLog(storage, key) {
+  try {
+    const raw = storage?.getItem?.(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (let i = 0; i < parsed.length; i += 1) {
+      const clean = sanitizeEntry(parsed[i]);
+      if (clean) out.push(clean);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function saveLog(storage, key, entries) {
+  if (typeof storage?.setItem !== "function") return false;
+  try {
+    const trimmed = entries.length > LOG_MAX_ENTRIES ? entries.slice(entries.length - LOG_MAX_ENTRIES) : entries;
+    storage.setItem(key, JSON.stringify(trimmed));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function clearLog(storage, key) {
+  try {
+    storage?.removeItem?.(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function extractQueryCounts(query) {
+  const terms = Array.isArray(query?.terms) ? query.terms : [];
+  let words = 0;
+  let phrases = 0;
+  let refs = 0;
+  for (let i = 0; i < terms.length; i += 1) {
+    const t = terms[i];
+    if (!t) continue;
+    if (t.kind === "ref") refs += 1;
+    else if (t.quoted) phrases += 1;
+    else words += 1;
+  }
+  const scopes = Array.isArray(query?.scopes) ? query.scopes.length : 0;
+  const excludes = (Array.isArray(query?.exclude) ? query.exclude.length : 0) + (Array.isArray(query?.refExclude) ? query.refExclude.length : 0);
+  return { words, phrases, refs, scopes, excludes };
+}
+function extractMemoryWords(query) {
+  const set = /* @__PURE__ */ new Set();
+  for (const term of query?.terms || []) {
+    if (term?.kind === "word" && typeof term.term === "string" && term.term.length > 0) {
+      set.add(term.term.toLowerCase());
+    }
+  }
+  return set;
+}
+function sharesWord(a, b) {
+  if (!a || !b || a.size === 0 || b.size === 0) return false;
+  for (const word of a) {
+    if (b.has(word)) return true;
+  }
+  return false;
+}
+function summarizeLog(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  const n = list.length;
+  const share = (count) => n === 0 ? 0 : Number((count / n).toFixed(4));
+  let withResult = 0;
+  let opened = 0;
+  let rephrased = 0;
+  let corrected = 0;
+  let weak = 0;
+  let openedFromGroup = 0;
+  const openedRankHistogram = { "1": 0, "2-3": 0, "4-10": 0, "11+": 0 };
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if ((entry.total || 0) >= 1) withResult += 1;
+    if (entry.opened) {
+      opened += 1;
+      const r = entry.openedRank;
+      if (typeof r === "number" && r >= 1) {
+        if (r === 1) openedRankHistogram["1"] += 1;
+        else if (r <= 3) openedRankHistogram["2-3"] += 1;
+        else if (r <= 10) openedRankHistogram["4-10"] += 1;
+        else openedRankHistogram["11+"] += 1;
+      }
+      if (entry.openedFromGroup) openedFromGroup += 1;
+    }
+    if (entry.rephrased) rephrased += 1;
+    if (entry.corrected) corrected += 1;
+    if (entry.weak) weak += 1;
+  }
+  return {
+    summary: {
+      entries: n,
+      shareWithResult: share(withResult),
+      shareOpened: share(opened),
+      openedRankHistogram,
+      shareRephrased: share(rephrased),
+      shareCorrected: share(corrected),
+      shareWeak: share(weak),
+      shareOpenedFromGroup: share(openedFromGroup)
+    },
+    entries: list
+  };
+}
+function createSearchLogger({
+  storage = null,
+  getStorage = null,
+  key = null,
+  getKey = null,
+  isEnabled = () => false,
+  now = () => Date.now(),
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id)
+} = {}) {
+  let pending = null;
+  let timerId = null;
+  let lastUnopened = null;
+  const resolveStorage = () => typeof getStorage === "function" ? getStorage() : storage;
+  const resolveKey = () => typeof getKey === "function" ? getKey() : key;
+  function cancelTimer() {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  }
+  function flush() {
+    cancelTimer();
+    const current = pending;
+    pending = null;
+    if (!current || !isEnabled()) return;
+    const store = resolveStorage();
+    const storageKey = resolveKey();
+    if (!store || !storageKey) return;
+    const entries = loadLog(store, storageKey);
+    if (lastUnopened && current.entry.at - lastUnopened.at <= LOG_REPHRASE_WINDOW_MS && sharesWord(current.words, lastUnopened.words)) {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i].at === lastUnopened.at) {
+          entries[i].rephrased = true;
+          break;
+        }
+      }
+    }
+    entries.push(current.entry);
+    saveLog(store, storageKey, entries);
+    if (current.entry.opened) {
+      lastUnopened = null;
+    } else {
+      lastUnopened = { at: current.entry.at, words: current.words };
+    }
+  }
+  function noteSearch({ query, total = 0, exactTotal = null, formTotal = 0, weak = false, corrected = false } = {}) {
+    cancelTimer();
+    if (!isEnabled()) {
+      pending = null;
+      return;
+    }
+    const counts = extractQueryCounts(query);
+    if (counts.words + counts.phrases + counts.refs === 0) {
+      pending = null;
+      return;
+    }
+    const resolvedExact = exactTotal === null || exactTotal === void 0 ? Math.max(0, total - formTotal) : exactTotal;
+    pending = {
+      words: extractMemoryWords(query),
+      entry: {
+        at: now(),
+        words: counts.words,
+        phrases: counts.phrases,
+        refs: counts.refs,
+        scopes: counts.scopes,
+        excludes: counts.excludes,
+        total: Math.max(0, Number(total) || 0),
+        exactTotal: Math.max(0, Number(resolvedExact) || 0),
+        formTotal: Math.max(0, Number(formTotal) || 0),
+        weak: Boolean(weak),
+        corrected: Boolean(corrected),
+        opened: false,
+        openedRank: null,
+        openedFromGroup: false,
+        sidebar: false,
+        copied: false,
+        rephrased: false
+      }
+    };
+    timerId = setTimer(() => {
+      timerId = null;
+      flush();
+    }, LOG_IDLE_MS);
+  }
+  function noteOpen({ rank: rank2 = null, sidebar = false, fromGroup = false } = {}) {
+    if (!isEnabled() || !pending) return;
+    pending.entry.opened = true;
+    pending.entry.openedRank = typeof rank2 === "number" && rank2 >= 1 ? Math.trunc(rank2) : null;
+    pending.entry.openedFromGroup = Boolean(fromGroup);
+    pending.entry.sidebar = Boolean(sidebar);
+    flush();
+  }
+  function noteCopy() {
+    if (!isEnabled() || !pending) return;
+    pending.entry.copied = true;
+    flush();
+  }
+  function reset() {
+    cancelTimer();
+    pending = null;
+    lastUnopened = null;
+  }
+  return { noteSearch, noteOpen, noteCopy, flush, reset };
+}
+
 // src/view.js
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -424,7 +1058,7 @@ function cleanDisplayText(text) {
 }
 function findAllMatchRanges(source, needle) {
   const ranges = [];
-  const re = new RegExp(escapeRegExp(needle), "gi");
+  const re = isPatternTerm(needle) ? new RegExp(needle.pattern, "gi") : new RegExp(escapeRegExp(needle), "gi");
   let match;
   while ((match = re.exec(source)) !== null) {
     if (match[0].length === 0) {
@@ -444,17 +1078,18 @@ function highlightSegments(text, terms) {
   const rawTerms = terms || [];
   for (let i = 0; i < rawTerms.length; i += 1) {
     const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
-    needles.push({ raw, term: i });
+    needles.push({ raw, term: i, isPattern });
   }
   if (needles.length === 0) return [{ text: source, match: false }];
   const ranges = [];
-  for (const { raw, term } of needles) {
+  for (const { raw, term, isPattern } of needles) {
     let termRanges = findAllMatchRanges(source, raw);
-    if (termRanges.length === 0) {
+    if (termRanges.length === 0 && !isPattern) {
       const cleaned = cleanDisplayText(raw);
       if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
         termRanges = findAllMatchRanges(source, cleaned);
@@ -496,12 +1131,16 @@ function findTextMatches(texts, terms, maxPerTerm = MAX_PREVIEW_RANGES_PER_TERM)
   const seen = /* @__PURE__ */ new Set();
   for (let i = 0; i < rawTerms.length; i += 1) {
     const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
-    const cleaned = cleanDisplayText(raw);
-    const fallback = cleaned.length > 0 && cleaned.toLowerCase() !== key ? cleaned : null;
+    let fallback = null;
+    if (!isPattern) {
+      const cleaned = cleanDisplayText(raw);
+      fallback = cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase() ? cleaned : null;
+    }
     needles.push({ raw, fallback, term: i });
   }
   if (needles.length === 0) return [];
@@ -546,7 +1185,7 @@ function normalizeLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
 function findFirstMatch(text, needle) {
-  const re = new RegExp(escapeRegExp(needle), "i");
+  const re = isPatternTerm(needle) ? new RegExp(needle.pattern, "i") : new RegExp(escapeRegExp(needle), "i");
   const match = re.exec(text);
   if (match && match[0].length > 0) {
     return { start: match.index, end: match.index + match[0].length };
@@ -557,14 +1196,15 @@ function findFirstMatchRanges(text, terms) {
   const seen = /* @__PURE__ */ new Set();
   const matches = [];
   for (const raw of terms || []) {
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
     let found = findFirstMatch(text, raw);
-    if (!found) {
+    if (!found && !isPattern) {
       const cleaned = cleanDisplayText(raw);
-      if (cleaned.length > 0 && cleaned.toLowerCase() !== key) {
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
         found = findFirstMatch(text, cleaned);
       }
     }
@@ -1017,7 +1657,7 @@ function createRevealController({
     const highlights = registry();
     if (!ownerDoc || !highlights || !highlightCtor()) return;
     const uids = (plan?.evidenceUids || []).filter((uid) => typeof uid === "string" && uid.length > 0);
-    const terms = (plan?.terms || []).filter((term) => typeof term === "string");
+    const terms = (plan?.terms || []).filter((term) => typeof term === "string" || isPatternTerm(term));
     if (uids.length === 0 || terms.length === 0) return;
     const normalized = { resultUid: plan.resultUid, evidenceUids: uids, terms };
     const myGen = generation;
@@ -1077,6 +1717,9 @@ var OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 var CODE_BLOCKS_PATTERN = "^\\s*```";
 var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
 function escapeTermPattern(term) {
+  if (isPatternTerm(term)) {
+    return `(?i)${term.pattern}`;
+  }
   return `(?i)${String(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
 }
 function resolveQueryFn(roamApi) {
@@ -1596,301 +2239,6 @@ function rank({
   return { results, total: results.length, missing: [] };
 }
 
-// src/query.js
-var MAX_INCLUDE_TERMS = 8;
-var MAX_EXCLUDE_TERMS = 4;
-var MAX_SCOPES = 4;
-var STOP_WORDS = /* @__PURE__ */ new Set([
-  "a",
-  "an",
-  "and",
-  "are",
-  "as",
-  "at",
-  "be",
-  "by",
-  "for",
-  "from",
-  "in",
-  "is",
-  "it",
-  "of",
-  "on",
-  "or",
-  "that",
-  "the",
-  "this",
-  "to",
-  "was",
-  "with"
-]);
-var TAG_TRAILING = ".,;:!?)";
-var PLAIN_WORD = /^[a-z]+$/;
-var VOWELS = "aeiou";
-function collapseDouble(stem) {
-  const n = stem.length;
-  if (n - 1 >= 4 && stem[n - 1] === stem[n - 2] && !VOWELS.includes(stem[n - 1])) {
-    return stem.slice(0, -1);
-  }
-  return stem;
-}
-function stemTerm(word) {
-  if (typeof word !== "string" || !PLAIN_WORD.test(word)) return word;
-  let stem = word;
-  if (word.endsWith("ies")) {
-    if (word.length - 3 >= 5) stem = word.slice(0, -3);
-  } else if (word.endsWith("ing")) {
-    if (word.length - 3 >= 4) stem = collapseDouble(word.slice(0, -3));
-  } else if (word.endsWith("ed")) {
-    if (word.length - 2 >= 4) stem = collapseDouble(word.slice(0, -2));
-  } else if (/(ch|sh|ss|x|z)es$/.test(word)) {
-    if (word.length - 2 >= 4) stem = word.slice(0, -2);
-  } else if (/[^sui]s$/.test(word)) {
-    if (word.length - 1 >= 4) stem = word.slice(0, -1);
-  } else if (word.endsWith("ly")) {
-    if (word.length - 2 >= 5) stem = word.slice(0, -2);
-  }
-  return STOP_WORDS.has(stem) ? word : stem;
-}
-function isSpace(ch) {
-  return /\s/.test(ch);
-}
-function findClosingBrackets(text, open) {
-  let depth = 1;
-  let i = open + 2;
-  while (i < text.length) {
-    if (text.startsWith("[[", i)) {
-      depth += 1;
-      i += 2;
-    } else if (text.startsWith("]]", i)) {
-      depth -= 1;
-      i += 2;
-      if (depth === 0) return i;
-    } else {
-      i += 1;
-    }
-  }
-  return -1;
-}
-function readRef(text, at) {
-  const length = text.length;
-  if (text.startsWith("#[[", at)) {
-    const close = findClosingBrackets(text, at + 1);
-    if (close < 0) return null;
-    const title = text.slice(at + 3, close - 2);
-    return title.trim().length === 0 ? null : { title, end: close };
-  }
-  if (text.startsWith("[[", at)) {
-    const close = findClosingBrackets(text, at);
-    if (close < 0) return null;
-    const title = text.slice(at + 2, close - 2);
-    return title.trim().length === 0 ? null : { title, end: close };
-  }
-  if (text[at] === "#" && at + 1 < length && !isSpace(text[at + 1])) {
-    let end = at + 1;
-    while (end < length && !isSpace(text[end])) end += 1;
-    let tagEnd = end;
-    while (tagEnd > at + 1 && TAG_TRAILING.includes(text[tagEnd - 1])) tagEnd -= 1;
-    const title = text.slice(at + 1, tagEnd);
-    return title.length === 0 ? null : { title, end };
-  }
-  return null;
-}
-function tokenize(text) {
-  const tokens = [];
-  const length = text.length;
-  let i = 0;
-  while (i < length) {
-    while (i < length && isSpace(text[i])) i += 1;
-    if (i >= length) break;
-    const start = i;
-    let excluded = false;
-    if (text[i] === "-" && i + 1 < length && !isSpace(text[i + 1])) {
-      excluded = true;
-      i += 1;
-    }
-    const isScope = !excluded && text.slice(i, i + 3).toLowerCase() === "in:";
-    const refAt = isScope ? i + 3 : i;
-    const ref = readRef(text, refAt);
-    if (ref) {
-      tokens.push({
-        kind: isScope ? "scope" : "ref",
-        title: ref.title,
-        term: ref.title.toLowerCase(),
-        raw: text.slice(start, ref.end),
-        excluded,
-        quoted: false,
-        start,
-        end: ref.end
-      });
-      i = ref.end;
-      continue;
-    }
-    let quoted = false;
-    let raw = "";
-    if (text[i] === '"') {
-      quoted = true;
-      i += 1;
-      const phraseStart = i;
-      while (i < length && text[i] !== '"') i += 1;
-      raw = text.slice(phraseStart, i);
-      if (i < length && text[i] === '"') i += 1;
-    } else {
-      const wordStart = i;
-      while (i < length && !isSpace(text[i])) i += 1;
-      raw = text.slice(wordStart, i);
-    }
-    if (raw.trim().length === 0) continue;
-    tokens.push({
-      kind: "word",
-      term: raw.toLowerCase(),
-      raw: text.slice(start, i),
-      excluded,
-      quoted,
-      start,
-      end: i
-    });
-  }
-  return tokens;
-}
-function dedupeWords(tokens) {
-  const map = /* @__PURE__ */ new Map();
-  for (const token of tokens) {
-    const existing = map.get(token.term);
-    if (existing) {
-      if (token.quoted) existing.quoted = true;
-    } else {
-      map.set(token.term, { term: token.term, quoted: token.quoted, start: token.start, raw: token.raw });
-    }
-  }
-  return [...map.values()];
-}
-function dedupeRefs(tokens) {
-  const map = /* @__PURE__ */ new Map();
-  for (const token of tokens) {
-    if (!map.has(token.term)) {
-      map.set(token.term, { title: token.title, term: token.term, start: token.start, raw: token.raw });
-    }
-  }
-  return [...map.values()];
-}
-function emptyQuery() {
-  return {
-    include: [],
-    exclude: [],
-    refInclude: [],
-    refExclude: [],
-    scopes: [],
-    stems: [],
-    terms: [],
-    spans: [],
-    ignored: []
-  };
-}
-function parseQuery(text) {
-  if (typeof text !== "string" || text.trim().length === 0) {
-    return emptyQuery();
-  }
-  const tokens = tokenize(text);
-  const rawInclude = dedupeWords(tokens.filter((t) => t.kind === "word" && !t.excluded));
-  const rawExclude = dedupeWords(tokens.filter((t) => t.kind === "word" && t.excluded));
-  const rawRefInclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && !t.excluded));
-  const rawRefExclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && t.excluded));
-  const rawScopes = dedupeRefs(tokens.filter((t) => t.kind === "scope"));
-  const ignored = [];
-  const ignoredSet = /* @__PURE__ */ new Set();
-  const addIgnored = (label) => {
-    if (!ignoredSet.has(label)) {
-      ignoredSet.add(label);
-      ignored.push(label);
-    }
-  };
-  const sizedInclude = [];
-  for (const item of rawInclude) {
-    if (!item.quoted && item.term.length < 2) {
-      addIgnored(item.term);
-    } else {
-      sizedInclude.push(item);
-    }
-  }
-  const hasNonStopInclude = rawRefInclude.length > 0 || sizedInclude.some(
-    (item) => item.quoted || !STOP_WORDS.has(item.term)
-  );
-  const filteredInclude = [];
-  for (const item of sizedInclude) {
-    if (hasNonStopInclude && !item.quoted && STOP_WORDS.has(item.term)) {
-      addIgnored(item.term);
-    } else {
-      filteredInclude.push({ kind: "word", ...item });
-    }
-  }
-  const combinedInclude = [
-    ...filteredInclude,
-    ...rawRefInclude.map((item) => ({ kind: "ref", ...item }))
-  ].sort((a, b) => a.start - b.start);
-  const keptInclude = combinedInclude.slice(0, MAX_INCLUDE_TERMS);
-  for (const extra of combinedInclude.slice(MAX_INCLUDE_TERMS)) {
-    addIgnored(extra.kind === "word" ? extra.term : extra.raw);
-  }
-  const filteredExclude = [];
-  for (const item of rawExclude) {
-    if (!item.quoted && (item.term.length < 2 || STOP_WORDS.has(item.term))) {
-      addIgnored(`-${item.term}`);
-    } else {
-      filteredExclude.push({ kind: "word", ...item });
-    }
-  }
-  const combinedExclude = [
-    ...filteredExclude,
-    ...rawRefExclude.map((item) => ({ kind: "ref", ...item }))
-  ].sort((a, b) => a.start - b.start);
-  const keptExclude = combinedExclude.slice(0, MAX_EXCLUDE_TERMS);
-  for (const extra of combinedExclude.slice(MAX_EXCLUDE_TERMS)) {
-    addIgnored(extra.kind === "word" ? `-${extra.term}` : extra.raw);
-  }
-  const keptScopes = rawScopes.slice(0, MAX_SCOPES);
-  for (const extra of rawScopes.slice(MAX_SCOPES)) {
-    addIgnored(extra.raw);
-  }
-  const terms = keptInclude.map((item) => item.kind === "word" ? item.quoted ? { kind: "word", term: item.term, quoted: true } : { kind: "word", term: item.term, quoted: false, stem: stemTerm(item.term) } : { kind: "ref", term: item.title, title: item.title, raw: item.raw });
-  const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
-  const kept = /* @__PURE__ */ new Map();
-  keptInclude.forEach((item, index) => {
-    kept.set(keyOf(item.kind, false, item.kind === "word" ? item.term : item.title.toLowerCase()), index);
-  });
-  for (const item of keptExclude) {
-    kept.set(keyOf(item.kind, true, item.kind === "word" ? item.term : item.title.toLowerCase()), -1);
-  }
-  for (const item of keptScopes) {
-    kept.set(keyOf("scope", false, item.title.toLowerCase()), -1);
-  }
-  const spans = tokens.map((token) => {
-    const key = keyOf(token.kind, token.excluded, token.term);
-    const index = kept.get(key);
-    return {
-      start: token.start,
-      end: token.end,
-      kind: token.kind,
-      excluded: token.excluded,
-      quoted: token.quoted,
-      term: token.kind === "word" ? token.term : token.title,
-      index: index === void 0 ? -1 : index,
-      ignored: index === void 0
-    };
-  });
-  return {
-    include: keptInclude.filter((item) => item.kind === "word").map((item) => item.term),
-    stems: terms.filter((item) => item.kind === "word").map((item) => item.stem ?? item.term),
-    exclude: keptExclude.filter((item) => item.kind === "word").map((item) => item.term),
-    refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
-    refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
-    scopes: keptScopes.map((item) => item.title),
-    terms,
-    spans,
-    ignored
-  };
-}
-
 // src/suggest.js
 var SUGGEST_CHUNK_SIZE = 5e3;
 var URL_PATTERN = /(?:https?:\/\/|www\.)\S+/giu;
@@ -2008,6 +2356,9 @@ var DEFAULT_INDEX_TTL_MS = 6e4;
 var DEFAULT_TERM_TTL_MS = 3e4;
 var DEFAULT_PAGE_SIZE = 50;
 var DEFAULT_ROW_BUDGET = 15e4;
+var WEAK_POINTS = 50;
+var GROUP_LIMIT = 5;
+var SINGLE_MISSING_GROUP_LIMIT = 25;
 var WORD_START = /^[\p{L}\p{N}]/u;
 var WORD_END = /[\p{L}\p{N}]$/u;
 function escapeRegExp2(str) {
@@ -2015,11 +2366,12 @@ function escapeRegExp2(str) {
 }
 function matchQuality(text, term) {
   const source = String(text ?? "");
-  const needle = String(term ?? "");
+  const isPattern = isPatternTerm(term);
+  const needle = isPattern ? term.pattern : String(term ?? "");
   if (needle.length === 0 || source.length === 0) return 1;
-  const startsWithWord = WORD_START.test(needle);
-  const endsWithWord = WORD_END.test(needle);
-  const re = new RegExp(escapeRegExp2(needle), "giu");
+  const startsWithWord = isPattern ? true : WORD_START.test(needle);
+  const endsWithWord = isPattern ? true : WORD_END.test(needle);
+  const re = new RegExp(isPattern ? needle : escapeRegExp2(needle), "giu");
   let best = 1;
   let match;
   while ((match = re.exec(source)) !== null) {
@@ -2084,9 +2436,9 @@ function buildViewModels(slice, terms, parents, nodeById) {
     const node = nodeById.get(item.id);
     if (!node || !node.uid) continue;
     const path = buildPath(item.id, parentOf, nodeById);
-    const itemTerms = item.terms || terms;
-    const evidence = mergeEvidence(item, itemTerms, nodeById);
-    models.push({
+    const evTerms = item.subTerms || item.terms || terms;
+    const evidence = mergeEvidence(item, evTerms, nodeById);
+    const model = {
       uid: node.uid,
       isPage: Boolean(node.isPage),
       pageTitle: node.pageTitle || (path[0]?.text ?? ""),
@@ -2096,9 +2448,12 @@ function buildViewModels(slice, terms, parents, nodeById) {
       points: item.points,
       marks: item.marks,
       evidence,
-      without: item.without ?? null,
-      ...item.wordForm ? { wordForm: true, terms: item.terms } : {}
-    });
+      without: item.without ?? null
+    };
+    if (item.wordForm) model.wordForm = true;
+    if (item.fullTerms) model.terms = item.fullTerms;
+    else if (item.wordForm) model.terms = item.terms;
+    models.push(model);
   }
   return models;
 }
@@ -2116,11 +2471,16 @@ function emptyEntry() {
 function entryRows(entry) {
   return entry.blocks.length + entry.pages.length;
 }
-function lowerCaseIncludes(term) {
-  return (text) => String(text ?? "").toLowerCase().includes(term);
+function matcherFor(term) {
+  if (isPatternTerm(term)) {
+    const re = new RegExp(term.pattern, "i");
+    return (text) => re.test(String(text ?? ""));
+  }
+  const lower = String(term).toLowerCase();
+  return (text) => String(text ?? "").toLowerCase().includes(lower);
 }
 function filterEntry(source, term) {
-  const test = lowerCaseIncludes(term);
+  const test = matcherFor(term);
   const out = emptyEntry();
   for (let i = 0; i < source.blocks.length; i += 1) {
     if (!test(source.blockTexts[i])) continue;
@@ -2153,7 +2513,8 @@ function normalizeScan(scanned) {
 }
 function qualityMapFor(entry, term) {
   if (!entry.hasTexts) return null;
-  if (entry.quality && entry.qualityTerm === term) return entry.quality;
+  const key = termKey(term);
+  if (entry.quality && entry.qualityKey === key) return entry.quality;
   const map = /* @__PURE__ */ new Map();
   for (let i = 0; i < entry.blocks.length; i += 1) {
     map.set(entry.blocks[i], matchQuality(entry.blockTexts[i], term));
@@ -2162,7 +2523,7 @@ function qualityMapFor(entry, term) {
     map.set(entry.pages[i], matchQuality(entry.pageTexts[i], term));
   }
   entry.quality = map;
-  entry.qualityTerm = term;
+  entry.qualityKey = key;
   return map;
 }
 function timeMapFor(entry) {
@@ -2341,19 +2702,35 @@ function createSearchSession({
     index.pageCount = count;
     return count;
   }
+  function canDeriveFrom(cachedTerm, targetTerm) {
+    const cachedIsPat = isPatternTerm(cachedTerm);
+    const targetIsPat = isPatternTerm(targetTerm);
+    if (!cachedIsPat && !targetIsPat) {
+      return String(targetTerm).includes(String(cachedTerm));
+    }
+    if (!cachedIsPat && targetIsPat) {
+      return targetTerm.base.includes(String(cachedTerm));
+    }
+    if (cachedIsPat && !targetIsPat) {
+      return new RegExp(cachedTerm.pattern, "i").test(String(targetTerm));
+    }
+    return targetTerm.base.endsWith(cachedTerm.base);
+  }
   function deriveEntry(term) {
+    const key = termKey(term);
     let source = null;
-    for (const [cachedTerm, entry] of termCache) {
-      if (cachedTerm === term || !term.includes(cachedTerm)) continue;
+    for (const [cachedKey, entry] of termCache) {
+      if (cachedKey === key || !canDeriveFrom(entry.term, term)) continue;
       if (!entry.hasTexts || now() - entry.fetchedAt >= termTtlMs) continue;
       if (!source || entryRows(entry) < entryRows(source)) source = entry;
     }
     if (!source) return null;
-    const derived = { ...filterEntry(source, term), fetchedAt: source.fetchedAt, hasTexts: true };
+    const derived = { ...filterEntry(source, term), term, fetchedAt: source.fetchedAt, hasTexts: true };
     return derived;
   }
   async function scanWithCache(term, isCancelled) {
-    const cached = termCache.get(term);
+    const key = termKey(term);
+    const cached = termCache.get(key);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       touch(cached);
       return cached;
@@ -2361,17 +2738,17 @@ function createSearchSession({
     const derived = deriveEntry(term);
     if (derived) {
       touch(derived);
-      termCache.set(term, derived);
+      termCache.set(key, derived);
       enforceBudget(derived);
       return derived;
     }
     const scanEpoch = cacheEpoch;
     const scanned = await adapter.scanTerm(term);
     if (isCancelled()) return null;
-    const entry = { ...normalizeScan(scanned), fetchedAt: now() };
+    const entry = { ...normalizeScan(scanned), term, fetchedAt: now() };
     touch(entry);
     if (scanEpoch === cacheEpoch) {
-      termCache.set(term, entry);
+      termCache.set(key, entry);
       enforceBudget(entry);
     }
     await yieldTurn();
@@ -2381,7 +2758,8 @@ function createSearchSession({
     const epoch = cacheEpoch;
     const stemScan = await scanWithCache(stem, isCancelled);
     if (!stemScan || isCancelled()) return null;
-    const cached = termCache.get(word);
+    const wordKey = termKey(word);
+    const cached = termCache.get(wordKey);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       touch(cached);
       return { exact: cached, stem: stemScan };
@@ -2390,10 +2768,10 @@ function createSearchSession({
       const exact2 = await scanWithCache(word, isCancelled);
       return exact2 ? { exact: exact2, stem: stemScan } : null;
     }
-    const exact = { ...filterEntry(stemScan, word), fetchedAt: stemScan.fetchedAt, hasTexts: true };
+    const exact = { ...filterEntry(stemScan, word), term: word, fetchedAt: stemScan.fetchedAt, hasTexts: true };
     touch(exact);
     if (epoch === cacheEpoch) {
-      termCache.set(word, exact);
+      termCache.set(wordKey, exact);
       enforceBudget(exact);
     }
     return { exact, stem: stemScan };
@@ -2477,6 +2855,9 @@ function createSearchSession({
       exactTotal: 0,
       formTotal: 0,
       closest: false,
+      weak: false,
+      groups: [],
+      corrected: {},
       missing: [],
       missingTerms: [],
       missingScopes: [],
@@ -2606,12 +2987,14 @@ function createSearchSession({
         standalone = false,
         hiddenBranches = [],
         wordForms = true,
+        autocorrect = true,
         frecency = true,
         uidsOnly = false,
         order = DEFAULT_ORDER,
         isCancelled: externalCancelled = null
       } = options;
       let ownTargets = null;
+      let builtWordCounts = false;
       let myRunId = null;
       if (!standalone) {
         activeRunId += 1;
@@ -2619,8 +3002,8 @@ function createSearchSession({
       }
       const isCancelled = () => myRunId !== null && myRunId !== activeRunId || typeof externalCancelled === "function" && Boolean(externalCancelled());
       if (standalone) activeStandalone += 1;
-      try {
-        const parsed = parseQuery(queryText);
+      async function runPass(passQueryText) {
+        const parsed = parseQuery(passQueryText);
         if (parsed.terms.length === 0) {
           return emptyResponse(parsed, maxLevels);
         }
@@ -2830,29 +3213,35 @@ function createSearchSession({
         let activeResults = [...ranked.results, ...formOnly];
         let exactRaw = ranked.results.length;
         let isClosest = false;
-        if (activeResults.length === 0 && terms.length >= 3 && effectiveMissing.length <= 1) {
-          const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
-          const runs = [];
-          for (const dropIdx of dropIndexes) {
-            const keep = (_, idx) => idx !== dropIdx;
-            const subRanked = rank({
-              ...rankArgs,
-              includeHits: includeHits.filter(keep),
-              includeQuality: includeQuality.filter(keep)
-            });
-            runs.push({
-              dropIndex: dropIdx,
-              without: needles[dropIdx],
-              terms: needles.filter(keep),
-              results: subRanked.results
-            });
+        let isWeak = false;
+        if (activeResults.length === 0) {
+          if (terms.length >= 3 && effectiveMissing.length <= 1) {
+            const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
+            const runs = [];
+            for (const dropIdx of dropIndexes) {
+              const keep = (_, idx) => idx !== dropIdx;
+              const subRanked = rank({
+                ...rankArgs,
+                includeHits: includeHits.filter(keep),
+                includeQuality: includeQuality.filter(keep)
+              });
+              runs.push({
+                dropIndex: dropIdx,
+                without: needles[dropIdx],
+                terms: needles.filter(keep),
+                results: subRanked.results
+              });
+            }
+            const merged = mergeNearMissRuns(runs, order);
+            if (merged.length > 0) {
+              activeResults = merged;
+              exactRaw = merged.length;
+              isClosest = true;
+            }
           }
-          const merged = mergeNearMissRuns(runs, order);
-          if (merged.length > 0) {
-            activeResults = merged;
-            exactRaw = merged.length;
-            isClosest = true;
-          }
+        } else if (terms.length >= 3) {
+          const bestPoints = activeResults.reduce((best, item) => item.points > best ? item.points : best, 0);
+          isWeak = bestPoints < WEAK_POINTS;
         }
         const activeRawTotal = activeResults.length;
         const formRaw = activeRawTotal - exactRaw;
@@ -2904,6 +3293,89 @@ function createSearchSession({
         } else {
           firstBatch = await pullBatch(limit);
           if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        }
+        let groups = [];
+        if (!uidsOnly && isWeak && effectiveMissing.length <= 1) {
+          const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
+          const perGroupLimit = effectiveMissing.length === 1 ? SINGLE_MISSING_GROUP_LIMIT : GROUP_LIMIT;
+          const exactIds = new Set(activeResults.map((item) => item.id));
+          const compare = createComparator(order);
+          const rawGroups = [];
+          for (const dropIdx of dropIndexes) {
+            const keep = (_, idx) => idx !== dropIdx;
+            const subExact = rank({
+              ...rankArgs,
+              includeHits: includeHits.filter(keep),
+              includeQuality: includeQuality.filter(keep)
+            });
+            const subHasForms = stemScans.some((scan, idx) => idx !== dropIdx && Boolean(scan));
+            let subFormOnly = [];
+            if (subHasForms) {
+              const subForm = rank({
+                ...rankArgs,
+                includeHits: formHits.filter(keep),
+                includeQuality: formQuality.filter(keep),
+                timeOf: formTimeOf
+              });
+              const subExactIds = new Set(subExact.results.map((item) => item.id));
+              subFormOnly = subForm.results.filter((item) => !subExactIds.has(item.id)).map((item) => ({ ...item, wordForm: true }));
+            }
+            const candidates = [...subExact.results, ...subFormOnly].filter((item) => !exactIds.has(item.id));
+            if (candidates.length === 0) continue;
+            rawGroups.push({
+              dropIndex: dropIdx,
+              without: needles[dropIdx],
+              subExactTerms: needles.filter(keep),
+              subFormTerms: formNeedles.filter(keep),
+              candidates
+            });
+          }
+          const seenIds = new Set(exactIds);
+          const remaining = [...rawGroups];
+          const selectedGroups = [];
+          while (remaining.length > 0) {
+            for (let i = remaining.length - 1; i >= 0; i -= 1) {
+              const avail = remaining[i].candidates.filter((item) => !seenIds.has(item.id));
+              if (avail.length === 0) {
+                remaining.splice(i, 1);
+              } else {
+                remaining[i].avail = avail;
+              }
+            }
+            if (remaining.length === 0) break;
+            let bestIdx = 0;
+            for (let i = 1; i < remaining.length; i += 1) {
+              const aTop = remaining[bestIdx].avail[0];
+              const bTop = remaining[i].avail[0];
+              if (bTop.points > aTop.points || bTop.points === aTop.points && compare(bTop, aTop) < 0 || bTop.points === aTop.points && compare(bTop, aTop) === 0 && remaining[i].dropIndex < remaining[bestIdx].dropIndex) {
+                bestIdx = i;
+              }
+            }
+            const chosen = remaining.splice(bestIdx, 1)[0];
+            const slice = chosen.avail.slice(0, perGroupLimit);
+            for (const item of slice) seenIds.add(item.id);
+            selectedGroups.push({
+              dropIndex: chosen.dropIndex,
+              without: chosen.without,
+              items: slice.map((item) => ({
+                ...item,
+                without: chosen.without,
+                subTerms: item.wordForm ? chosen.subFormTerms : chosen.subExactTerms,
+                fullTerms: item.wordForm ? formNeedles : needles
+              }))
+            });
+          }
+          if (selectedGroups.length > 0) {
+            const allGroupItems = selectedGroups.flatMap((g) => g.items);
+            const groupIds = collectIdsForSlice(allGroupItems, parentsSnapshot);
+            const groupNodes = await adapter.pullNodes(groupIds);
+            if (isCancelled()) return { cancelled: true };
+            groups = selectedGroups.map((g) => ({
+              without: g.without,
+              termIndex: g.dropIndex,
+              results: buildViewModels(g.items, needles, parentsSnapshot, groupNodes)
+            })).filter((g) => g.results.length > 0);
+          }
         }
         const loadMore = async (count = pageSize) => {
           if (isCancelled()) {
@@ -2964,6 +3436,9 @@ function createSearchSession({
           exactTotal: resolved.exactTotal,
           formTotal: resolved.formTotal,
           closest: isClosest && resolvedTotal > 0,
+          weak: isWeak,
+          groups,
+          corrected: {},
           missing: effectiveMissing,
           missingTerms: effectiveMissing.map((i) => needles[i]),
           missingScopes: [],
@@ -2977,12 +3452,61 @@ function createSearchSession({
           hasMore: !uidsOnly && cursor < activeResults.length,
           loadMore
         };
+      }
+      try {
+        const first = await runPass(queryText);
+        if (!first || first.cancelled) return { cancelled: true };
+        if (autocorrect && !uidsOnly && ownTargets && ownTargets.length > 0) {
+          const wordTargets = ownTargets.filter(
+            (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
+          );
+          if (wordTargets.length > 0) {
+            builtWordCounts = true;
+            const counts = await ensureWordCounts(isCancelled);
+            if (isCancelled()) return { cancelled: true };
+            if (counts) {
+              const autoItems = [];
+              const corrected = {};
+              for (const target of wordTargets) {
+                const best = bestSuggestion(target.term, counts);
+                if (best && best.distance === 1) {
+                  corrected[target.term] = best.word;
+                  autoItems.push({
+                    term: target.term,
+                    suggestion: best.word,
+                    kind: "word",
+                    distance: 1,
+                    index: target.index
+                  });
+                }
+              }
+              if (autoItems.length > 0) {
+                const correctedQuery = applySuggestions(queryText, autoItems);
+                if (correctedQuery !== queryText) {
+                  ownTargets = null;
+                  const fixed = await runPass(correctedQuery);
+                  if (!fixed || fixed.cancelled) return { cancelled: true };
+                  return { ...fixed, corrected };
+                }
+              }
+            }
+          }
+        }
+        return first;
       } finally {
         if (standalone) {
           activeStandalone -= 1;
           if (activeStandalone === 0 && !isWindowOpen()) {
             resetSearchCaches();
-            if (!ownTargets?.some((t) => t.unresolved)) titlesCache = null;
+            const hasRemainingWordTarget = ownTargets?.some(
+              (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
+            );
+            const hasRemainingRefTarget = ownTargets?.some((t) => t.unresolved);
+            if (builtWordCounts && !hasRemainingWordTarget && !hasRemainingRefTarget) {
+              resetSuggestCaches();
+            } else if (!hasRemainingRefTarget) {
+              titlesCache = null;
+            }
           }
         }
       }
@@ -3008,7 +3532,13 @@ function createSearchSession({
               const best = bestTitleSuggestion(target.term, titles.exact.keys());
               if (best) {
                 suggestions[target.term] = best.title;
-                items.push({ term: target.term, suggestion: best.title, kind: "ref" });
+                items.push({
+                  term: target.term,
+                  suggestion: best.title,
+                  kind: "ref",
+                  distance: best.distance,
+                  index: target.index
+                });
               }
             }
           }
@@ -3020,7 +3550,13 @@ function createSearchSession({
             const best = bestSuggestion(target.term, counts);
             if (best) {
               suggestions[target.term] = best.word;
-              items.push({ term: target.term, suggestion: best.word, kind: "word" });
+              items.push({
+                term: target.term,
+                suggestion: best.word,
+                kind: "word",
+                distance: best.distance,
+                index: target.index
+              });
             }
           }
         }
@@ -3074,14 +3610,15 @@ function getNodeText(node) {
 function buildMatchedTermKeys(matches, terms) {
   const keys = /* @__PURE__ */ new Set();
   for (let i = 0; i < matches.length; i += 1) {
-    const raw = terms[matches[i].term];
-    if (typeof raw === "string" && raw.length > 0) keys.add(raw.toLowerCase());
+    const key = termKey(terms[matches[i].term]);
+    if (key) keys.add(key);
   }
   return keys;
 }
 function isTermPresentIn(term, texts, matchedKeys) {
-  if (typeof term !== "string" || term.length === 0) return true;
-  if (matchedKeys.has(term.toLowerCase())) return true;
+  const key = termKey(term);
+  if (!key) return true;
+  if (matchedKeys.has(key)) return true;
   return findTextMatches(texts, [term], 1).length > 0;
 }
 function scrollRangeIntoView(scrollEl, range) {
@@ -3349,10 +3886,11 @@ function createPreviewController({
       if (extraHosts.length >= MAX_EXTRA_MOUNTS) break;
       if (matchedTermIndices.has(i)) continue;
       const term = mountedTerms[i];
-      if (!term) continue;
+      const key = termKey(term);
+      if (!key) continue;
       if (findTextMatches(texts, [term], 1).length > 0) continue;
       const ev = evidenceList.find(
-        (item) => item?.uid && item.uid !== mountedResult.uid && !mountedExtraUids.has(item.uid) && Array.isArray(item.terms) && item.terms.includes(term)
+        (item) => item?.uid && item.uid !== mountedResult.uid && !mountedExtraUids.has(item.uid) && Array.isArray(item.terms) && item.terms.some((t) => termKey(t) === key)
       );
       if (!ev) continue;
       if (mountExtraEvidence(ev, myGen)) {
@@ -3481,7 +4019,7 @@ function createPreviewController({
       return;
     }
     const nextTerms = Array.isArray(terms) ? [...terms] : [];
-    const nextTermsKey = nextTerms.join("\0");
+    const nextTermsKey = nextTerms.map(termKey).join("\0");
     if (result.uid === mountedUid && nextTermsKey === mountedTermsKey && timerId === null) return;
     if (result.uid === pendingUid && nextTermsKey === pendingTermsKey) return;
     cancelTimer();
@@ -3809,40 +4347,6 @@ function openTarget(roamApi, target, sidebar) {
     });
   }
 }
-function refToken(original, title) {
-  if (original.startsWith("#[[")) return `#[[${title}]]`;
-  if (original.startsWith("#")) {
-    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
-  }
-  return `[[${title}]]`;
-}
-function applySuggestions(text, items) {
-  const words = /* @__PURE__ */ new Map();
-  const refs = /* @__PURE__ */ new Map();
-  for (const item of items || []) {
-    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
-    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
-    else words.set(item.term, item.suggestion);
-  }
-  const edits = [];
-  for (const span of parseQuery(text).spans) {
-    if (span.excluded || span.ignored) continue;
-    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
-      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
-    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
-      edits.push({
-        start: span.start,
-        end: span.end,
-        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase()))
-      });
-    }
-  }
-  let out = text;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
-  }
-  return out;
-}
 function createSearchWindow({
   doc = globalThis.document,
   win = globalThis.window,
@@ -3853,11 +4357,17 @@ function createSearchWindow({
   storage = null,
   settingsApi = null,
   graphName = "",
-  reveal = null
+  reveal = null,
+  searchLogger = null
 }) {
   const settings = getSettings();
   const recentStorageKey = recentKey(graphName);
   const opensStorageKey = frecencyKey(graphName);
+  const logger = searchLogger || createSearchLogger({
+    storage,
+    key: logKey(graphName),
+    isEnabled: () => Boolean(getSettings().searchLog)
+  });
   const dialog = doc.createElement("dialog");
   dialog.className = "strata-root";
   dialog.setAttribute("aria-label", "Strata search");
@@ -3915,6 +4425,9 @@ function createSearchWindow({
   let loadingMore = false;
   let results = [];
   let rowElements = [];
+  let groupResults = [];
+  let groupRowElements = [];
+  let groupsSectionEl = null;
   let activeTerms = [];
   let hasMore = false;
   let loadMoreFn = null;
@@ -3927,6 +4440,8 @@ function createSearchWindow({
   let lastRendered = null;
   let pendingPinnedOpen = null;
   let suggestionItems = [];
+  let autoApplied = null;
+  let suppressAutoFix = false;
   let refreshTimer = null;
   let refreshToken = 0;
   let opening = false;
@@ -3963,18 +4478,58 @@ function createSearchWindow({
     }
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { legend, exclude, scopes, hidden, ignored, total, formTotal, closest, suggestions } = statusState;
-    for (let i = 0; i < legend.length; i += 1) {
-      if (i > 0) statusEl.append(doc.createTextNode(" "));
-      const span = doc.createElement("span");
-      span.className = `strata-mark strata-t${i % 8}`;
-      span.textContent = legend[i];
-      statusEl.append(span);
+    const {
+      legend,
+      exclude,
+      scopes,
+      hidden,
+      ignored,
+      total,
+      formTotal,
+      closest,
+      groupCount,
+      suggestions,
+      autoApplied: applied
+    } = statusState;
+    let hasLead = false;
+    if (applied && applied.items.length > 0) {
+      hasLead = true;
+      statusEl.append(doc.createTextNode("Showing results for "));
+      for (let i = 0; i < applied.items.length; i += 1) {
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const item = applied.items[i];
+        const span = doc.createElement("span");
+        const colorIdx = typeof item.index === "number" && item.index >= 0 ? item.index : i;
+        span.className = `strata-mark strata-t${colorIdx % 8}`;
+        span.textContent = item.suggestion;
+        statusEl.append(span);
+      }
+      statusEl.append(doc.createTextNode(" · "));
+      const revert = doc.createElement("span");
+      revert.className = "strata-revert";
+      revert.setAttribute("title", "Shift+Tab or click to search as typed");
+      const typedWords = applied.items.map((item) => item.term).join(" ");
+      revert.textContent = `search "${typedWords}" as typed`;
+      revert.addEventListener("click", (event) => {
+        event.stopPropagation?.();
+        revertAutoFix();
+      });
+      statusEl.append(revert);
+    } else {
+      for (let i = 0; i < legend.length; i += 1) {
+        hasLead = true;
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const span = doc.createElement("span");
+        span.className = `strata-mark strata-t${i % 8}`;
+        span.textContent = legend[i];
+        statusEl.append(span);
+      }
     }
-    const prefix = legend.length > 0 ? " · " : "";
+    const prefix = hasLead ? " · " : "";
     const exactTotal = total - formTotal;
     let countText = closest ? `${prefix}0 results · ${total} close` : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
     if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (!closest && groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
     if (suggestions.length > 0) {
       const missing = suggestions.map((item) => item.kind === "ref" ? `[[${item.term}]]` : `"${item.term}"`);
@@ -4008,7 +4563,18 @@ function createSearchWindow({
     statusState = { kind: isHint ? "hint" : "text", text };
     renderStatus();
   }
-  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, closest }) {
+  function setQueryStatus({
+    legend,
+    exclude,
+    scopes = [],
+    hidden = [],
+    ignored,
+    total,
+    formTotal = 0,
+    closest = false,
+    groupCount = 0,
+    autoApplied: applied = null
+  }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
@@ -4020,6 +4586,8 @@ function createSearchWindow({
       total,
       formTotal,
       closest: Boolean(closest),
+      groupCount,
+      autoApplied: applied,
       suggestions: []
     };
     renderStatus();
@@ -4047,7 +4615,30 @@ function createSearchWindow({
     });
   }
   function totalSelectableRows() {
-    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0);
+    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0) + groupResults.length;
+  }
+  function selectableAt(index) {
+    if (index < 0) return null;
+    if (mode === "saved") {
+      return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
+    }
+    if (index < results.length) {
+      return { kind: "result", el: rowElements[index], result: results[index], rank: index + 1, fromGroup: false };
+    }
+    if (hasMore && index === results.length) {
+      return { kind: "more", el: moreRowEl };
+    }
+    const groupIdx = index - results.length - (hasMore ? 1 : 0);
+    if (groupIdx >= 0 && groupIdx < groupResults.length) {
+      return {
+        kind: "result",
+        el: groupRowElements[groupIdx],
+        result: groupResults[groupIdx],
+        rank: results.length + groupIdx + 1,
+        fromGroup: true
+      };
+    }
+    return null;
   }
   function updateSelection(nextIndex, { scroll = false } = {}) {
     const count = totalSelectableRows();
@@ -4059,24 +4650,22 @@ function createSearchWindow({
     const clamped = Math.max(0, Math.min(count - 1, nextIndex));
     if (clamped === selectedIndex) return;
     cancelRefresh();
-    if (selectedIndex >= 0) {
-      const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-      if (prevEl) {
-        prevEl.classList.remove("strata-row-selected");
-        prevEl.setAttribute("aria-selected", "false");
-      }
+    const prev = selectableAt(selectedIndex);
+    if (prev?.el) {
+      prev.el.classList.remove("strata-row-selected");
+      prev.el.setAttribute("aria-selected", "false");
     }
     selectedIndex = clamped;
-    const nextEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-    if (nextEl) {
-      nextEl.classList.add("strata-row-selected");
-      nextEl.setAttribute("aria-selected", "true");
-      if (scroll && typeof nextEl.scrollIntoView === "function") {
-        nextEl.scrollIntoView({ block: "nearest" });
+    const next = selectableAt(selectedIndex);
+    if (next?.el) {
+      next.el.classList.add("strata-row-selected");
+      next.el.setAttribute("aria-selected", "true");
+      if (scroll && typeof next.el.scrollIntoView === "function") {
+        next.el.scrollIntoView({ block: "nearest" });
       }
     }
-    if (selectedIndex < results.length) {
-      preview?.show(results[selectedIndex], results[selectedIndex].terms || activeTerms);
+    if (next?.kind === "result") {
+      preview?.show(next.result, next.result.terms || activeTerms);
     } else {
       preview?.clear();
     }
@@ -4092,19 +4681,21 @@ function createSearchWindow({
     for (const ev of real) uids.push(ev.uid);
     return uids;
   }
-  function openEvidence(ev, sidebar, rowTerms = activeTerms) {
+  function openEvidence(ev, sidebar, rowTerms = activeTerms, meta = {}) {
     noteOpen(ev.uid);
     noteRecent();
+    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
     const terms = [...rowTerms];
     openTarget(roamApi, { uid: ev.uid, isPage: false }, sidebar);
     const flash = !sidebar && revealEnabled();
     close();
     if (flash) reveal.start({ resultUid: ev.uid, evidenceUids: [ev.uid], terms });
   }
-  async function openResult(result, sidebar) {
+  async function openResult(result, sidebar, meta = {}) {
     if (opening) return;
     noteOpen(result.uid);
     noteRecent();
+    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
     const plan = !sidebar && revealEnabled() ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...result.terms || activeTerms] } : null;
     const needsUnfold = Boolean(plan) && typeof searchSession.revealPlan === "function" && (result.evidence || []).some((ev) => ev?.uid && !ev.viaRef);
     if (needsUnfold) {
@@ -4122,7 +4713,9 @@ function createSearchWindow({
     close();
     if (plan) reveal.start(plan);
   }
-  function createRowElement(result, index) {
+  function createRowElement(result, indexOrGetter, { fromGroup = false, getRank = null } = {}) {
+    const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
+    const resolveRank = typeof getRank === "function" ? getRank : () => getIndex() + 1;
     const row = doc.createElement("div");
     row.className = "strata-row";
     row.setAttribute("role", "option");
@@ -4168,7 +4761,7 @@ function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openEvidence(ev, event.shiftKey, rowTerms);
+          openEvidence(ev, event.shiftKey, rowTerms, { rank: resolveRank(), fromGroup });
         });
         row.append(evEl);
       }
@@ -4180,11 +4773,11 @@ function createSearchWindow({
       }
     }
     row.addEventListener("mouseenter", () => {
-      updateSelection(index, { scroll: false });
+      updateSelection(getIndex(), { scroll: false });
     });
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      void openResult(result, event.shiftKey);
+      void openResult(result, event.shiftKey, { rank: resolveRank(), fromGroup });
     });
     return row;
   }
@@ -4222,9 +4815,13 @@ function createSearchWindow({
       const next = await loadMoreFn();
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
       const onMore = selectedIndex === prevCount;
+      const prevGroupIdx = selectedIndex > prevCount ? selectedIndex - prevCount - 1 : -1;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
+      }
+      if (groupsSectionEl) {
+        groupsSectionEl.remove();
       }
       const fragment = doc.createDocumentFragment();
       for (const item of next.results) {
@@ -4247,12 +4844,17 @@ function createSearchWindow({
         renderStatus();
       }
       renderMoreRow();
+      if (groupsSectionEl) {
+        listEl.append(groupsSectionEl);
+      }
       if (onMore) {
         selectedIndex = -1;
         updateSelection(prevCount, { scroll: true });
-      } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {
+      } else if (prevGroupIdx >= 0) {
+        selectedIndex = results.length + (hasMore ? 1 : 0) + prevGroupIdx;
+      } else if (selectedIndex >= totalSelectableRows() && totalSelectableRows() > 0) {
         selectedIndex = -1;
-        updateSelection(results.length - 1, { scroll: true });
+        updateSelection(totalSelectableRows() - 1, { scroll: true });
       }
     } catch (error) {
       if (!closed && myRunId === searchRunId) {
@@ -4268,6 +4870,9 @@ function createSearchWindow({
   function renderEmptyMessage(message) {
     listEl.replaceChildren();
     rowElements = [];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
     moreRowEl = null;
     selectedIndex = -1;
     preview?.clear();
@@ -4278,7 +4883,7 @@ function createSearchWindow({
       listEl.append(emptyEl);
     }
   }
-  function queryStatusFor(response, total, closest) {
+  function queryStatusFor(response, total, { closest = false, groupCount = 0 } = {}) {
     const query = response.query;
     return {
       legend: (query.terms || []).map((term) => term.kind === "ref" ? term.raw : term.term),
@@ -4290,8 +4895,39 @@ function createSearchWindow({
       hidden: response.hidden || [],
       ignored: query.ignored || [],
       total,
-      closest
+      closest,
+      groupCount
     };
+  }
+  function createGroupsSection(response, groups) {
+    const section = doc.createElement("div");
+    section.className = "strata-groups-section";
+    const intro = doc.createElement("div");
+    intro.className = "strata-groups-heading";
+    intro.textContent = (response.missingTerms || []).length === 1 ? `${missingReason(response)} Without it:` : "One word may be off. Each without one word:";
+    section.append(intro);
+    for (const group of groups) {
+      const heading = doc.createElement("div");
+      heading.className = "strata-group-heading";
+      heading.append(doc.createTextNode('Without "'));
+      const dropped = doc.createElement("span");
+      dropped.className = typeof group.termIndex === "number" && group.termIndex >= 0 ? `strata-mark strata-t${group.termIndex % 8} strata-dropped` : "strata-dropped";
+      dropped.textContent = group.without;
+      heading.append(dropped, doc.createTextNode('":'));
+      section.append(heading);
+      for (const item of group.results || []) {
+        const gIdx = groupResults.length;
+        groupResults.push(item);
+        const rowEl = createRowElement(
+          item,
+          () => results.length + (hasMore ? 1 : 0) + gIdx,
+          { fromGroup: true, getRank: () => results.length + gIdx + 1 }
+        );
+        groupRowElements.push(rowEl);
+        section.append(rowEl);
+      }
+    }
+    return section;
   }
   function missingReason(response) {
     const first = (response.missing || [])[0];
@@ -4306,14 +4942,19 @@ function createSearchWindow({
     if ((response.missingTerms || []).length > 0) return `No block or page has "${response.missingTerms[0]}".`;
     return `These words never meet within ${response.levels} levels.`;
   }
-  function renderResults(response, queryText) {
+  function renderResults(response, queryText, { autoApplied: applied = null } = {}) {
     mode = "results";
     cancelRefresh();
     results = [...response.results];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
+    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
     activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
     suggestionItems = [];
+    autoApplied = applied;
     lastRendered = { text: queryText, total: response.total, uids: results.slice(0, SEEN_MAX).map((item) => item.uid) };
     if ((response.missingScopes || []).length > 0) {
       lastRendered = null;
@@ -4325,21 +4966,42 @@ function createSearchWindow({
     if (activeTerms.length === 0) {
       lastRendered = null;
       if (response.query.exclude.length > 0 || (response.query.refExclude || []).length > 0 || (response.query.scopes || []).length > 0) {
-        setQueryStatus(queryStatusFor(response, 0, false));
+        setQueryStatus(queryStatusFor(response, 0));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
       renderEmptyMessage("");
       return;
     }
-    if (response.total === 0) {
-      setQueryStatus(queryStatusFor(response, 0, false));
+    if (response.total === 0 && responseGroups.length === 0) {
+      logger.noteSearch({
+        query: response.query,
+        total: 0,
+        exactTotal: 0,
+        formTotal: 0,
+        weak: Boolean(response.weak),
+        corrected: Boolean(applied)
+      });
+      setQueryStatus({ ...queryStatusFor(response, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
       return;
     }
+    const isClosest = Boolean(response.closest);
+    logger.noteSearch({
+      query: response.query,
+      total: isClosest ? 0 : response.total,
+      exactTotal: isClosest ? 0 : response.exactTotal,
+      formTotal: isClosest ? 0 : response.formTotal || 0,
+      weak: Boolean(response.weak),
+      corrected: Boolean(applied)
+    });
     setQueryStatus({
-      ...queryStatusFor(response, response.total, Boolean(response.closest)),
-      formTotal: response.formTotal || 0
+      ...queryStatusFor(response, response.total, {
+        closest: isClosest,
+        groupCount: isClosest ? 0 : responseGroups.length
+      }),
+      formTotal: response.formTotal || 0,
+      autoApplied: applied
     });
     listEl.replaceChildren();
     rowElements = [];
@@ -4347,10 +5009,10 @@ function createSearchWindow({
     formsHeadingShown = false;
     selectedIndex = -1;
     const fragment = doc.createDocumentFragment();
-    if (response.closest) {
+    if (isClosest) {
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
-      heading.textContent = response.missingTerms.length === 1 ? `${missingReason(response)} Without it:` : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
+      heading.textContent = (response.missingTerms || []).length === 1 ? `${missingReason(response)} Without it:` : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
       fragment.append(heading);
     }
     for (let i = 0; i < results.length; i += 1) {
@@ -4364,6 +5026,10 @@ function createSearchWindow({
     }
     listEl.append(fragment);
     renderMoreRow();
+    if (!isClosest && responseGroups.length > 0) {
+      groupsSectionEl = createGroupsSection(response, responseGroups);
+      listEl.append(groupsSectionEl);
+    }
     updateSelection(0, { scroll: false });
   }
   function searchOptions(currentSettings) {
@@ -4372,10 +5038,11 @@ function createSearchWindow({
       searchCode: currentSettings.searchCode,
       followRefs: currentSettings.followRefs,
       hiddenBranches: currentSettings.hiddenBranches ?? [],
-      wordForms: currentSettings.wordForms ?? true
+      wordForms: currentSettings.wordForms ?? true,
+      autocorrect: false
     };
   }
-  async function loadSuggestions(response, myRunId) {
+  async function loadSuggestions(response, myRunId, queryText, { allowAutoApply = true } = {}) {
     if (typeof searchSession.suggest !== "function") return;
     try {
       const out = await searchSession.suggest(response.query, {
@@ -4384,6 +5051,21 @@ function createSearchWindow({
       if (closed || myRunId !== searchRunId || !out || out.cancelled) return;
       const items = (out.items || []).filter((item) => item && item.suggestion);
       if (items.length === 0 || statusState.kind !== "query") return;
+      const autoItems = allowAutoApply && !suppressAutoFix ? items.filter((item) => item.kind === "word" && item.distance === 1) : [];
+      if (autoItems.length > 0) {
+        const correctedQuery = applySuggestions(queryText, autoItems);
+        if (correctedQuery !== queryText) {
+          const currentSettings = getSettings();
+          const fixed = await searchSession.search(correctedQuery, searchOptions(currentSettings));
+          if (closed || myRunId !== searchRunId || !fixed || fixed.cancelled) return;
+          const applied = { items: autoItems, typedText: queryText.trim(), correctedQuery };
+          renderResults(fixed, queryText.trim(), { autoApplied: applied });
+          if ((fixed.missing || []).length > 0) {
+            void loadSuggestions(fixed, myRunId, correctedQuery, { allowAutoApply: false });
+          }
+          return;
+        }
+      }
       suggestionItems = items;
       statusState.suggestions = items;
       renderStatus();
@@ -4391,12 +5073,23 @@ function createSearchWindow({
     }
   }
   function acceptSuggestions() {
-    if (suggestionItems.length === 0) return false;
-    const next = applySuggestions(input.value, suggestionItems);
+    const combined = [...autoApplied?.items || [], ...suggestionItems];
+    if (combined.length === 0) return false;
+    const next = applySuggestions(input.value, combined);
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     if (next === input.value) return true;
     input.value = next;
     void runSearch(next);
+    input.focus();
+    return true;
+  }
+  function revertAutoFix() {
+    if (!autoApplied) return false;
+    autoApplied = null;
+    suppressAutoFix = true;
+    void runSearch(input.value);
     input.focus();
     return true;
   }
@@ -4435,6 +5128,7 @@ function createSearchWindow({
     const myRunId = ++searchRunId;
     loadingMore = false;
     suggestionItems = [];
+    autoApplied = null;
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
@@ -4450,7 +5144,7 @@ function createSearchWindow({
       inFlight = false;
       renderResults(response, trimmed);
       void completePinnedOpen(trimmed, response);
-      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId);
+      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId, queryText);
     } catch (error) {
       if (closed || myRunId !== searchRunId) return;
       inFlight = false;
@@ -4494,6 +5188,8 @@ function createSearchWindow({
     activeTerms = [];
     lastRendered = null;
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     savedRows = buildSavedRows(
       settingsApi ? loadPinned(settingsApi) : [],
       storage ? loadRecent(storage, recentStorageKey) : []
@@ -4552,6 +5248,7 @@ function createSearchWindow({
     const row = savedRows[index];
     if (!row) return;
     pendingPinnedOpen = row.kind === "pinned" ? row.query : null;
+    suppressAutoFix = false;
     input.value = row.query;
     void runSearch(row.query);
     input.focus();
@@ -4600,6 +5297,7 @@ function createSearchWindow({
     clearDebounce();
     cancelRefresh();
     pendingPinnedOpen = null;
+    suppressAutoFix = false;
     const text = input.value;
     if (!text.trim()) {
       void runSearch("");
@@ -4623,7 +5321,12 @@ function createSearchWindow({
       void handlePinKey();
       return;
     }
-    if (event.key === "Tab" && !event.shiftKey && suggestionItems.length > 0) {
+    if (event.key === "Tab" && event.shiftKey && autoApplied) {
+      event.preventDefault();
+      revertAutoFix();
+      return;
+    }
+    if (event.key === "Tab" && !event.shiftKey && (autoApplied || suggestionItems.length > 0)) {
       event.preventDefault();
       acceptSuggestions();
       return;
@@ -4667,22 +5370,24 @@ function createSearchWindow({
         if (!event.shiftKey && !event.altKey) runSavedRow(selectedIndex);
         return;
       }
-      if (selectedIndex === results.length && hasMore) {
+      const chosen = selectableAt(selectedIndex);
+      if (chosen?.kind === "more") {
         void handleLoadMore();
         return;
       }
-      const selected = results[selectedIndex];
+      const selected = chosen?.kind === "result" ? chosen.result : null;
       if (!selected || !selected.uid) return;
       if (event.altKey) {
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
         noteOpen(selected.uid);
         noteRecent();
+        logger.noteCopy();
         void copyText(doc, win, ref, () => closed).then((ok) => {
           if (ok && !closed) flashMessage("Copied");
         });
         return;
       }
-      void openResult(selected, event.shiftKey);
+      void openResult(selected, event.shiftKey, { rank: chosen.rank, fromGroup: chosen.fromGroup });
     }
   }
   function cleanupAfterClose() {
@@ -4692,6 +5397,7 @@ function createSearchWindow({
     clearDebounce();
     clearCopyTimer();
     cancelRefresh();
+    logger.flush();
     searchSession.clearAllCaches();
     preview?.destroy();
     dialog.remove();
@@ -4732,6 +5438,33 @@ function createSearchWindow({
 
 // src/feature.js
 var SEARCH_COMMAND_LABEL = "Strata: Search across blocks";
+var COPY_STATS_COMMAND_LABEL = "Strata: Copy search stats";
+var CLEAR_LOG_COMMAND_LABEL = "Strata: Clear search log";
+async function copyStatsText(text) {
+  const win = globalThis.window;
+  if (win?.navigator?.clipboard?.writeText) {
+    try {
+      await win.navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+    }
+  }
+  const doc = globalThis.document;
+  if (!doc?.createElement || !doc.body) return false;
+  let area = null;
+  try {
+    area = doc.createElement("textarea");
+    area.value = text;
+    area.className = "strata-clipboard";
+    doc.body.append(area);
+    area.select();
+    return typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
+  } catch {
+    return false;
+  } finally {
+    area?.remove();
+  }
+}
 async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = {}) {
   let activeWindow = null;
   let session = null;
@@ -4753,6 +5486,11 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
       return null;
     }
   }
+  const searchLogger = createSearchLogger({
+    getStorage,
+    getKey: () => logKey(graphName()),
+    isEnabled: () => Boolean(readSettings(extensionAPI).searchLog)
+  });
   function getFrecency() {
     const storage = getStorage();
     if (!storage) return null;
@@ -4793,6 +5531,7 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
       settingsApi: extensionAPI.settings,
       graphName: graphName(),
       reveal,
+      searchLogger,
       onClose: () => {
         activeWindow = null;
       }
@@ -4805,8 +5544,24 @@ async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = 
       openWindow();
     }
   });
+  await lifecycle.command(extensionAPI.ui.commandPalette, {
+    label: COPY_STATS_COMMAND_LABEL,
+    callback: async () => {
+      searchLogger.flush();
+      const entries = loadLog(getStorage(), logKey(graphName()));
+      await copyStatsText(JSON.stringify(summarizeLog(entries), null, 2));
+    }
+  });
+  await lifecycle.command(extensionAPI.ui.commandPalette, {
+    label: CLEAR_LOG_COMMAND_LABEL,
+    callback: () => {
+      searchLogger.reset();
+      clearLog(getStorage(), logKey(graphName()));
+    }
+  });
   lifecycle.add(() => {
     closeWindow();
+    searchLogger.reset();
     reveal.clear();
     if (session) {
       session.clearAllCaches();

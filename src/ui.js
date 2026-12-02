@@ -4,8 +4,9 @@ import {
   recordOpen as recordFrecencyOpen,
   saveFrecency,
 } from "./frecency.js";
+import { createSearchLogger, logKey } from "./log.js";
 import { createPreviewController } from "./preview.js";
-import { parseQuery } from "./query.js";
+import { applySuggestions } from "./query.js";
 import {
   buildSavedRows,
   canPin,
@@ -116,43 +117,7 @@ function openTarget(roamApi, target, sidebar) {
   }
 }
 
-function refToken(original, title) {
-  if (original.startsWith("#[[")) return `#[[${title}]]`;
-  if (original.startsWith("#")) {
-    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
-  }
-  return `[[${title}]]`;
-}
-
-// Replaces the exact span of every suggested token in `text` and returns the new text.
-// items: [{ term, suggestion, kind }] as returned by session.suggest().
-export function applySuggestions(text, items) {
-  const words = new Map();
-  const refs = new Map();
-  for (const item of items || []) {
-    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
-    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
-    else words.set(item.term, item.suggestion);
-  }
-  const edits = [];
-  for (const span of parseQuery(text).spans) {
-    if (span.excluded || span.ignored) continue;
-    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
-      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
-    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
-      edits.push({
-        start: span.start,
-        end: span.end,
-        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase())),
-      });
-    }
-  }
-  let out = text;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
-  }
-  return out;
-}
+export { applySuggestions };
 
 export function createSearchWindow({
   doc = globalThis.document,
@@ -165,10 +130,16 @@ export function createSearchWindow({
   settingsApi = null,
   graphName = "",
   reveal = null,
+  searchLogger = null,
 }) {
   const settings = getSettings();
   const recentStorageKey = recentKey(graphName);
   const opensStorageKey = frecencyKey(graphName);
+  const logger = searchLogger || createSearchLogger({
+    storage,
+    key: logKey(graphName),
+    isEnabled: () => Boolean(getSettings().searchLog),
+  });
 
   const dialog = doc.createElement("dialog");
   dialog.className = "strata-root";
@@ -244,6 +215,9 @@ export function createSearchWindow({
   let loadingMore = false;
   let results = [];
   let rowElements = [];
+  let groupResults = [];
+  let groupRowElements = [];
+  let groupsSectionEl = null;
   let activeTerms = [];
   let hasMore = false;
   let loadMoreFn = null;
@@ -256,6 +230,8 @@ export function createSearchWindow({
   let lastRendered = null;
   let pendingPinnedOpen = null;
   let suggestionItems = [];
+  let autoApplied = null;
+  let suppressAutoFix = false;
   let refreshTimer = null;
   let refreshToken = 0;
   let opening = false;
@@ -297,22 +273,62 @@ export function createSearchWindow({
 
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { legend, exclude, scopes, hidden, ignored, total, formTotal, closest, suggestions } = statusState;
+    const {
+      legend,
+      exclude,
+      scopes,
+      hidden,
+      ignored,
+      total,
+      formTotal,
+      closest,
+      groupCount,
+      suggestions,
+      autoApplied: applied,
+    } = statusState;
 
-    for (let i = 0; i < legend.length; i += 1) {
-      if (i > 0) statusEl.append(doc.createTextNode(" "));
-      const span = doc.createElement("span");
-      span.className = `strata-mark strata-t${i % 8}`;
-      span.textContent = legend[i];
-      statusEl.append(span);
+    let hasLead = false;
+    if (applied && applied.items.length > 0) {
+      hasLead = true;
+      statusEl.append(doc.createTextNode("Showing results for "));
+      for (let i = 0; i < applied.items.length; i += 1) {
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const item = applied.items[i];
+        const span = doc.createElement("span");
+        const colorIdx = typeof item.index === "number" && item.index >= 0 ? item.index : i;
+        span.className = `strata-mark strata-t${colorIdx % 8}`;
+        span.textContent = item.suggestion;
+        statusEl.append(span);
+      }
+      statusEl.append(doc.createTextNode(" · "));
+      const revert = doc.createElement("span");
+      revert.className = "strata-revert";
+      revert.setAttribute("title", "Shift+Tab or click to search as typed");
+      const typedWords = applied.items.map((item) => item.term).join(" ");
+      revert.textContent = `search "${typedWords}" as typed`;
+      revert.addEventListener("click", (event) => {
+        event.stopPropagation?.();
+        revertAutoFix();
+      });
+      statusEl.append(revert);
+    } else {
+      for (let i = 0; i < legend.length; i += 1) {
+        hasLead = true;
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const span = doc.createElement("span");
+        span.className = `strata-mark strata-t${i % 8}`;
+        span.textContent = legend[i];
+        statusEl.append(span);
+      }
     }
 
-    const prefix = legend.length > 0 ? " · " : "";
+    const prefix = hasLead ? " · " : "";
     const exactTotal = total - formTotal;
     let countText = closest
       ? `${prefix}0 results · ${total} close`
       : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
     if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (!closest && groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
 
     if (suggestions.length > 0) {
@@ -353,7 +369,18 @@ export function createSearchWindow({
     renderStatus();
   }
 
-  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, closest }) {
+  function setQueryStatus({
+    legend,
+    exclude,
+    scopes = [],
+    hidden = [],
+    ignored,
+    total,
+    formTotal = 0,
+    closest = false,
+    groupCount = 0,
+    autoApplied: applied = null,
+  }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
@@ -365,6 +392,8 @@ export function createSearchWindow({
       total,
       formTotal,
       closest: Boolean(closest),
+      groupCount,
+      autoApplied: applied,
       suggestions: [],
     };
     renderStatus();
@@ -396,7 +425,31 @@ export function createSearchWindow({
   }
 
   function totalSelectableRows() {
-    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0);
+    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0) + groupResults.length;
+  }
+
+  function selectableAt(index) {
+    if (index < 0) return null;
+    if (mode === "saved") {
+      return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
+    }
+    if (index < results.length) {
+      return { kind: "result", el: rowElements[index], result: results[index], rank: index + 1, fromGroup: false };
+    }
+    if (hasMore && index === results.length) {
+      return { kind: "more", el: moreRowEl };
+    }
+    const groupIdx = index - results.length - (hasMore ? 1 : 0);
+    if (groupIdx >= 0 && groupIdx < groupResults.length) {
+      return {
+        kind: "result",
+        el: groupRowElements[groupIdx],
+        result: groupResults[groupIdx],
+        rank: results.length + groupIdx + 1,
+        fromGroup: true,
+      };
+    }
+    return null;
   }
 
   function updateSelection(nextIndex, { scroll = false } = {}) {
@@ -410,26 +463,24 @@ export function createSearchWindow({
     if (clamped === selectedIndex) return;
     cancelRefresh();
 
-    if (selectedIndex >= 0) {
-      const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-      if (prevEl) {
-        prevEl.classList.remove("strata-row-selected");
-        prevEl.setAttribute("aria-selected", "false");
-      }
+    const prev = selectableAt(selectedIndex);
+    if (prev?.el) {
+      prev.el.classList.remove("strata-row-selected");
+      prev.el.setAttribute("aria-selected", "false");
     }
 
     selectedIndex = clamped;
-    const nextEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-    if (nextEl) {
-      nextEl.classList.add("strata-row-selected");
-      nextEl.setAttribute("aria-selected", "true");
-      if (scroll && typeof nextEl.scrollIntoView === "function") {
-        nextEl.scrollIntoView({ block: "nearest" });
+    const next = selectableAt(selectedIndex);
+    if (next?.el) {
+      next.el.classList.add("strata-row-selected");
+      next.el.setAttribute("aria-selected", "true");
+      if (scroll && typeof next.el.scrollIntoView === "function") {
+        next.el.scrollIntoView({ block: "nearest" });
       }
     }
 
-    if (selectedIndex < results.length) {
-      preview?.show(results[selectedIndex], results[selectedIndex].terms || activeTerms);
+    if (next?.kind === "result") {
+      preview?.show(next.result, next.result.terms || activeTerms);
     } else {
       preview?.clear();
     }
@@ -448,9 +499,10 @@ export function createSearchWindow({
     return uids;
   }
 
-  function openEvidence(ev, sidebar, rowTerms = activeTerms) {
+  function openEvidence(ev, sidebar, rowTerms = activeTerms, meta = {}) {
     noteOpen(ev.uid);
     noteRecent();
+    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
     const terms = [...rowTerms];
     openTarget(roamApi, { uid: ev.uid, isPage: false }, sidebar);
     const flash = !sidebar && revealEnabled();
@@ -460,10 +512,11 @@ export function createSearchWindow({
 
   // Unfold plan and flash run only for the main window. The unfold path is computed
   // before close() because closing clears the outline caches it walks.
-  async function openResult(result, sidebar) {
+  async function openResult(result, sidebar, meta = {}) {
     if (opening) return;
     noteOpen(result.uid);
     noteRecent();
+    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
     const plan = !sidebar && revealEnabled()
       ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...(result.terms || activeTerms)] }
       : null;
@@ -487,7 +540,9 @@ export function createSearchWindow({
     if (plan) reveal.start(plan);
   }
 
-  function createRowElement(result, index) {
+  function createRowElement(result, indexOrGetter, { fromGroup = false, getRank = null } = {}) {
+    const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
+    const resolveRank = typeof getRank === "function" ? getRank : () => getIndex() + 1;
     const row = doc.createElement("div");
     row.className = "strata-row";
     row.setAttribute("role", "option");
@@ -540,7 +595,7 @@ export function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openEvidence(ev, event.shiftKey, rowTerms);
+          openEvidence(ev, event.shiftKey, rowTerms, { rank: resolveRank(), fromGroup });
         });
         row.append(evEl);
       }
@@ -554,12 +609,12 @@ export function createSearchWindow({
     }
 
     row.addEventListener("mouseenter", () => {
-      updateSelection(index, { scroll: false });
+      updateSelection(getIndex(), { scroll: false });
     });
 
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      void openResult(result, event.shiftKey);
+      void openResult(result, event.shiftKey, { rank: resolveRank(), fromGroup });
     });
 
     return row;
@@ -603,9 +658,13 @@ export function createSearchWindow({
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
 
       const onMore = selectedIndex === prevCount;
+      const prevGroupIdx = selectedIndex > prevCount ? selectedIndex - prevCount - 1 : -1;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
+      }
+      if (groupsSectionEl) {
+        groupsSectionEl.remove();
       }
 
       const fragment = doc.createDocumentFragment();
@@ -629,13 +688,18 @@ export function createSearchWindow({
         renderStatus();
       }
       renderMoreRow();
+      if (groupsSectionEl) {
+        listEl.append(groupsSectionEl);
+      }
 
       if (onMore) {
         selectedIndex = -1;
         updateSelection(prevCount, { scroll: true });
-      } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {
+      } else if (prevGroupIdx >= 0) {
+        selectedIndex = results.length + (hasMore ? 1 : 0) + prevGroupIdx;
+      } else if (selectedIndex >= totalSelectableRows() && totalSelectableRows() > 0) {
         selectedIndex = -1;
-        updateSelection(results.length - 1, { scroll: true });
+        updateSelection(totalSelectableRows() - 1, { scroll: true });
       }
     } catch (error) {
       if (!closed && myRunId === searchRunId) {
@@ -652,6 +716,9 @@ export function createSearchWindow({
   function renderEmptyMessage(message) {
     listEl.replaceChildren();
     rowElements = [];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
     moreRowEl = null;
     selectedIndex = -1;
     preview?.clear();
@@ -663,7 +730,7 @@ export function createSearchWindow({
     }
   }
 
-  function queryStatusFor(response, total, closest) {
+  function queryStatusFor(response, total, { closest = false, groupCount = 0 } = {}) {
     const query = response.query;
     return {
       legend: (query.terms || []).map((term) => (term.kind === "ref" ? term.raw : term.term)),
@@ -676,7 +743,47 @@ export function createSearchWindow({
       ignored: query.ignored || [],
       total,
       closest,
+      groupCount,
     };
+  }
+
+  function createGroupsSection(response, groups) {
+    const section = doc.createElement("div");
+    section.className = "strata-groups-section";
+
+    const intro = doc.createElement("div");
+    intro.className = "strata-groups-heading";
+    intro.textContent = (response.missingTerms || []).length === 1
+      ? `${missingReason(response)} Without it:`
+      : "One word may be off. Each without one word:";
+    section.append(intro);
+
+    for (const group of groups) {
+      const heading = doc.createElement("div");
+      heading.className = "strata-group-heading";
+      heading.append(doc.createTextNode('Without "'));
+      const dropped = doc.createElement("span");
+      dropped.className = typeof group.termIndex === "number" && group.termIndex >= 0
+        ? `strata-mark strata-t${group.termIndex % 8} strata-dropped`
+        : "strata-dropped";
+      dropped.textContent = group.without;
+      heading.append(dropped, doc.createTextNode('":'));
+      section.append(heading);
+
+      for (const item of group.results || []) {
+        const gIdx = groupResults.length;
+        groupResults.push(item);
+        const rowEl = createRowElement(
+          item,
+          () => results.length + (hasMore ? 1 : 0) + gIdx,
+          { fromGroup: true, getRank: () => results.length + gIdx + 1 },
+        );
+        groupRowElements.push(rowEl);
+        section.append(rowEl);
+      }
+    }
+
+    return section;
   }
 
   function missingReason(response) {
@@ -695,14 +802,19 @@ export function createSearchWindow({
     return `These words never meet within ${response.levels} levels.`;
   }
 
-  function renderResults(response, queryText) {
+  function renderResults(response, queryText, { autoApplied: applied = null } = {}) {
     mode = "results";
     cancelRefresh();
     results = [...response.results];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
+    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
     activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
     suggestionItems = [];
+    autoApplied = applied;
     lastRendered = { text: queryText, total: response.total, uids: results.slice(0, SEEN_MAX).map((item) => item.uid) };
 
     if ((response.missingScopes || []).length > 0) {
@@ -723,7 +835,7 @@ export function createSearchWindow({
         || (response.query.refExclude || []).length > 0
         || (response.query.scopes || []).length > 0
       ) {
-        setQueryStatus(queryStatusFor(response, 0, false));
+        setQueryStatus(queryStatusFor(response, 0));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
@@ -731,15 +843,37 @@ export function createSearchWindow({
       return;
     }
 
-    if (response.total === 0) {
-      setQueryStatus(queryStatusFor(response, 0, false));
+    if (response.total === 0 && responseGroups.length === 0) {
+      logger.noteSearch({
+        query: response.query,
+        total: 0,
+        exactTotal: 0,
+        formTotal: 0,
+        weak: Boolean(response.weak),
+        corrected: Boolean(applied),
+      });
+      setQueryStatus({ ...queryStatusFor(response, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
       return;
     }
 
+    const isClosest = Boolean(response.closest);
+    logger.noteSearch({
+      query: response.query,
+      total: isClosest ? 0 : response.total,
+      exactTotal: isClosest ? 0 : response.exactTotal,
+      formTotal: isClosest ? 0 : (response.formTotal || 0),
+      weak: Boolean(response.weak),
+      corrected: Boolean(applied),
+    });
+
     setQueryStatus({
-      ...queryStatusFor(response, response.total, Boolean(response.closest)),
+      ...queryStatusFor(response, response.total, {
+        closest: isClosest,
+        groupCount: isClosest ? 0 : responseGroups.length,
+      }),
       formTotal: response.formTotal || 0,
+      autoApplied: applied,
     });
 
     listEl.replaceChildren();
@@ -749,10 +883,10 @@ export function createSearchWindow({
     selectedIndex = -1;
 
     const fragment = doc.createDocumentFragment();
-    if (response.closest) {
+    if (isClosest) {
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
-      heading.textContent = response.missingTerms.length === 1
+      heading.textContent = (response.missingTerms || []).length === 1
         ? `${missingReason(response)} Without it:`
         : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
       fragment.append(heading);
@@ -769,6 +903,12 @@ export function createSearchWindow({
     }
     listEl.append(fragment);
     renderMoreRow();
+
+    if (!isClosest && responseGroups.length > 0) {
+      groupsSectionEl = createGroupsSection(response, responseGroups);
+      listEl.append(groupsSectionEl);
+    }
+
     updateSelection(0, { scroll: false });
   }
 
@@ -779,10 +919,11 @@ export function createSearchWindow({
       followRefs: currentSettings.followRefs,
       hiddenBranches: currentSettings.hiddenBranches ?? [],
       wordForms: currentSettings.wordForms ?? true,
+      autocorrect: false,
     };
   }
 
-  async function loadSuggestions(response, myRunId) {
+  async function loadSuggestions(response, myRunId, queryText, { allowAutoApply = true } = {}) {
     if (typeof searchSession.suggest !== "function") return;
     try {
       const out = await searchSession.suggest(response.query, {
@@ -791,6 +932,25 @@ export function createSearchWindow({
       if (closed || myRunId !== searchRunId || !out || out.cancelled) return;
       const items = (out.items || []).filter((item) => item && item.suggestion);
       if (items.length === 0 || statusState.kind !== "query") return;
+
+      const autoItems = allowAutoApply && !suppressAutoFix
+        ? items.filter((item) => item.kind === "word" && item.distance === 1)
+        : [];
+      if (autoItems.length > 0) {
+        const correctedQuery = applySuggestions(queryText, autoItems);
+        if (correctedQuery !== queryText) {
+          const currentSettings = getSettings();
+          const fixed = await searchSession.search(correctedQuery, searchOptions(currentSettings));
+          if (closed || myRunId !== searchRunId || !fixed || fixed.cancelled) return;
+          const applied = { items: autoItems, typedText: queryText.trim(), correctedQuery };
+          renderResults(fixed, queryText.trim(), { autoApplied: applied });
+          if ((fixed.missing || []).length > 0) {
+            void loadSuggestions(fixed, myRunId, correctedQuery, { allowAutoApply: false });
+          }
+          return;
+        }
+      }
+
       suggestionItems = items;
       statusState.suggestions = items;
       renderStatus();
@@ -800,12 +960,24 @@ export function createSearchWindow({
   }
 
   function acceptSuggestions() {
-    if (suggestionItems.length === 0) return false;
-    const next = applySuggestions(input.value, suggestionItems);
+    const combined = [...(autoApplied?.items || []), ...suggestionItems];
+    if (combined.length === 0) return false;
+    const next = applySuggestions(input.value, combined);
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     if (next === input.value) return true;
     input.value = next;
     void runSearch(next);
+    input.focus();
+    return true;
+  }
+
+  function revertAutoFix() {
+    if (!autoApplied) return false;
+    autoApplied = null;
+    suppressAutoFix = true;
+    void runSearch(input.value);
     input.focus();
     return true;
   }
@@ -848,6 +1020,7 @@ export function createSearchWindow({
     const myRunId = ++searchRunId;
     loadingMore = false;
     suggestionItems = [];
+    autoApplied = null;
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
@@ -864,7 +1037,7 @@ export function createSearchWindow({
       inFlight = false;
       renderResults(response, trimmed);
       void completePinnedOpen(trimmed, response);
-      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId);
+      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId, queryText);
     } catch (error) {
       if (closed || myRunId !== searchRunId) return;
       inFlight = false;
@@ -914,6 +1087,8 @@ export function createSearchWindow({
     activeTerms = [];
     lastRendered = null;
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     savedRows = buildSavedRows(
       settingsApi ? loadPinned(settingsApi) : [],
       storage ? loadRecent(storage, recentStorageKey) : [],
@@ -977,6 +1152,7 @@ export function createSearchWindow({
     const row = savedRows[index];
     if (!row) return;
     pendingPinnedOpen = row.kind === "pinned" ? row.query : null;
+    suppressAutoFix = false;
     input.value = row.query;
     void runSearch(row.query);
     input.focus();
@@ -1027,6 +1203,7 @@ export function createSearchWindow({
     clearDebounce();
     cancelRefresh();
     pendingPinnedOpen = null;
+    suppressAutoFix = false;
     const text = input.value;
     if (!text.trim()) {
       void runSearch("");
@@ -1054,7 +1231,13 @@ export function createSearchWindow({
       return;
     }
 
-    if (event.key === "Tab" && !event.shiftKey && suggestionItems.length > 0) {
+    if (event.key === "Tab" && event.shiftKey && autoApplied) {
+      event.preventDefault();
+      revertAutoFix();
+      return;
+    }
+
+    if (event.key === "Tab" && !event.shiftKey && (autoApplied || suggestionItems.length > 0)) {
       event.preventDefault();
       acceptSuggestions();
       return;
@@ -1105,25 +1288,27 @@ export function createSearchWindow({
         return;
       }
 
-      if (selectedIndex === results.length && hasMore) {
+      const chosen = selectableAt(selectedIndex);
+      if (chosen?.kind === "more") {
         void handleLoadMore();
         return;
       }
 
-      const selected = results[selectedIndex];
+      const selected = chosen?.kind === "result" ? chosen.result : null;
       if (!selected || !selected.uid) return;
 
       if (event.altKey) {
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
         noteOpen(selected.uid);
         noteRecent();
+        logger.noteCopy();
         void copyText(doc, win, ref, () => closed).then((ok) => {
           if (ok && !closed) flashMessage("Copied");
         });
         return;
       }
 
-      void openResult(selected, event.shiftKey);
+      void openResult(selected, event.shiftKey, { rank: chosen.rank, fromGroup: chosen.fromGroup });
     }
   }
 
@@ -1134,6 +1319,7 @@ export function createSearchWindow({
     clearDebounce();
     clearCopyTimer();
     cancelRefresh();
+    logger.flush();
     searchSession.clearAllCaches();
     preview?.destroy();
     dialog.remove();

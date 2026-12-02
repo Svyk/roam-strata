@@ -130,12 +130,24 @@
 }
 
 .strata-closest-heading,
+.strata-groups-heading,
 .strata-forms-heading {
   padding: 6px 14px 8px;
   font-size: 12px;
   line-height: 1.4;
   color: var(--strata-muted);
   border-bottom: 1px solid var(--strata-border);
+}
+
+.strata-group-heading {
+  padding: 8px 14px 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--strata-muted);
+}
+
+.strata-dropped {
+  text-decoration: line-through;
 }
 
 .strata-empty {
@@ -263,6 +275,12 @@
 
 .strata-suggest {
   color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.strata-revert {
+  color: var(--strata-muted);
   text-decoration: underline;
   cursor: pointer;
 }

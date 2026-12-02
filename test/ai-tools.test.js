@@ -10,6 +10,7 @@ import {
   MAX_GUIDE_LENGTH,
   MAX_TEXT_LENGTH,
 } from "../src/ai-tools.js";
+import { isPatternTerm } from "../src/query.js";
 import { createSearchSession } from "../src/search.js";
 
 function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, followRefs: true }, refPairs = []) {
@@ -39,10 +40,12 @@ function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, follo
       return { parents: new Map(parents), referrers: clonedRefs, codeBlocks: new Set(codeBlocks) };
     },
     async scanTerm(term) {
-      const needle = term.toLowerCase();
+      const isPattern = isPatternTerm(term);
+      const re = isPattern ? new RegExp(term.pattern, "i") : null;
+      const needle = isPattern ? "" : term.toLowerCase();
       const out = { blocks: [], blockTexts: [], blockTimes: [], pages: [], pageTexts: [], pageTimes: [] };
       for (const n of nodes.values()) {
-        if (n.text.toLowerCase().includes(needle)) {
+        if (isPattern ? re.test(n.text) : n.text.toLowerCase().includes(needle)) {
           const side = n.isPage ? "page" : "block";
           out[`${side}s`].push(n.id);
           out[`${side}Texts`].push(n.text);
@@ -117,6 +120,7 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
   assert.match(entry.guide, /blocks under it/i);
   assert.match(entry.guide, /via_reference/);
   assert.match(entry.guide, /closest/);
+  assert.match(entry.guide, /groups/);
   assert.match(entry.description, /blocks under it/i);
 
   assert.equal(entry.tools.length, 1);
@@ -148,6 +152,11 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
         default: 10,
         description: tool.parameters.properties.limit.description,
       },
+      autocorrect: {
+        type: "boolean",
+        default: true,
+        description: tool.parameters.properties.autocorrect.description,
+      },
     },
     required: ["query"],
     additionalProperties: false,
@@ -176,6 +185,7 @@ test("strata_search refuses invalid parameters instead of coercing them", async 
     { query: "pepper", limit: 0 },
     { query: "pepper", limit: 26 },
     { query: "pepper", limit: 2.5 },
+    { query: "pepper", autocorrect: "yes" },
     { query: "pepper", extra: true },
   ];
 
@@ -371,10 +381,12 @@ test("strata_search reports via_reference on reference evidence and honors follo
   assert.equal(withoutRefs.total, 0);
   assert.deepEqual(withoutRefs.results, []);
   assert.deepEqual(withoutRefs.closest, []);
+  assert.equal("groups" in withoutRefs, false);
 });
 
-test("strata_search returns closest with without when total is 0 and respects limit", async () => {
-  const runtime = makeRuntime([
+test("v0.4 strata_search returns closest (merged near misses) when total is 0 and groups on weak non-zero searches", async () => {
+  // Zero exact results -> v0.3.1 closest merged by points, respecting limit, no groups
+  const zeroRuntime = makeRuntime([
     { id: 1, uid: "pg1", text: "Page 1", isPage: true },
     { id: 2, uid: "b2", text: "alpha beta", parentId: 1 },
     { id: 10, uid: "pg2", text: "Page 2", isPage: true },
@@ -382,13 +394,14 @@ test("strata_search returns closest with without when total is 0 and respects li
     { id: 20, uid: "pg3", text: "Page 3", isPage: true },
     { id: 21, uid: "b21", text: "alpha gamma", parentId: 20 },
   ]);
-  const [tool] = createStrataExtensionTools({ runtime, version: "0.2.0" }).tools;
+  const [zeroTool] = createStrataExtensionTools({ runtime: zeroRuntime, version: "0.4.0" }).tools;
 
-  const out = await tool.execute({ query: "alpha beta gamma", limit: 2 });
+  const out = await zeroTool.execute({ query: "alpha beta gamma", limit: 2 });
   assert.equal(out.ok, true);
   assert.equal(out.total, 0);
   assert.deepEqual(out.results, []);
   assert.deepEqual(out.missing, []);
+  assert.equal("groups" in out, false);
   assert.equal(out.closest.length, 2);
   assert.deepEqual(
     out.closest.map((r) => ({ uid: r.uid, without: r.without, points: r.points })),
@@ -398,14 +411,49 @@ test("strata_search returns closest with without when total is 0 and respects li
     ],
   );
 
-  const oneMissing = await tool.execute({ query: "alpha beta zzq" });
+  // One missing term -> closest drops only that term
+  const oneMissing = await zeroTool.execute({ query: "alpha beta zzq" });
   assert.equal(oneMissing.ok, true);
   assert.equal(oneMissing.total, 0);
   assert.deepEqual(oneMissing.results, []);
   assert.deepEqual(oneMissing.missing, ["zzq"]);
+  assert.equal("groups" in oneMissing, false);
   assert.equal(oneMissing.closest.length, 1);
   assert.equal(oneMissing.closest[0].uid, "b2");
   assert.equal(oneMissing.closest[0].without, "zzq");
+
+  // Weak exact result (< 50 points) -> returns results AND groups (capped at 5 per group), omits closest
+  const weakNodes = [
+    { id: 1, uid: "pgWeak", text: "Weak Page", isPage: true },
+    { id: 2, uid: "wa1", text: "mid", parentId: 1 },
+    { id: 3, uid: "wa2", text: "alpha", parentId: 2 },
+    { id: 4, uid: "wb1", text: "mid", parentId: 1 },
+    { id: 5, uid: "wb2", text: "beta", parentId: 4 },
+    { id: 6, uid: "wc1", text: "mid", parentId: 1 },
+    { id: 7, uid: "wc2", text: "gamma", parentId: 6 },
+    { id: 10, uid: "pg1", text: "Page 1", isPage: true },
+    { id: 20, uid: "pg2", text: "Page 2", isPage: true },
+    { id: 30, uid: "pg3", text: "Page 3", isPage: true },
+  ];
+  for (let i = 0; i < 6; i += 1) {
+    weakNodes.push({ id: 100 + i, uid: `ab${i}`, text: "alpha beta", parentId: 10 });
+  }
+  weakNodes.push({ id: 200, uid: "bg0", text: "beta gamma", parentId: 20 });
+  weakNodes.push({ id: 300, uid: "ag0", text: "alpha only", parentId: 30 });
+  weakNodes.push({ id: 301, uid: "ag0c", text: "gamma child", parentId: 300 });
+
+  const [weakTool] = createStrataExtensionTools({ runtime: makeRuntime(weakNodes), version: "0.4.0" }).tools;
+  const weakOut = await weakTool.execute({ query: "alpha beta gamma", limit: 2 });
+  assert.equal(weakOut.ok, true);
+  assert.equal(weakOut.total, 1);
+  assert.equal(weakOut.results.length, 1);
+  assert.equal(weakOut.results[0].uid, "pgWeak");
+  assert.equal(weakOut.results[0].points, 30);
+  assert.equal("closest" in weakOut, false);
+  assert.equal(weakOut.groups.length, 3);
+  assert.deepEqual(weakOut.groups.map((g) => g.without), ["alpha", "gamma", "beta"]);
+  assert.equal(weakOut.groups[1].results.length, 5, "each group caps at 5 regardless of tool limit");
+  assert.equal(weakOut.groups[0].results[0].uid, "bg0");
 });
 
 test("v0.3 guide stays under 900 characters and names the new syntax and the 1-point mark", () => {
@@ -493,11 +541,21 @@ test("v0.3 strata_search returns did-you-mean suggestions and refs, and never us
   const typo = await spiedTool.execute({ query: "ezetimbe" });
   assert.equal(seen.frecency, false);
   assert.equal(seen.standalone, true);
-  assert.equal(typo.total, 0);
-  assert.deepEqual(typo.missing, ["ezetimbe"]);
-  assert.deepEqual(typo.suggestions, { ezetimbe: "ezetimibe" });
+  assert.equal(seen.autocorrect, true);
+  assert.equal(typo.total, 1);
+  assert.deepEqual(typo.corrected, { ezetimbe: "ezetimibe" });
+  assert.equal(typo.results[0].uid, "b2");
+  assert.deepEqual(typo.suggestions, {});
+
+  const noFix = await spiedTool.execute({ query: "ezetimbe", autocorrect: false });
+  assert.equal(seen.autocorrect, false);
+  assert.equal(noFix.total, 0);
+  assert.deepEqual(noFix.missing, ["ezetimbe"]);
+  assert.deepEqual(noFix.corrected, {});
+  assert.deepEqual(noFix.suggestions, { ezetimbe: "ezetimibe" });
 
   const refTypo = await tool.execute({ query: "stew [[Recipe]]" });
+  assert.deepEqual(refTypo.corrected, {});
   assert.deepEqual(refTypo.suggestions, { Recipe: "Recipes" });
   assert.deepEqual(refTypo.query.refs, ["Recipe"]);
 });

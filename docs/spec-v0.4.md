@@ -53,6 +53,27 @@ misremember a note still find it, measured by the recall simulations below, with
   above); `closest` is removed from the output (documented as a breaking change in the CHANGELOG and README).
 - Pinned refresh (`uidsOnly`) ignores groups.
 
+### §2.1 amendment after live eval
+
+Live evaluation on the 249k-node graph (200 queries per scenario) showed that when a search has zero exact (and
+v0.3.1 forms) results, the v0.3.1 merged near-miss list ranks the target higher than per-word groups (`title`
+regressed 68.5 % → 65.0 % S@10 and `intrusion` MRR regressed 0.146 → 0.133 under groups for zero-result queries,
+while `intrusion` S@10 rose 27.5 % → 32.5 % from weak exact-result queries). Groups help only when some exact
+(or forms) results exist but are weak:
+
+1. **Zero exact and forms results (`total === 0`)**: restore the v0.3.1 near-miss behavior for 3+ included terms
+   with at most one missing term — all drop-one runs merged by points via `mergeNearMissRuns` (including the
+   one-missing-term rule), heading `No block gathers all N words. Closest, each missing one:` (or the v0.3
+   missing-word sentence when one term appears nowhere), status line `0 results · N close`, rows tagged with
+   `without`, and `strata_search` returning `closest` (`[]` when none). `weak` is `false` and `groups` is not
+   built.
+2. **Weak exact or forms results (`total > 0` and best `points < 50`)**: show the per-word groups after the exact
+   (and forms) results as specified in §2 (`One word may be off. Each without one word:`, `Without "<word>":` with
+   the dropped word struck through, up to 5 deduped rows per group ordered by top points, status `N results · M
+   groups`, `strata_search` returning `groups: [{ without, results }]`). `closest` is omitted when `total > 0`.
+3. **AI tool compatibility**: `closest` stays on zero-result `strata_search` responses and `groups` is added on
+   weak non-zero responses; there is no breaking removal of `closest`.
+
 ## 3. `-ies` / `-y` word forms
 
 - In the word-forms pass (v0.3.1), a plain word ending in consonant + `ies`/`ied` whose stem would have exactly

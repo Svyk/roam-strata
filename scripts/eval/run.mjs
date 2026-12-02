@@ -5,8 +5,18 @@ import { basename, dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
-import { STOP_WORDS } from "../../src/query.js";
+import { isPatternTerm, STOP_WORDS } from "../../src/query.js";
 import { createSearchSession } from "../../src/search.js";
+import { osaDistance } from "../../src/suggest.js";
+
+export const SCENARIO_NAMES = Object.freeze([
+  "precise",
+  "gist",
+  "form",
+  "typo",
+  "intrusion",
+  "title",
+]);
 
 // Keep ranking key names in one constant so host can reconcile if src/engine.js names differ.
 export const ORDER_VARIANTS = Object.freeze([
@@ -181,13 +191,15 @@ export function createSnapshotAdapter(snapshot) {
     },
 
     async scanTerm(term) {
-      const needle = String(term).toLowerCase();
+      const isPattern = isPatternTerm(term);
+      const re = isPattern ? new RegExp(term.pattern, "i") : null;
+      const needle = isPattern ? "" : String(term).toLowerCase();
       const blocks = [];
       const blockTexts = [];
       const blockTimes = [];
       for (let i = 0; i < blocksList.length; i += 1) {
         const b = blocksList[i];
-        if (b.lowerText.includes(needle)) {
+        if (isPattern ? re.test(b.text) : b.lowerText.includes(needle)) {
           blocks.push(b.id);
           blockTexts.push(b.text);
           blockTimes.push(b.time);
@@ -199,7 +211,7 @@ export function createSnapshotAdapter(snapshot) {
       const pageTimes = [];
       for (let i = 0; i < pagesList.length; i += 1) {
         const p = pagesList[i];
-        if (p.lowerText.includes(needle)) {
+        if (isPattern ? re.test(p.text) : p.lowerText.includes(needle)) {
           pages.push(p.id);
           pageTexts.push(p.text);
           pageTimes.push(p.time);
@@ -321,7 +333,7 @@ export function outlineLca(nodeIds, parents) {
   return prefix.length > 0 ? prefix[prefix.length - 1] : null;
 }
 
-export function buildSnapshotGraph(snapshot, { maxDfRatio = 0.01 } = {}) {
+export function buildSnapshotGraph(snapshot, { minDfRatio = 0, maxDfRatio = 0.01 } = {}) {
   if (!snapshot || !Array.isArray(snapshot.nodes)) {
     throw new TypeError("Snapshot must be an object with a nodes array");
   }
@@ -373,14 +385,16 @@ export function buildSnapshotGraph(snapshot, { maxDfRatio = 0.01 } = {}) {
   }
 
   const nodeCount = nodeById.size;
-  const maxDf = Math.max(1, Math.floor(nodeCount * maxDfRatio));
+  const minDf = minDfRatio > 0 ? Math.max(1, Math.ceil(nodeCount * minDfRatio)) : 1;
+  const maxDf = Math.max(minDf, Math.floor(nodeCount * maxDfRatio));
 
   const eligibleWordsById = new Map();
   for (const [id, words] of wordsById) {
     const kept = [];
     for (let i = 0; i < words.length; i += 1) {
       const w = words[i];
-      if ((df.get(w) || 0) <= maxDf) kept.push(w);
+      const freq = df.get(w) || 0;
+      if (freq >= minDf && freq <= maxDf) kept.push(w);
     }
     eligibleWordsById.set(id, kept);
   }
@@ -391,7 +405,9 @@ export function buildSnapshotGraph(snapshot, { maxDfRatio = 0.01 } = {}) {
     parents,
     children,
     codeBlocks,
+    wordsById,
     df,
+    minDf,
     maxDf,
     eligibleWordsById,
   };
@@ -615,12 +631,13 @@ export function generateQueries(
     count = 500,
     seed = 1,
     maxLevels = 4,
+    minDfRatio = 0,
     maxDfRatio = 0.01,
     kValues = DEFAULT_K_VALUES,
     maxAttemptsPerQuery = 250,
   } = {},
 ) {
-  const graph = buildSnapshotGraph(snapshot, { maxDfRatio });
+  const graph = buildSnapshotGraph(snapshot, { minDfRatio, maxDfRatio });
   const targets = collectEligibleTargets(graph, maxLevels);
   if (targets.length === 0 || count <= 0) return [];
 
@@ -706,6 +723,321 @@ export function generateQueries(
   }
 
   return queries;
+}
+
+const PLAIN_ALPHA_RE = /^[a-z]+$/;
+const VOWELS = ["a", "e", "i", "o", "u"];
+const ALPHABET = "abcdefghijklmnopqrstuvwxyz";
+
+function collapseFinalDouble(stem) {
+  const n = stem.length;
+  if (n - 1 >= 4 && stem[n - 1] === stem[n - 2] && !VOWELS.includes(stem[n - 1])) {
+    return stem.slice(0, -1);
+  }
+  return stem;
+}
+
+export function mutateWordForm(word, rng = Math.random) {
+  if (typeof word !== "string" || word.length < 4 || !PLAIN_ALPHA_RE.test(word)) return null;
+  if (word.endsWith("ies") && word.length >= 6 && !VOWELS.includes(word[word.length - 4])) {
+    return `${word.slice(0, -3)}y`;
+  }
+  if (word.endsWith("ied") && word.length >= 6 && !VOWELS.includes(word[word.length - 4])) {
+    return `${word.slice(0, -3)}y`;
+  }
+  if (word.endsWith("y") && word.length >= 5 && !VOWELS.includes(word[word.length - 2])) {
+    return `${word.slice(0, -1)}ies`;
+  }
+  if (word.endsWith("ing") && word.length >= 7) {
+    const base = collapseFinalDouble(word.slice(0, -3));
+    return rng() < 0.5 ? base : `${base}ed`;
+  }
+  if (word.endsWith("ed") && word.length >= 6) {
+    const base = collapseFinalDouble(word.slice(0, -2));
+    return rng() < 0.5 ? base : `${base}ing`;
+  }
+  if (/(ch|sh|ss|x|z)es$/.test(word) && word.length >= 6) {
+    return word.slice(0, -2);
+  }
+  if (/[^sui]s$/.test(word) && word.length >= 5) {
+    return word.slice(0, -1);
+  }
+
+  const plural = /(ch|sh|ss|x|z)$/.test(word) ? `${word}es` : `${word}s`;
+  const options = [plural, `${word}ing`, `${word}ed`];
+  return options[Math.floor(rng() * options.length)];
+}
+
+export function mutateTypo(word, rng = Math.random) {
+  if (typeof word !== "string" || word.length < 5 || !PLAIN_ALPHA_RE.test(word)) return null;
+  const ops = ["delete", "swap", "insert", "substitute"];
+  const start = Math.floor(rng() * ops.length);
+  for (let offset = 0; offset < ops.length; offset += 1) {
+    const op = ops[(start + offset) % ops.length];
+    let candidate = null;
+    if (op === "delete") {
+      const idx = Math.floor(rng() * word.length);
+      candidate = word.slice(0, idx) + word.slice(idx + 1);
+    } else if (op === "swap") {
+      const pairs = [];
+      for (let i = 0; i < word.length - 1; i += 1) {
+        if (word[i] !== word[i + 1]) pairs.push(i);
+      }
+      if (pairs.length > 0) {
+        const i = pairs[Math.floor(rng() * pairs.length)];
+        candidate = word.slice(0, i) + word[i + 1] + word[i] + word.slice(i + 2);
+      }
+    } else if (op === "insert") {
+      const idx = Math.floor(rng() * (word.length + 1));
+      const vowel = VOWELS[Math.floor(rng() * VOWELS.length)];
+      candidate = word.slice(0, idx) + vowel + word.slice(idx);
+    } else if (op === "substitute") {
+      const idx = Math.floor(rng() * word.length);
+      const orig = word[idx];
+      let pick = ALPHABET[Math.floor(rng() * (ALPHABET.length - 1))];
+      if (pick >= orig) pick = ALPHABET[ALPHABET.indexOf(pick) + 1];
+      candidate = word.slice(0, idx) + pick + word.slice(idx + 1);
+    }
+    if (candidate && candidate !== word && candidate.length >= 4 && osaDistance(word, candidate, 2) === 1) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function pageOfNode(nodeId, graph) {
+  let cur = graph.nodeById.get(nodeId);
+  const seen = new Set();
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    if (cur.isPage) return cur;
+    cur = cur.parent !== null ? graph.nodeById.get(cur.parent) : undefined;
+  }
+  return null;
+}
+
+function wordsInSubtree(targetId, graph, maxLevels) {
+  const found = new Set();
+  const seen = new Set([targetId]);
+  const queue = [targetId, 0];
+  let head = 0;
+  while (head < queue.length) {
+    const id = queue[head++];
+    const depth = queue[head++];
+    const words = graph.wordsById.get(id) || [];
+    for (let i = 0; i < words.length; i += 1) found.add(words[i]);
+    if (depth >= maxLevels) continue;
+    const kids = graph.children.get(id);
+    if (!kids) continue;
+    for (let i = 0; i < kids.length; i += 1) {
+      if (!seen.has(kids[i])) {
+        seen.add(kids[i]);
+        queue.push(kids[i], depth + 1);
+      }
+    }
+  }
+  return found;
+}
+
+export function generateScenarioQueries(
+  snapshot,
+  scenario,
+  { count = 200, seed = 3, maxLevels = 4 } = {},
+) {
+  if (!SCENARIO_NAMES.includes(scenario)) {
+    throw new Error(`Unknown scenario: ${scenario}`);
+  }
+  const rng = createRng(seed);
+
+  if (scenario === "precise") {
+    return generateQueries(snapshot, {
+      count,
+      seed,
+      maxLevels,
+      maxDfRatio: 0.01,
+      kValues: [3],
+    }).map((item) => ({ ...item, scenario, acceptUids: [item.targetUid] }));
+  }
+
+  if (scenario === "gist") {
+    return generateQueries(snapshot, {
+      count,
+      seed,
+      maxLevels,
+      minDfRatio: 0.001,
+      maxDfRatio: 0.05,
+      kValues: [3],
+    }).map((item) => ({ ...item, scenario, acceptUids: [item.targetUid] }));
+  }
+
+  if (scenario === "form") {
+    const base = generateQueries(snapshot, {
+      count: count * 2,
+      seed,
+      maxLevels,
+      maxDfRatio: 0.01,
+      kValues: [3],
+    });
+    const out = [];
+    for (const item of base) {
+      if (out.length >= count) break;
+      const candidates = [];
+      for (let i = 0; i < item.words.length; i += 1) {
+        if (PLAIN_ALPHA_RE.test(item.words[i]) && item.words[i].length >= 4) candidates.push(i);
+      }
+      if (candidates.length === 0) continue;
+      const idx = candidates[Math.floor(rng() * candidates.length)];
+      const originalWord = item.words[idx];
+      const mutatedWord = mutateWordForm(originalWord, rng);
+      if (!mutatedWord || mutatedWord === originalWord) continue;
+      const nextWords = [...item.words];
+      nextWords[idx] = mutatedWord;
+      out.push({
+        ...item,
+        scenario,
+        words: nextWords,
+        query: nextWords.join(" "),
+        originalWord,
+        mutatedWord,
+        acceptUids: [item.targetUid],
+      });
+    }
+    return out;
+  }
+
+  if (scenario === "typo") {
+    const graph = buildSnapshotGraph(snapshot, { maxDfRatio: 0.01 });
+    const base = generateQueries(snapshot, {
+      count: count * 2,
+      seed,
+      maxLevels,
+      maxDfRatio: 0.01,
+      kValues: [3],
+    });
+    const out = [];
+    for (const item of base) {
+      if (out.length >= count) break;
+      const candidates = [];
+      for (let i = 0; i < item.words.length; i += 1) {
+        if (PLAIN_ALPHA_RE.test(item.words[i]) && item.words[i].length >= 5) candidates.push(i);
+      }
+      if (candidates.length === 0) continue;
+      const idx = candidates[Math.floor(rng() * candidates.length)];
+      const originalWord = item.words[idx];
+      let mutatedWord = null;
+      for (let tries = 0; tries < 8; tries += 1) {
+        const cand = mutateTypo(originalWord, rng);
+        if (cand && !graph.df.has(cand)) {
+          mutatedWord = cand;
+          break;
+        }
+        if (cand && !mutatedWord) mutatedWord = cand;
+      }
+      if (!mutatedWord || mutatedWord === originalWord) continue;
+      const nextWords = [...item.words];
+      nextWords[idx] = mutatedWord;
+      out.push({
+        ...item,
+        scenario,
+        words: nextWords,
+        query: nextWords.join(" "),
+        originalWord,
+        mutatedWord,
+        acceptUids: [item.targetUid],
+      });
+    }
+    return out;
+  }
+
+  if (scenario === "intrusion") {
+    const graph = buildSnapshotGraph(snapshot, { maxDfRatio: 0.01 });
+    const base = generateQueries(snapshot, {
+      count: count * 2,
+      seed,
+      maxLevels,
+      maxDfRatio: 0.01,
+      kValues: [3],
+    });
+    const nonPageBlocks = [];
+    const pageIdByNode = new Map();
+    for (const node of graph.nodeById.values()) {
+      const page = pageOfNode(node.id, graph);
+      pageIdByNode.set(node.id, page ? page.id : null);
+      if (!node.isPage && !graph.codeBlocks.has(node.id) && (graph.eligibleWordsById.get(node.id)?.length || 0) > 0) {
+        nonPageBlocks.push(node.id);
+      }
+    }
+    const out = [];
+    for (const item of base) {
+      if (out.length >= count) break;
+      const targetPageId = pageIdByNode.get(item.targetId);
+      const localWords = wordsInSubtree(item.targetId, graph, maxLevels);
+      const existing = new Set(item.words);
+      let intrusionWord = null;
+      for (let attempt = 0; attempt < 40 && nonPageBlocks.length > 0; attempt += 1) {
+        const donorId = nonPageBlocks[Math.floor(rng() * nonPageBlocks.length)];
+        if (donorId === item.targetId) continue;
+        if (targetPageId !== null && pageIdByNode.get(donorId) === targetPageId) continue;
+        const donorWords = graph.eligibleWordsById.get(donorId) || [];
+        const usable = donorWords.filter((w) => !localWords.has(w) && !existing.has(w));
+        if (usable.length > 0) {
+          intrusionWord = usable[Math.floor(rng() * usable.length)];
+          break;
+        }
+      }
+      if (!intrusionWord) continue;
+      const idx = Math.floor(rng() * item.words.length);
+      const replacedWord = item.words[idx];
+      const nextWords = [...item.words];
+      nextWords[idx] = intrusionWord;
+      out.push({
+        ...item,
+        scenario,
+        words: nextWords,
+        query: nextWords.join(" "),
+        replacedWord,
+        intrusionWord,
+        acceptUids: [item.targetUid],
+      });
+    }
+    return out;
+  }
+
+  // title: 2 words plus one word of 4+ letters from the target's page title; the page or the target counts.
+  const graph = buildSnapshotGraph(snapshot, { maxDfRatio: 0.01 });
+  const base = generateQueries(snapshot, {
+    count: count * 3,
+    seed,
+    maxLevels,
+    maxDfRatio: 0.01,
+    kValues: [2],
+  });
+  const out = [];
+  const seenKeys = new Set();
+  for (const item of base) {
+    if (out.length >= count) break;
+    const page = pageOfNode(item.targetId, graph);
+    if (!page || !page.uid) continue;
+    const titleWords = extractWords(page.text).filter((w) => w.length >= 4 && !item.words.includes(w));
+    if (titleWords.length === 0) continue;
+    const titleWord = titleWords[Math.floor(rng() * titleWords.length)];
+    const nextWords = [...item.words, titleWord];
+    const key = `${item.targetId}|${[...nextWords].sort().join("\0")}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const acceptUids = page.uid === item.targetUid ? [item.targetUid] : [item.targetUid, page.uid];
+    out.push({
+      ...item,
+      scenario,
+      k: 3,
+      words: nextWords,
+      query: nextWords.join(" "),
+      titleWord,
+      pageUid: page.uid,
+      acceptUids,
+    });
+  }
+  return out;
 }
 
 export function median(values) {
@@ -798,30 +1130,152 @@ export async function supportsOrderOption() {
   return baseFirst === "b2" && qualFirst === "b1";
 }
 
-async function findTargetRank(searchResponse, targetUid) {
-  if (!searchResponse || searchResponse.cancelled || searchResponse.closest) {
+async function findTargetRank(searchResponse, targetUidOrList, { includeGroups = false, includeClosest = true } = {}) {
+  if (!searchResponse || searchResponse.cancelled) {
+    return null;
+  }
+  if (!includeClosest && searchResponse.closest) {
     return null;
   }
 
+  const accepted = Array.isArray(targetUidOrList) ? new Set(targetUidOrList) : new Set([targetUidOrList]);
   let offset = 0;
   let batch = searchResponse.results || [];
   let hasMore = Boolean(searchResponse.hasMore);
 
   while (true) {
     for (let i = 0; i < batch.length; i += 1) {
-      if (batch[i].uid === targetUid) return offset + i + 1;
+      if (accepted.has(batch[i].uid)) return offset + i + 1;
     }
     offset += batch.length;
     if (!hasMore || typeof searchResponse.loadMore !== "function") {
-      return null;
+      break;
     }
     const next = await searchResponse.loadMore(200);
     if (!next || next.cancelled || !next.results || next.results.length === 0) {
-      return null;
+      break;
     }
     batch = next.results;
     hasMore = Boolean(next.hasMore);
   }
+
+  if (includeGroups && Array.isArray(searchResponse.groups)) {
+    for (let g = 0; g < searchResponse.groups.length; g += 1) {
+      const rows = searchResponse.groups[g]?.results || [];
+      for (let i = 0; i < rows.length; i += 1) {
+        if (accepted.has(rows[i].uid)) return offset + i + 1;
+      }
+      offset += rows.length;
+    }
+  }
+
+  return null;
+}
+
+export async function evaluateScenarios(
+  snapshot,
+  {
+    scenarios = SCENARIO_NAMES,
+    queries = 200,
+    seed = 3,
+    maxLevels = 4,
+    limit = 50,
+  } = {},
+) {
+  const adapter = createSnapshotAdapter(snapshot);
+  const session = createSearchSession({
+    adapter,
+    yieldTurn: () => Promise.resolve(),
+    indexTtlMs: Number.POSITIVE_INFINITY,
+    termTtlMs: Number.POSITIVE_INFINITY,
+  });
+
+  // Warm up index outside query latency measurement.
+  await session.search("__strata_eval_warmup__", {
+    maxLevels,
+    limit: 1,
+    autocorrect: false,
+  });
+
+  const scenarioResults = [];
+  for (let s = 0; s < scenarios.length; s += 1) {
+    const name = scenarios[s];
+    const scenarioSeed = seed * 1009 + SCENARIO_NAMES.indexOf(name) * 37;
+    const querySet = generateScenarioQueries(snapshot, name, {
+      count: queries,
+      seed: scenarioSeed,
+      maxLevels,
+    });
+    const includeGroups = name === "intrusion" || name === "title";
+    const outcomes = [];
+    for (let i = 0; i < querySet.length; i += 1) {
+      const item = querySet[i];
+      const start = performance.now();
+      const response = await session.search(item.query, {
+        maxLevels,
+        limit,
+        autocorrect: true,
+      });
+      const latencyMs = performance.now() - start;
+      const rank = await findTargetRank(response, item.acceptUids || item.targetUid, { includeGroups });
+      outcomes.push({
+        k: item.k,
+        targetId: item.targetId,
+        targetUid: item.targetUid,
+        rank,
+        latencyMs,
+      });
+    }
+    scenarioResults.push({
+      name,
+      metrics: computeMetrics(outcomes),
+    });
+  }
+
+  return {
+    snapshot: {
+      graph: typeof snapshot.graph === "string" ? snapshot.graph : null,
+      nodes: snapshot.nodes.length,
+    },
+    config: {
+      queriesRequested: queries,
+      seed,
+      levels: maxLevels,
+      scenarios: [...scenarios],
+    },
+    scenarios: scenarioResults,
+  };
+}
+
+export function formatScenarioTable(report) {
+  const lines = [];
+  const graphLabel = report.snapshot.graph ? `${report.snapshot.graph} ` : "";
+  lines.push(
+    `Strata recall scenarios: ${graphLabel}(${report.snapshot.nodes} nodes) · queries=${report.config.queriesRequested} · seed=${report.config.seed} · levels=${report.config.levels}`,
+  );
+  lines.push("");
+
+  const headers = ["Scenario", "N", "S@1", "S@10", "MRR", "Med ms"];
+  const rows = report.scenarios.map(({ name, metrics: m }) => [
+    name,
+    String(m.count),
+    formatPct(m.successAt1),
+    formatPct(m.successAt10),
+    m.mrr.toFixed(4),
+    m.medianLatencyMs.toFixed(2),
+  ]);
+
+  const widths = headers.map((h, col) => Math.max(h.length, ...rows.map((r) => r[col].length)));
+  const formatRow = (cols) => cols
+    .map((cell, idx) => (idx === 0 ? padRight(cell, widths[idx]) : padLeft(cell, widths[idx])))
+    .join("  ");
+
+  lines.push(formatRow(headers));
+  lines.push(widths.map((w) => "-".repeat(w)).join("  "));
+  for (let i = 0; i < rows.length; i += 1) {
+    lines.push(formatRow(rows[i]));
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 export async function evaluateSnapshot(
@@ -873,7 +1327,7 @@ export async function evaluateSnapshot(
         order: variant.order,
       });
       const latencyMs = performance.now() - start;
-      const rank = await findTargetRank(response, item.targetUid);
+      const rank = await findTargetRank(response, item.targetUid, { includeClosest: false });
       outcomes.push({
         k: item.k,
         targetId: item.targetId,
@@ -989,8 +1443,9 @@ export async function cleanupSnapshot(snapshotPath, { baseTmpDir = tmpdir() } = 
 export function parseArgs(argv) {
   const opts = {
     snapshot: null,
-    queries: 500,
-    seed: 1,
+    scenarios: null,
+    queries: null,
+    seed: null,
     levels: 4,
     delete: false,
     json: false,
@@ -1005,6 +1460,10 @@ export function parseArgs(argv) {
       opts.snapshot = argv[++i] ?? null;
     } else if (arg.startsWith("--snapshot=")) {
       opts.snapshot = arg.slice("--snapshot=".length);
+    } else if (arg === "--scenarios") {
+      opts.scenarios = (argv[++i] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (arg.startsWith("--scenarios=")) {
+      opts.scenarios = arg.slice("--scenarios=".length).split(",").map((s) => s.trim()).filter(Boolean);
     } else if (arg === "--queries") {
       opts.queries = Number(argv[++i]);
     } else if (arg.startsWith("--queries=")) {
@@ -1026,6 +1485,20 @@ export function parseArgs(argv) {
     }
   }
 
+  if (opts.scenarios !== null) {
+    if (opts.scenarios.length === 0) {
+      throw new Error("Invalid --scenarios value: must name at least one scenario");
+    }
+    for (const name of opts.scenarios) {
+      if (!SCENARIO_NAMES.includes(name)) {
+        throw new Error(`Unknown scenario: ${name}`);
+      }
+    }
+  }
+
+  if (opts.queries === null) opts.queries = opts.scenarios ? 200 : 500;
+  if (opts.seed === null) opts.seed = opts.scenarios ? 3 : 1;
+
   if (!Number.isInteger(opts.queries) || opts.queries < 1) {
     throw new Error(`Invalid --queries value: ${opts.queries}`);
   }
@@ -1042,9 +1515,9 @@ export function parseArgs(argv) {
 function printUsage() {
   process.stderr.write(
     [
-      "Usage: node scripts/eval/run.mjs --snapshot <file> [--queries 500] [--seed 1] [--levels 4] [--delete] [--json]",
+      "Usage: node scripts/eval/run.mjs --snapshot <file> [--scenarios precise,gist,form,typo,intrusion,title] [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]",
       "",
-      "Runs known-item ranking evaluation against an exported Roam graph snapshot.",
+      "Runs known-item ranking evaluation or recall scenarios against an exported Roam graph snapshot.",
       "Always pass --delete when evaluating encrypted graphs (such as Svy).",
       "",
     ].join("\n"),
@@ -1063,16 +1536,30 @@ async function main() {
   try {
     const raw = await readFile(snapshotPath, "utf8");
     const snapshot = JSON.parse(raw);
-    const report = await evaluateSnapshot(snapshot, {
-      queries: opts.queries,
-      seed: opts.seed,
-      maxLevels: opts.levels,
-    });
-
-    if (opts.json) {
-      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    if (opts.scenarios) {
+      const report = await evaluateScenarios(snapshot, {
+        scenarios: opts.scenarios,
+        queries: opts.queries,
+        seed: opts.seed,
+        maxLevels: opts.levels,
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      } else {
+        process.stdout.write(formatScenarioTable(report));
+      }
     } else {
-      process.stdout.write(formatTable(report));
+      const report = await evaluateSnapshot(snapshot, {
+        queries: opts.queries,
+        seed: opts.seed,
+        maxLevels: opts.levels,
+      });
+
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      } else {
+        process.stdout.write(formatTable(report));
+      }
     }
   } finally {
     if (opts.delete) {

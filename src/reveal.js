@@ -1,3 +1,4 @@
+import { isPatternTerm } from "./query.js";
 import { findTextMatches } from "./view.js";
 
 export const REVEAL_WAIT_MS = 1500;
@@ -180,7 +181,7 @@ export function createRevealController({
     const highlights = registry();
     if (!ownerDoc || !highlights || !highlightCtor()) return;
     const uids = (plan?.evidenceUids || []).filter((uid) => typeof uid === "string" && uid.length > 0);
-    const terms = (plan?.terms || []).filter((term) => typeof term === "string");
+    const terms = (plan?.terms || []).filter((term) => typeof term === "string" || isPatternTerm(term));
     if (uids.length === 0 || terms.length === 0) return;
     const normalized = { resultUid: plan.resultUid, evidenceUids: uids, terms };
     const myGen = generation;

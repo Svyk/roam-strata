@@ -117,9 +117,21 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     selectors.includes(".strata-preview-scroll"),
     "expected .strata-preview-scroll",
   );
-  for (const name of [".strata-suggest", ".strata-saved-row", ".strata-saved-query", ".strata-saved-meta", ".strata-saved-heading"]) {
+  for (const name of [
+    ".strata-suggest",
+    ".strata-revert",
+    ".strata-saved-row",
+    ".strata-saved-query",
+    ".strata-saved-meta",
+    ".strata-saved-heading",
+    ".strata-closest-heading",
+    ".strata-groups-heading",
+    ".strata-group-heading",
+    ".strata-dropped",
+  ]) {
     assert.ok(selectors.includes(name), `expected ${name}`);
   }
+  assert.match(clean, /\.strata-dropped\s*\{[^}]*text-decoration:\s*line-through\s*;/);
   assert.ok(
     !selectors.includes(".strata-legend-exclude"),
     "redundant .strata-legend-exclude rule should be removed",

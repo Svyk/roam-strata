@@ -20,8 +20,16 @@ node scripts/eval/export.mjs --graph <GraphName> [--out <file>] [--cdp http://12
 
 ## 2. Run the evaluation
 
+Ranking-order comparison:
+
 ```sh
 node scripts/eval/run.mjs --snapshot <file> [--queries 500] [--seed 1] [--levels 4] [--delete] [--json]
+```
+
+Recall scenarios (`precise`, `gist`, `form`, `typo`, `intrusion`, `title`):
+
+```sh
+node scripts/eval/run.mjs --snapshot <file> --scenarios precise,gist,form,typo,intrusion,title [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]
 ```
 
 ### Encrypted graphs (`Svy`)
