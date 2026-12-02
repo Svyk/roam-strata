@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { isPatternTerm, makePatternStem } from "../src/query.js";
-import { createRoamDataAdapter, escapeTermPattern } from "../src/roam-data.js";
+import { createRoamDataAdapter, escapeTermPattern, isSemanticSearchEnabled } from "../src/roam-data.js";
 import {
   createSearchSession,
   DEFAULT_WORD_COUNTS_TTL_MS,
@@ -172,6 +172,7 @@ function createFakeOutline(initialNodes, initialRefs = []) {
           text: node.text,
           pageTitle: page ? page.text : "",
           pageUid: page ? page.uid : "",
+          time: node.time,
         });
       }
       return out;
@@ -2725,4 +2726,212 @@ test("v0.5 time filters: local timezone pinning, newest evidence time, daily not
   assert.equal(badDate.window, null);
   assert.deepEqual(badDate.query.ignored, ["after:2026-13"]);
   assert.ok(badDate.total >= 2);
+});
+
+test("v0.6 roam-data adapter: semanticSearchEnabled handles truthy non-boolean objects, functions, falsy, and throwing calls", async () => {
+  const baseData = {
+    async: {
+      fast: { async q() { return []; } },
+      async pull_many(_pat, ids) {
+        return ids.map((id) => ({
+          ":db/id": id,
+          ":block/uid": `u${id}`,
+          ":block/string": `block ${id}`,
+          ":edit/time": 12345,
+          ":block/page": { ":node/title": "P", ":block/uid": "pg" },
+        }));
+      },
+      async semanticSearch(args) {
+        return [{ type: "chunk", uid: "u1", topUids: ["u1", "u2"] }];
+      },
+    },
+  };
+
+  // Non-boolean truthy object (observed live in Roam Desktop)
+  assert.equal(isSemanticSearchEnabled({ data: { ...baseData, semanticSearchEnabled: { active: 1 } } }), true);
+  // Function returning true or non-boolean truthy object
+  assert.equal(isSemanticSearchEnabled({ data: { ...baseData, semanticSearchEnabled: () => true } }), true);
+  assert.equal(isSemanticSearchEnabled({ data: { ...baseData, semanticSearchEnabled: () => ({ ok: 1 }) } }), true);
+  // Falsy values or throwing function -> disabled
+  assert.equal(isSemanticSearchEnabled({ data: { ...baseData, semanticSearchEnabled: false } }), false);
+  assert.equal(isSemanticSearchEnabled({ data: { ...baseData, semanticSearchEnabled: () => false } }), false);
+  assert.equal(isSemanticSearchEnabled({ data: { ...baseData, semanticSearchEnabled: null } }), false);
+  assert.equal(isSemanticSearchEnabled({ data: { ...baseData, semanticSearchEnabled: () => { throw new Error("nope"); } } }), false);
+  // Missing async.semanticSearch -> disabled
+  assert.equal(isSemanticSearchEnabled({ data: { semanticSearchEnabled: true, async: {} } }), false);
+
+  // Successful adapter call passes {"search-str", k} and pullNodes extracts edit/create time
+  const received = [];
+  const okAdapter = createRoamDataAdapter({
+    data: {
+      ...baseData,
+      semanticSearchEnabled: { nonBooleanTruthy: true },
+      async: {
+        ...baseData.async,
+        async semanticSearch(arg) {
+          received.push(arg);
+          return [{ type: "chunk", uid: "u1", topUids: ["u1", "u2"] }];
+        },
+      },
+    },
+  });
+  assert.equal(okAdapter.semanticSearchEnabled(), true);
+  const res = await okAdapter.semanticSearch("sleep tips", { k: 25 });
+  assert.equal(res.available, true);
+  assert.equal(res.hits.length, 1);
+  assert.deepEqual(received, [{ "search-str": "sleep tips", k: 25 }]);
+  const pulled = await okAdapter.pullNodes([1]);
+  assert.equal(pulled.get(1).time, 12345);
+
+  // Throwing semanticSearch is caught and returns available: false
+  const throwingAdapter = createRoamDataAdapter({
+    data: {
+      ...baseData,
+      semanticSearchEnabled: {},
+      async: {
+        ...baseData.async,
+        async semanticSearch() {
+          throw new Error("Signed out");
+        },
+      },
+    },
+  });
+  const failed = await throwingAdapter.semanticSearch("sleep tips");
+  assert.deepEqual(failed, { available: false, hits: [] });
+
+  // Disabled skips the network call altogether
+  let calledWhenOff = false;
+  const offAdapter = createRoamDataAdapter({
+    data: {
+      ...baseData,
+      semanticSearchEnabled: false,
+      async: {
+        ...baseData.async,
+        async semanticSearch() {
+          calledWhenOff = true;
+          return [];
+        },
+      },
+    },
+  });
+  assert.deepEqual(await offAdapter.semanticSearch("sleep tips"), { available: false, hits: [] });
+  assert.equal(calledWhenOff, false);
+});
+
+test("v0.6 searchMeaning: chunk first-uid-only, skips top-10 Strata hits, keeps 11+, applies scopes/exclusions/hidden/time/code filters, and supports cancellation", async () => {
+  const pst = 480;
+  const nov15 = Date.parse("2026-11-15T18:00:00.000Z");
+  const oct10 = Date.parse("2026-10-10T18:00:00.000Z");
+
+  // Build 12 Strata hits so rows 1..10 are above By meaning: and rows 11..12 are below it.
+  const nodes = [
+    { id: 1, uid: "pg-main", text: "Health", isPage: true, time: nov15 },
+    { id: 2, uid: "pg-other", text: "Outside", isPage: true, time: nov15 },
+    { id: 3, uid: "pg-hidden", text: "Private", isPage: true, time: nov15 },
+    { id: 4, uid: "pg-refexcl", text: "Drafts", isPage: true, time: nov15 },
+    { id: 5, uid: "pg-daily-nov", text: "November 12th, 2026", isPage: true, time: oct10 },
+  ];
+  for (let i = 1; i <= 12; i += 1) {
+    nodes.push({
+      id: 100 + i,
+      uid: `b-strata-${i}`,
+      text: `sleep note ${i}`,
+      parentId: 1,
+      time: nov15 + i * 1000,
+    });
+  }
+  nodes.push(
+    { id: 201, uid: "b-sem-ok", text: "evening wind-down routine", parentId: 1, time: nov15 },
+    { id: 202, uid: "b-sem-chunk-second", text: "second uid in chunk should be skipped", parentId: 1, time: nov15 },
+    { id: 203, uid: "b-sem-outside", text: "outside scope circadian", parentId: 2, time: nov15 },
+    { id: 204, uid: "b-sem-hidden", text: "hidden circadian", parentId: 3, time: nov15 },
+    { id: 205, uid: "b-sem-refexcl", text: "draft circadian", parentId: 4, time: nov15 },
+    { id: 206, uid: "b-sem-wordexcl", text: "parent of excluded word", parentId: 1, time: nov15 },
+    { id: 207, uid: "b-sem-wordexcl-child", text: "caffeine keeps you awake", parentId: 206, time: nov15 },
+    { id: 208, uid: "b-sem-code", text: "```js\nconst rest = 8;\n```", parentId: 1, isCode: true, time: nov15 },
+    { id: 209, uid: "b-sem-old", text: "october bedtime note", parentId: 1, time: oct10 },
+    { id: 210, uid: "b-sem-daily", text: "daily note bedtime entry", parentId: 5, time: oct10 },
+  );
+
+  const outline = createFakeOutline(nodes);
+  const semCalls = [];
+  let semHits = [];
+  let semEnabled = true;
+
+  const adapter = {
+    ...outline.adapter,
+    semanticSearchEnabled: () => semEnabled,
+    async semanticSearch(searchStr, opts) {
+      semCalls.push({ searchStr, opts });
+      return { available: true, hits: semHits };
+    },
+  };
+
+  const session = createSearchSession({
+    adapter,
+    tzOffsetMinutes: pst,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  // 1. Default top-10 skip: row 1 (b-strata-12, newest!) is skipped, row 12 (b-strata-1, below top 10) is KEPT!
+  //    Chunk hit uses first uid (b-sem-ok) and skips second (b-sem-chunk-second).
+  //    Code block, hidden branch, -[[Drafts]], -caffeine (parent of child with caffeine), out-of-scope, old edit time all dropped.
+  //    Daily note in Nov passes during:2026-11 even with Oct edit time (when not scoped out).
+  semHits = [
+    { type: "block", uid: "b-strata-12", topUids: ["b-strata-12"] }, // rank 1 in Strata -> skipped
+    { type: "chunk", uid: "b-sem-ok", topUids: ["b-sem-ok", "b-sem-chunk-second"] }, // kept; second uid skipped
+    { type: "block", uid: "b-strata-1", topUids: ["b-strata-1"] }, // rank 12 in Strata (below top 10) -> kept
+    { type: "block", uid: "b-sem-outside", topUids: ["b-sem-outside"] }, // outside in:[[Health]] -> dropped
+    { type: "block", uid: "b-sem-hidden", topUids: ["b-sem-hidden"] }, // hidden Private -> dropped
+    { type: "block", uid: "b-sem-refexcl", topUids: ["b-sem-refexcl"] }, // -[[Drafts]] -> dropped
+    { type: "block", uid: "b-sem-wordexcl", topUids: ["b-sem-wordexcl"] }, // -caffeine within levels -> dropped
+    { type: "block", uid: "b-sem-code", topUids: ["b-sem-code"] }, // code block skipped when searchCode=false -> dropped
+    { type: "block", uid: "b-sem-old", topUids: ["b-sem-old"] }, // Oct edit time outside during:2026-11 -> dropped
+    { type: "block", uid: "b-sem-ok", topUids: ["b-sem-ok"] }, // duplicate -> skipped
+  ];
+
+  const res = await session.search("sleep -caffeine -[[Drafts]] in:[[Health]] during:2026-11", {
+    hiddenBranches: ["Private"],
+    searchCode: false,
+  });
+  assert.equal(res.total, 12);
+  assert.equal(res.results[0].uid, "b-strata-12");
+  assert.equal(res.results[11].uid, "b-strata-1");
+
+  const meaning = await res.searchMeaning();
+  assert.equal(meaning.cancelled, false);
+  assert.equal(meaning.available, true);
+  assert.deepEqual(semCalls, [{ searchStr: "sleep", opts: { k: 25 } }]);
+  assert.deepEqual(meaning.results.map((r) => r.uid), ["b-sem-ok", "b-strata-1"]);
+  assert.equal(meaning.results[0].points, null);
+  assert.equal(meaning.results[0].byMeaning, true);
+  assert.deepEqual(meaning.results[0].path.map((p) => p.text), ["Health"]);
+
+  // 2. Daily-note page date passes during:2026-11 and searchCode=true keeps code block.
+  semHits = [
+    { type: "block", uid: "b-sem-code", topUids: ["b-sem-code"] },
+    { type: "block", uid: "b-sem-daily", topUids: ["b-sem-daily"] },
+    { type: "block", uid: "b-sem-old", topUids: ["b-sem-old"] },
+  ];
+  const resCode = await session.search("sleep during:2026-11", { searchCode: true });
+  const meaningCode = await resCode.searchMeaning();
+  assert.deepEqual(meaningCode.results.map((r) => r.uid), ["b-sem-code", "b-sem-daily"]);
+
+  // 3. uidsOnly never calls semanticSearch even if byMeaning: true is passed.
+  const callsBefore = semCalls.length;
+  const lean = await session.search("sleep", { uidsOnly: true, byMeaning: true });
+  assert.equal(semCalls.length, callsBefore);
+  assert.equal(lean.meaning, undefined);
+
+  // 4. Cancellation by a newer search or external callback cancels searchMeaning.
+  const resForCancel = await session.search("sleep");
+  const cancelledOut = await resForCancel.searchMeaning({ isCancelled: () => true });
+  assert.equal(cancelledOut.cancelled, true);
+
+  // 5. Disabled semanticSearch returns available: false without calling adapter.semanticSearch.
+  semEnabled = false;
+  const callsBeforeOff = semCalls.length;
+  const offOut = await resForCancel.searchMeaning();
+  assert.equal(offOut.available, false);
+  assert.equal(semCalls.length, callsBeforeOff);
 });

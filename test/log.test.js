@@ -113,11 +113,13 @@ test("v0.4 log: records counts and booleans only with zero query text, uids or t
     total: 5,
     exactTotal: 3,
     formTotal: 2,
+    meaningCount: 0,
     weak: false,
     corrected: true,
     opened: false,
     openedRank: null,
     openedFromGroup: false,
+    openedFromMeaning: false,
     sidebar: false,
     copied: false,
     rephrased: false,
@@ -288,5 +290,51 @@ test("v0.4 log: caps at 2000 entries dropping oldest, survives storage errors, a
   assert.equal(report.summary.shareCorrected, 0.2);
   assert.equal(report.summary.shareWeak, 0.4);
   assert.equal(report.summary.shareOpenedFromGroup, 0.2);
+  assert.equal(report.summary.shareOpenedFromMeaning, 0);
   assert.equal(report.entries.length, 5);
+});
+
+test("v0.6 log: records meaningCount and openedFromMeaning without storing any text", () => {
+  const storage = fakeStorage();
+  const timers = makeFakeTimers();
+  let clock = 50_000;
+
+  const logger = createSearchLogger({
+    storage,
+    key: logKey("MeaningGraph"),
+    isEnabled: () => true,
+    now: () => clock,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  logger.noteSearch({ query: parseQuery("paraphrase secret query"), total: 0, exactTotal: 0, formTotal: 0 });
+  logger.noteMeaning(6);
+  logger.noteOpen({ rank: 1, sidebar: false, fromGroup: false, fromMeaning: true });
+
+  clock += 5_000;
+  logger.noteSearch({ query: parseQuery("second secret"), total: 3, exactTotal: 3, formTotal: 0 });
+  logger.noteMeaning(4);
+  timers.fireAll();
+
+  const raw = storage.getItem("strata:log:MeaningGraph");
+  assert.equal(raw.includes("paraphrase"), false);
+  assert.equal(raw.includes("secret"), false);
+
+  const entries = loadLog(storage, "strata:log:MeaningGraph");
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].total, 0);
+  assert.equal(entries[0].meaningCount, 6);
+  assert.equal(entries[0].opened, true);
+  assert.equal(entries[0].openedFromMeaning, true);
+  assert.equal(entries[0].openedFromGroup, false);
+
+  assert.equal(entries[1].total, 3);
+  assert.equal(entries[1].meaningCount, 4);
+  assert.equal(entries[1].opened, false);
+  assert.equal(entries[1].openedFromMeaning, false);
+
+  const summary = summarizeLog(entries).summary;
+  assert.equal(summary.shareWithResult, 0.5);
+  assert.equal(summary.shareOpenedFromMeaning, 0.5);
 });

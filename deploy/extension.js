@@ -665,6 +665,26 @@ function applySuggestions(text, items) {
   }
   return out;
 }
+function buildSemanticQuery(parsedOrText) {
+  const parsed = typeof parsedOrText === "string" ? parseQuery(parsedOrText) : parsedOrText;
+  if (!parsed || typeof parsed !== "object") return "";
+  const parts = [];
+  if (Array.isArray(parsed.spans) && parsed.spans.length > 0) {
+    for (const span of parsed.spans) {
+      if (!span || span.excluded) continue;
+      if (span.kind !== "word" && span.kind !== "ref") continue;
+      const clean = String(span.term ?? "").replace(/\[\[|\]\]/g, "").replace(/\s+/g, " ").trim();
+      if (clean.length > 0) parts.push(clean);
+    }
+  } else if (Array.isArray(parsed.terms)) {
+    for (const term of parsed.terms) {
+      if (!term) continue;
+      const clean = String(term.term ?? "").replace(/\[\[|\]\]/g, "").replace(/\s+/g, " ").trim();
+      if (clean.length > 0) parts.push(clean);
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
 
 // src/settings.js
 var SETTING_IDS = Object.freeze({
@@ -676,7 +696,8 @@ var SETTING_IDS = Object.freeze({
   reveal: "reveal",
   wordForms: "word-forms",
   searchLog: "search-log",
-  followPageLinks: "follow-page-links"
+  followPageLinks: "follow-page-links",
+  searchByMeaning: "search-by-meaning"
 });
 var SETTING_DEFAULTS = Object.freeze({
   levels: 4,
@@ -687,7 +708,8 @@ var SETTING_DEFAULTS = Object.freeze({
   reveal: true,
   wordForms: true,
   searchLog: false,
-  followPageLinks: true
+  followPageLinks: true,
+  searchByMeaning: true
 });
 var LEVEL_MIN = 2;
 var LEVEL_MAX = 8;
@@ -751,6 +773,7 @@ function readSettings(extensionAPI) {
   const rawWordForms = get(SETTING_IDS.wordForms);
   const rawSearchLog = get(SETTING_IDS.searchLog);
   const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
+  const rawSearchByMeaning = get(SETTING_IDS.searchByMeaning);
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
     searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
@@ -760,7 +783,8 @@ function readSettings(extensionAPI) {
     reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
     wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
     searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
-    followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks)
+    followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks),
+    searchByMeaning: rawSearchByMeaning == null ? SETTING_DEFAULTS.searchByMeaning : Boolean(rawSearchByMeaning)
   };
 }
 async function initializeSettings(extensionAPI) {
@@ -791,6 +815,9 @@ async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.followPageLinks) == null) {
     await extensionAPI.settings.set(SETTING_IDS.followPageLinks, SETTING_DEFAULTS.followPageLinks);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchByMeaning) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchByMeaning, SETTING_DEFAULTS.searchByMeaning);
   }
 }
 function createSettingsPanel() {
@@ -867,6 +894,14 @@ function createSettingsPanel() {
         id: SETTING_IDS.followPageLinks,
         name: "Follow page links",
         description: "Also find words across non-daily pages linked with [[Page]] (up to 50 links), after exact and word-form results.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.searchByMeaning,
+        name: "Search by meaning",
+        description: "After typing settles, show Roam semantic search hits in a By meaning section below the first 10 results.",
         action: {
           type: "switch"
         }
@@ -1166,11 +1201,13 @@ function sanitizeEntry(raw) {
     total: num(raw.total),
     exactTotal: num(raw.exactTotal),
     formTotal: num(raw.formTotal),
+    meaningCount: num(raw.meaningCount),
     weak: Boolean(raw.weak),
     corrected: Boolean(raw.corrected),
     opened: Boolean(raw.opened),
     openedRank: rank2,
     openedFromGroup: Boolean(raw.openedFromGroup),
+    openedFromMeaning: Boolean(raw.openedFromMeaning),
     sidebar: Boolean(raw.sidebar),
     copied: Boolean(raw.copied),
     rephrased: Boolean(raw.rephrased)
@@ -1252,6 +1289,7 @@ function summarizeLog(entries) {
   let corrected = 0;
   let weak = 0;
   let openedFromGroup = 0;
+  let openedFromMeaning = 0;
   const openedRankHistogram = { "1": 0, "2-3": 0, "4-10": 0, "11+": 0 };
   for (let i = 0; i < list.length; i += 1) {
     const entry = list[i];
@@ -1266,6 +1304,7 @@ function summarizeLog(entries) {
         else openedRankHistogram["11+"] += 1;
       }
       if (entry.openedFromGroup) openedFromGroup += 1;
+      if (entry.openedFromMeaning) openedFromMeaning += 1;
     }
     if (entry.rephrased) rephrased += 1;
     if (entry.corrected) corrected += 1;
@@ -1280,7 +1319,8 @@ function summarizeLog(entries) {
       shareRephrased: share(rephrased),
       shareCorrected: share(corrected),
       shareWeak: share(weak),
-      shareOpenedFromGroup: share(openedFromGroup)
+      shareOpenedFromGroup: share(openedFromGroup),
+      shareOpenedFromMeaning: share(openedFromMeaning)
     },
     entries: list
   };
@@ -1355,11 +1395,13 @@ function createSearchLogger({
         total: Math.max(0, Number(total) || 0),
         exactTotal: Math.max(0, Number(resolvedExact) || 0),
         formTotal: Math.max(0, Number(formTotal) || 0),
+        meaningCount: 0,
         weak: Boolean(weak),
         corrected: Boolean(corrected),
         opened: false,
         openedRank: null,
         openedFromGroup: false,
+        openedFromMeaning: false,
         sidebar: false,
         copied: false,
         rephrased: false
@@ -1370,11 +1412,16 @@ function createSearchLogger({
       flush();
     }, LOG_IDLE_MS);
   }
-  function noteOpen({ rank: rank2 = null, sidebar = false, fromGroup = false } = {}) {
+  function noteMeaning(count = 0) {
+    if (!isEnabled() || !pending) return;
+    pending.entry.meaningCount = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
+  }
+  function noteOpen({ rank: rank2 = null, sidebar = false, fromGroup = false, fromMeaning = false } = {}) {
     if (!isEnabled() || !pending) return;
     pending.entry.opened = true;
     pending.entry.openedRank = typeof rank2 === "number" && rank2 >= 1 ? Math.trunc(rank2) : null;
     pending.entry.openedFromGroup = Boolean(fromGroup);
+    pending.entry.openedFromMeaning = Boolean(fromMeaning);
     pending.entry.sidebar = Boolean(sidebar);
     flush();
   }
@@ -1388,7 +1435,7 @@ function createSearchLogger({
     pending = null;
     lastUnopened = null;
   }
-  return { noteSearch, noteOpen, noteCopy, flush, reset };
+  return { noteSearch, noteMeaning, noteOpen, noteCopy, flush, reset };
 }
 
 // src/view.js
@@ -2414,7 +2461,20 @@ var PAGE_TIME_PATTERN = "[:db/id :edit/time :create/time]";
 var UID_PATTERN = "[:db/id :block/uid]";
 var OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 var CODE_BLOCKS_PATTERN = "^\\s*```";
-var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
+var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title :edit/time :create/time {:block/page [:node/title :block/uid]}]";
+function isSemanticSearchEnabled(roamApi) {
+  const data = roamApi?.data;
+  if (!data || typeof data.async?.semanticSearch !== "function") return false;
+  const flag = data.semanticSearchEnabled;
+  if (typeof flag === "function") {
+    try {
+      return Boolean(flag.call(data));
+    } catch {
+      return false;
+    }
+  }
+  return Boolean(flag);
+}
 function escapeTermPattern(term) {
   if (isPatternTerm(term)) {
     return `(?i)${term.pattern}`;
@@ -2668,16 +2728,36 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
         const id = raw[":db/id"] ?? unique[i];
         const isPage = hasTitle;
         const pageObj = raw[":block/page"];
+        const time = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
         map.set(id, {
           id,
           uid: rawUid,
           isPage,
           text: isPage ? title : str,
           pageTitle: isPage ? title : String(pageObj?.[":node/title"] ?? ""),
-          pageUid: isPage ? rawUid : String(pageObj?.[":block/uid"] ?? "")
+          pageUid: isPage ? rawUid : String(pageObj?.[":block/uid"] ?? ""),
+          time
         });
       }
       return map;
+    },
+    semanticSearchEnabled() {
+      return isSemanticSearchEnabled(roamApi);
+    },
+    async semanticSearch(searchStr, { k = 25 } = {}) {
+      if (!isSemanticSearchEnabled(roamApi)) {
+        return { available: false, hits: [] };
+      }
+      const query = String(searchStr ?? "").trim();
+      if (query.length === 0) {
+        return { available: true, hits: [] };
+      }
+      try {
+        const raw = await roamApi.data.async.semanticSearch({ "search-str": query, k });
+        return { available: true, hits: Array.isArray(raw) ? raw : [] };
+      } catch {
+        return { available: false, hits: [] };
+      }
     }
   };
 }
@@ -2803,6 +2883,8 @@ var DEFAULT_ROW_BUDGET = 15e4;
 var WEAK_POINTS = 50;
 var GROUP_LIMIT = 5;
 var SINGLE_MISSING_GROUP_LIMIT = 25;
+var MEANING_K = 25;
+var MEANING_TOP_STRATA = 10;
 var WORD_START = /^[\p{L}\p{N}]/u;
 var WORD_END = /[\p{L}\p{N}]$/u;
 function escapeRegExp2(str) {
@@ -3088,6 +3170,82 @@ function rootPageOf(id, parents) {
     cur = p;
   }
   return cur;
+}
+function extractSemanticHitUids(hits) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  if (!Array.isArray(hits)) return out;
+  for (let i = 0; i < hits.length; i += 1) {
+    const hit = hits[i];
+    if (!hit || typeof hit !== "object") continue;
+    let uid = null;
+    if (Array.isArray(hit.topUids) && hit.topUids.length > 0) {
+      if (typeof hit.topUids[0] === "string" && hit.topUids[0].length > 0) {
+        uid = hit.topUids[0];
+      }
+    }
+    if (!uid && typeof hit.uid === "string" && hit.uid.length > 0) {
+      uid = hit.uid;
+    }
+    if (!uid || seen.has(uid)) continue;
+    seen.add(uid);
+    out.push(uid);
+  }
+  return out;
+}
+function buildWordExcludedNodes(excludeHits, parentsOf, pageLinkParentsOf, maxLevels, { skip, excludedNodes, scopeNodes }) {
+  const out = /* @__PURE__ */ new Set();
+  if (!Array.isArray(excludeHits) || excludeHits.length === 0) return out;
+  const hasSkip = skip && skip.size > 0;
+  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
+  const hasScope = Boolean(scopeNodes);
+  const dropHit = (id) => hasSkip && skip.has(id) || hasExcludedNodes && excludedNodes.has(id) || hasScope && !scopeNodes.has(id);
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+  for (let i = 0; i < excludeHits.length; i += 1) {
+    const raw = excludeHits[i];
+    if (!raw || raw.length === 0) continue;
+    const best = /* @__PURE__ */ new Map();
+    const queue = [];
+    for (let h = 0; h < raw.length; h += 1) {
+      const hit = raw[h];
+      if (dropHit(hit) || best.has(hit)) continue;
+      best.set(hit, 0);
+      out.add(hit);
+      if (maxLevels > 0) queue.push(hit, 0);
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const node = queue[head++];
+      const nextMark = queue[head++] + 1;
+      const parents = parentsOf(node);
+      if (parents && parents.length > 0) {
+        for (let p = 0; p < parents.length; p += 1) {
+          const parent = parents[p];
+          if (parent === void 0) continue;
+          const prev = best.get(parent);
+          if (prev !== void 0 && prev <= nextMark) continue;
+          best.set(parent, nextMark);
+          out.add(parent);
+          if (nextMark < maxLevels) queue.push(parent, nextMark);
+        }
+      }
+      if (hasPageLinks) {
+        const linkParents = pageLinkParentsOf(node);
+        if (linkParents && linkParents.length > 0) {
+          for (let p = 0; p < linkParents.length; p += 1) {
+            const parent = linkParents[p];
+            if (parent === void 0) continue;
+            const prev = best.get(parent);
+            if (prev !== void 0 && prev <= nextMark) continue;
+            best.set(parent, nextMark);
+            out.add(parent);
+            if (nextMark < maxLevels) queue.push(parent, nextMark);
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 function createSearchSession({
   adapter,
@@ -3432,6 +3590,12 @@ function createSearchSession({
         formTotal: 0,
         linkTotal: 0
       }),
+      searchMeaning: async () => ({
+        cancelled: false,
+        available: true,
+        results: [],
+        total: 0
+      }),
       ...extra
     };
   }
@@ -3553,6 +3717,8 @@ function createSearchSession({
         autocorrect = true,
         frecency = true,
         uidsOnly = false,
+        byMeaning = false,
+        meaningK = MEANING_K,
         order = DEFAULT_ORDER,
         tzOffsetMinutes: callTzOffset = tzOffsetMinutes,
         isCancelled: externalCancelled = null
@@ -4038,6 +4204,105 @@ function createSearchSession({
         };
         const missingFiltered = effectiveMissing.filter(hasRawHit);
         const unresolvedRefs = terms.filter((t, i) => t.kind === "ref" && termIds[i] === null).map((t) => t.title);
+        let wordExcludedCache = null;
+        const searchMeaning = async ({
+          k = MEANING_K,
+          skipUids = void 0,
+          isCancelled: callCancelled = null
+        } = {}) => {
+          const stopped = () => isCancelled() || typeof callCancelled === "function" && Boolean(callCancelled());
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+          if (uidsOnly) return { cancelled: false, available: true, results: [], total: 0 };
+          const semanticStr = buildSemanticQuery(parsed);
+          if (semanticStr.length === 0) {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+          if (typeof adapter.semanticSearch !== "function") {
+            return { cancelled: false, available: false, results: [], total: 0 };
+          }
+          if (typeof adapter.semanticSearchEnabled === "function" && !adapter.semanticSearchEnabled()) {
+            return { cancelled: false, available: false, results: [], total: 0 };
+          }
+          let raw;
+          try {
+            raw = await adapter.semanticSearch(semanticStr, { k });
+          } catch {
+            return { cancelled: false, available: false, results: [], total: 0 };
+          }
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+          const available = Array.isArray(raw) ? true : raw?.available !== false;
+          if (!available) return { cancelled: false, available: false, results: [], total: 0 };
+          const hits = Array.isArray(raw) ? raw : Array.isArray(raw?.hits) ? raw.hits : [];
+          const hitUids = extractSemanticHitUids(hits);
+          if (hitUids.length === 0) {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+          const skipUidSet = skipUids === void 0 ? new Set(firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid)) : new Set(skipUids || []);
+          const candidateUids = hitUids.filter((uid) => !skipUidSet.has(uid));
+          if (candidateUids.length === 0 || typeof adapter.uidsToIds !== "function") {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+          const uidToId = await adapter.uidsToIds(candidateUids);
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+          if (excludeHits.length > 0 && wordExcludedCache === null) {
+            wordExcludedCache = buildWordExcludedNodes(
+              excludeHits,
+              parentsOf,
+              pageLinkParentsOf,
+              maxLevels,
+              { skip, excludedNodes, scopeNodes }
+            );
+          }
+          const keptIds = [];
+          const seenIds = /* @__PURE__ */ new Set();
+          for (let i = 0; i < candidateUids.length; i += 1) {
+            const id = uidToId.get(candidateUids[i]);
+            if (id === void 0 || id === null || seenIds.has(id)) continue;
+            if (skip && skip.has(id)) continue;
+            if (scopeNodes && !scopeNodes.has(id)) continue;
+            if (excludedNodes.has(id)) continue;
+            if (wordExcludedCache && wordExcludedCache.has(id)) continue;
+            seenIds.add(id);
+            keptIds.push(id);
+          }
+          if (keptIds.length === 0) {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+          const idsToPull = collectIdsForSlice(
+            keptIds.map((id) => ({ id, evidence: [], marks: [] })),
+            parentsSnapshot
+          );
+          const nodeById = await adapter.pullNodes(idsToPull);
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+          const models = [];
+          for (let i = 0; i < keptIds.length; i += 1) {
+            const id = keptIds[i];
+            const node = nodeById.get(id);
+            if (!node || !node.uid || skipUidSet.has(node.uid)) continue;
+            if (window) {
+              const nodeTime = Number(node.time) || 0;
+              const inTime = isTimeInWindow(nodeTime, window);
+              const dailyDate = dailyPageDates?.get(rootPageOf(id, parentsSnapshot));
+              const inDaily = dailyDate ? isDailyDateInWindow(dailyDate, window, callTzOffset) : false;
+              if (!inTime && !inDaily) continue;
+            }
+            const path = buildPath(id, parentOf, nodeById);
+            models.push({
+              uid: node.uid,
+              isPage: Boolean(node.isPage),
+              pageTitle: node.pageTitle || (path[0]?.text ?? ""),
+              pageUid: node.pageUid || (path[0]?.uid ?? ""),
+              text: node.text,
+              path,
+              points: null,
+              marks: [],
+              evidence: [],
+              without: null,
+              byMeaning: true
+            });
+          }
+          return { cancelled: false, available: true, results: models, total: models.length };
+        };
         return {
           cancelled: false,
           query,
@@ -4062,12 +4327,14 @@ function createSearchSession({
           results: firstBatch.results,
           ...topUids ? { topUids } : {},
           hasMore: !uidsOnly && cursor < activeResults.length,
-          loadMore
+          loadMore,
+          searchMeaning
         };
       }
       try {
         const first = await runPass(queryText);
         if (!first || first.cancelled) return { cancelled: true };
+        let finalResponse = first;
         if (autocorrect && !uidsOnly && ownTargets && ownTargets.length > 0) {
           const wordTargets = ownTargets.filter(
             (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
@@ -4098,13 +4365,24 @@ function createSearchSession({
                   ownTargets = null;
                   const fixed = await runPass(correctedQuery);
                   if (!fixed || fixed.cancelled) return { cancelled: true };
-                  return { ...fixed, corrected };
+                  finalResponse = { ...fixed, corrected };
                 }
               }
             }
           }
         }
-        return first;
+        if (byMeaning && !uidsOnly && typeof finalResponse.searchMeaning === "function") {
+          const skipUids = finalResponse.closest ? [] : finalResponse.results.map((item) => item.uid);
+          const meaningOut = await finalResponse.searchMeaning({ k: meaningK, skipUids });
+          if (meaningOut.cancelled || isCancelled()) return { cancelled: true };
+          return {
+            ...finalResponse,
+            meaning: meaningOut.results,
+            meaningTotal: meaningOut.total,
+            meaningAvailable: meaningOut.available
+          };
+        }
+        return finalResponse;
       } finally {
         if (standalone) {
           activeStandalone -= 1;

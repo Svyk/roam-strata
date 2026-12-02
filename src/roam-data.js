@@ -37,7 +37,21 @@ const OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 const CODE_BLOCKS_PATTERN = "^\\s*```";
 
 const PULL_PATTERN =
-  "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
+  "[:db/id :block/uid :block/string :node/title :edit/time :create/time {:block/page [:node/title :block/uid]}]";
+
+export function isSemanticSearchEnabled(roamApi) {
+  const data = roamApi?.data;
+  if (!data || typeof data.async?.semanticSearch !== "function") return false;
+  const flag = data.semanticSearchEnabled;
+  if (typeof flag === "function") {
+    try {
+      return Boolean(flag.call(data));
+    } catch {
+      return false;
+    }
+  }
+  return Boolean(flag);
+}
 
 export function escapeTermPattern(term) {
   if (isPatternTerm(term)) {
@@ -318,6 +332,7 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
         const id = raw[":db/id"] ?? unique[i];
         const isPage = hasTitle;
         const pageObj = raw[":block/page"];
+        const time = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
         map.set(id, {
           id,
           uid: rawUid,
@@ -325,10 +340,31 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
           text: isPage ? title : str,
           pageTitle: isPage ? title : String(pageObj?.[":node/title"] ?? ""),
           pageUid: isPage ? rawUid : String(pageObj?.[":block/uid"] ?? ""),
+          time,
         });
       }
 
       return map;
+    },
+
+    semanticSearchEnabled() {
+      return isSemanticSearchEnabled(roamApi);
+    },
+
+    async semanticSearch(searchStr, { k = 25 } = {}) {
+      if (!isSemanticSearchEnabled(roamApi)) {
+        return { available: false, hits: [] };
+      }
+      const query = String(searchStr ?? "").trim();
+      if (query.length === 0) {
+        return { available: true, hits: [] };
+      }
+      try {
+        const raw = await roamApi.data.async.semanticSearch({ "search-str": query, k });
+        return { available: true, hits: Array.isArray(raw) ? raw : [] };
+      } catch {
+        return { available: false, hits: [] };
+      }
     },
   };
 }
