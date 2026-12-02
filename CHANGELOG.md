@@ -8,6 +8,7 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ### Added
 
+- Under a scope or a branch exclusion the likely-odd-word association counts only nodes a result could be.
 - Likely odd word detector (`src/engine.js`, `src/search.js`): on weak searches (no exact/forms/link results, or best `< 50` points) with 3 or more included terms that all have at least one hit, reuses `rank`'s exact-pass buckets to score mean pairwise association `ln((|bucket_i ∩ bucket_j| + 0.5) / (|bucket_i| · |bucket_j| / N + 0.5))` (with scoped `N` when scopes are present) and names the term with the uniquely lowest score as `oddWord: { index, term }` (or `null` on ties or missing terms). Promotes up to 3 top results of the drop-one run without the odd word as a lead group (`likely: true`, `without`, heading `Likely without "<word>":` with the word struck through) and removes those rows from the near-miss rows and groups that follow. Strong searches skip this computation.
 - Surprise gate for weak-search layout (`NEAR_FIRST_SURPRISE = 10`): computes `surprise(row) = -Σ ln(1 - (1 - p_i)^n)` over the terms each row has (using the existing `count(node, Levels)` memo and v0.3 §5.2 guards) across the first 3 near-side rows (`searchSurprise`, `nearFirst = searchSurprise >= 10`).
 - `strata_search` AI tool returns `odd_word` (string or `null`) and `likely` (up to 3 lead rows) before `closest` / `groups` on weak searches.

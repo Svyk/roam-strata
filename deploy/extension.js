@@ -1,4 +1,4 @@
-/* Strata v0.6.0 | MIT | generated; edit src/ */
+/* Strata v0.6.1 | MIT | generated; edit src/ */
 
 // src/time.js
 var FULL_MONTHS = Object.freeze([
@@ -2802,7 +2802,17 @@ function createSearchSession({
         const universe = scopeNodes ? scopeNodes.size : nodeCount;
         let oddWord = null;
         if (!uidsOnly && isWeakSearch && terms.length >= 3 && effectiveMissing.length === 0) {
-          const oddBuckets = ranked.buckets || formRankedBuckets;
+          const rawBuckets = ranked.buckets || formRankedBuckets;
+          const filtered = scopeNodes || excludedNodes.size > 0;
+          const oddBuckets = filtered && Array.isArray(rawBuckets) ? rawBuckets.map((bucket) => {
+            const best = /* @__PURE__ */ new Map();
+            for (const [id, mark] of bucket.best) {
+              if (scopeNodes && !scopeNodes.has(id)) continue;
+              if (excludedNodes.has(id)) continue;
+              best.set(id, mark);
+            }
+            return { ...bucket, best };
+          }) : rawBuckets;
           const foundOdd = findOddWord(oddBuckets, universe);
           if (foundOdd) {
             oddWord = { index: foundOdd.index, term: needles[foundOdd.index] };
@@ -7309,7 +7319,7 @@ function createLifecycle() {
 }
 
 // src/extension.js
-var BUILD_VERSION = true ? "0.6.0" : null;
+var BUILD_VERSION = true ? "0.6.1" : null;
 var activeLifecycle = null;
 function resolveVersion(extension) {
   return BUILD_VERSION || extension?.version || "development";

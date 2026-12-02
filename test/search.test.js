@@ -3170,6 +3170,31 @@ test("v0.6.1 §1: no odd word on ties, when a term has zero hits, or on <3 terms
   assert.equal(scoped.oddWord, null, "scoped N=19 changes pairwise association");
 });
 
+test("v0.6.1 §1: under a scope the odd word is judged only on nodes inside the scope", async () => {
+  // Scope = blocks tagged #Tag and what is under them. Inside it alpha and beta meet once and gamma never
+  // meets either. Untagged sections above the tagged blocks hold alpha+gamma and beta+gamma side by side;
+  // those sections are outside the scope and must not count as meetings.
+  const nodes = [
+    { id: 1, uid: "pgP", text: "Project", isPage: true },
+    { id: 2, uid: "pgT", text: "Tag", isPage: true },
+    { id: 3, uid: "core", text: "#Tag core", parentId: 1, refs: [2] },
+    { id: 4, uid: "a0", text: "alpha note", parentId: 3 },
+    { id: 5, uid: "b0", text: "beta note", parentId: 3 },
+  ];
+  for (let k = 0; k < 5; k += 1) {
+    nodes.push({ id: 10 + 10 * k, uid: `s${k}`, text: `section ${k}`, parentId: 1 });
+    nodes.push({ id: 11 + 10 * k, uid: `sa${k}`, text: `#Tag alpha item ${k}`, parentId: 10 + 10 * k, refs: [2] });
+    nodes.push({ id: 12 + 10 * k, uid: `sg${k}`, text: `#Tag gamma item ${k}`, parentId: 10 + 10 * k, refs: [2] });
+    nodes.push({ id: 100 + 10 * k, uid: `r${k}`, text: `region ${k}`, parentId: 1 });
+    nodes.push({ id: 101 + 10 * k, uid: `rb${k}`, text: `#Tag beta item ${k}`, parentId: 100 + 10 * k, refs: [2] });
+    nodes.push({ id: 102 + 10 * k, uid: `rg${k}`, text: `#Tag gamma thing ${k}`, parentId: 100 + 10 * k, refs: [2] });
+  }
+  const session = newSession(createFakeOutline(nodes));
+  const scoped = await session.search("alpha beta gamma in:#Tag");
+  assert.equal(scoped.total, 0);
+  assert.deepEqual(scoped.oddWord, { index: 2, term: "gamma" });
+});
+
 test("v0.6.1 §2: searchSurprise and nearFirst gate at 10, and searchMeaning skips top 5 near-side uids when nearFirst", async () => {
   // Large graph so rare 2-word leaf block has surprise >= 10, while huge hub page has surprise < 10
   const nodes = [

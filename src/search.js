@@ -1287,7 +1287,20 @@ export function createSearchSession({
         // §1 likely odd word: computed only for weak searches with 3+ terms that all have hits.
         let oddWord = null;
         if (!uidsOnly && isWeakSearch && terms.length >= 3 && effectiveMissing.length === 0) {
-          const oddBuckets = ranked.buckets || formRankedBuckets;
+          const rawBuckets = ranked.buckets || formRankedBuckets;
+          // Buckets walk up past a scope or into excluded branches; count only nodes a result could be.
+          const filtered = scopeNodes || excludedNodes.size > 0;
+          const oddBuckets = filtered && Array.isArray(rawBuckets)
+            ? rawBuckets.map((bucket) => {
+              const best = new Map();
+              for (const [id, mark] of bucket.best) {
+                if (scopeNodes && !scopeNodes.has(id)) continue;
+                if (excludedNodes.has(id)) continue;
+                best.set(id, mark);
+              }
+              return { ...bucket, best };
+            })
+            : rawBuckets;
           const foundOdd = findOddWord(oddBuckets, universe);
           if (foundOdd) {
             oddWord = { index: foundOdd.index, term: needles[foundOdd.index] };

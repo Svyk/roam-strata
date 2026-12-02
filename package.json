@@ -1,6 +1,6 @@
 {
   "name": "roam-strata",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "description": "Finds where the words of a search meet in the outline, when no single block has them all",
   "type": "module",

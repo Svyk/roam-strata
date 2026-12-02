@@ -91,3 +91,20 @@ Every rule above with a test that fails on 0.6.0 code: association and odd word 
 hits, scopes changing N), lead group dedupe, surprise math and guards, both layouts, the non-weak layout
 unchanged, arrival of the meaning section without reordering, AI fields, eval rules, log fields. README
 (weak-search section, How the ranking was tested), CHANGELOG `[0.6.1]`.
+
+## 7. After review and held-out validation (2026-12-01)
+
+- Gemini 4 Carbon reviewed §1 and §2. Tested on the same per-query data: a smaller pseudocount (0.05),
+  subtree-weighted buckets, page-collapsed association and a "drop-one run is not empty" gate named the wrong
+  word in 71 %, 75 %, 55 % and 70 % of random wrong-word searches against 70 % for §1; `surprise` with `n` by marks
+  separated the cases no better than `n` over the whole branch. §1 and §2 stand as written. The case "odd word's
+  group is empty while another group has rows" did not occur in 88 weak searches; an empty group shows no lead.
+- Accepted from the review: under a scope or a branch exclusion the buckets are cut down to nodes a result could
+  be (inside `scopeNodes`, outside `excludedNodes`) before `assoc` is computed. Buckets walk up past the scope, and
+  those ancestors must not count as meetings.
+- Held-out validation (new seeds, new paraphrases; live in Roam, `scripts/eval/live.mjs`, top 10 % / MRR),
+  0.6.0 → 0.6.1: random wrong word 15 / 0.119 → 41 / 0.247; related wrong word 14 / 0.070 → 33 / 0.148; title
+  55 / 0.354 → 57 / 0.349; exact 92 / 0.696 → 92 / 0.693; gist unchanged; paraphrase 23.3 / 0.125 → 21.7 / 0.083.
+- The surprise gate separates long paraphrases (4+ words, few near misses: 12 of 30 weak searches went near
+  first) but not short ones (3 to 4 words: 12 of 16), because the best of many chance pair meetings scores as
+  high as a real one. On short paraphrases the meaning rows therefore start at row 6. Known limit, kept.
