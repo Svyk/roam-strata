@@ -22,17 +22,25 @@ The same test with one word typed in another form (`emails` for `email`, `sleepi
 
 v0.4 added recall scenarios to the harness (`--scenarios`). On the same 200 searches per scenario, v0.4 against v0.3.1: one typo 53 % → 85.5 % in the top 10, one wrong word 27.5 % → 30 %, a page-title word as a cue 68.5 % → 72.5 %, exact words unchanged at 89.5 %.
 
+v0.5, same harness, 200 searches per scenario, against v0.4.1: words that meet only through a `[[page]]` link 0 % → 54.5 % in the top 10; gist words plus the month (`during:`) 59 % → 63.5 % (MRR 0.29 → 0.37); exact words unchanged at 92.5 %.
+
 v0.4 adds six seeded recall scenarios to `scripts/eval/run.mjs` (`--scenarios precise,gist,form,typo,intrusion,title`): exact rare words, medium-frequency gist words (0.1–5 % df), other word forms, 1-edit typos (measured with auto-apply), one wrong word from an unrelated block (measured across exact results and weak groups), and two words plus a page-title word. On the 249k-node notes graph (3 rare words), auto-applying 1-edit typos raised top-10 recall from 56 % to about 81 % with no extra keypress, and weak-match groups raised wrong-word top-10 recall from 9 % (27 % with zero-result near misses) to about 45 %, while exact-word searches stayed at 94–95 %.
+
+v0.5 adds `link` (a block linking a non-daily page with content and ≤ 200 links: 1 word from the linking block, 2 from the linked page within 2 levels) and `gist-date` (gist queries with `during:` the target's month) to `--scenarios`. In simulation on the 249k-node notes graph, following non-daily page links with at most 50 linking blocks raised `link` top-10 recall from 0.5 % (MRR 0.003) to 62 % (MRR 0.447) without altering exact or word-form results, and constraining gist queries to a ±30-day window raised top-10 recall from 58 % to 63 % (MRR 0.31 → 0.37).
 
 ### Block references
 
-When a block references another block (`((uid))`, embed, or alias), the referenced block counts as one level down. Words in the referenced block can meet words in the block that references it, even across pages. Evidence lines that came through a reference use `↗` instead of `↳`. Page links are not followed. Turn this off in Settings with **Follow block references**.
+When a block references another block (`((uid))`, embed, or alias), the referenced block counts as one level down. Words in the referenced block can meet words in the block that references it, even across pages. Evidence lines that came through a reference use `↗` instead of `↳`. Turn this off in Settings with **Follow block references**.
+
+### Through page links
+
+In a third fallback pass (after exact and word-form results, without altering either), a non-daily page with at least one child block and at most 50 linking blocks counts as one level below each block that links `[[Page]]`. Link-only results follow under `Through page links:`, with `⇢` on evidence reached through a page link (and extra preview mounts labeled `on a linked page`). Daily note pages (`Month Dth, YYYY`), empty pages, and high-fan-in hub pages (> 50 links) are never followed. Hidden branches, scopes, exclusions, and code-block skip apply as in the other passes. Turn this off in Settings with **Follow page links**.
 
 ### Near misses and weak-match groups
 
-When a search with 3 or more included terms has no exact or word-form results (and at most one missing term), Strata shows the closest blocks missing one word, merged across all drop-one runs by points (`No block gathers all N words. Closest, each missing one:`, or the missing-word sentence when one term appears nowhere; status line `0 results · N close`; each row tagged `without <word>`). If two or more terms appear nowhere, nothing is shown.
+When a search with 3 or more included terms has no exact, word-form, or page-link results (and at most one missing term), Strata shows the closest blocks missing one word, merged across all drop-one runs by points (`No block gathers all N words. Closest, each missing one:`, or the missing-word sentence when one term appears nowhere; status line `0 results · N close`; each row tagged `without <word>`). If two or more terms appear nowhere, nothing is shown.
 
-When exact or word-form results do exist for a 3+ term search but the best scores below 50 points, Strata appends one group per included term after those results: `Without "sauna":` (with the dropped word struck through) followed by the top 5 results of the same search without that term (keeping scopes, exclusions, hidden branches, word forms, and normal ranking). Nodes already shown earlier in the list are skipped, empty groups are omitted, and the group whose top result has the most points comes first. The status line shows `2 results · 3 groups`. **Show 50 more** pages exact results first; groups are built once and are not paged further.
+When exact, word-form, or page-link results do exist for a 3+ term search but the best across all three passes scores below 50 points, Strata appends one group per included term after those results: `Without "sauna":` (with the dropped word struck through) followed by the top 5 results of the same search without that term (keeping scopes, exclusions, hidden branches, word forms, page links, time filters, and normal ranking). Nodes already shown earlier in the list are skipped, empty groups are omitted, and the group whose top result has the most points comes first. The status line shows `2 results · 3 groups`. **Show 50 more** pages exact, word-form, and page-link results first; groups are built once and are not paged further.
 
 ## Highlights and preview
 
@@ -48,6 +56,7 @@ When you select a row, the preview scrolls to the first finding and shows a coun
 - `[[Page]]`, `#[[Page]]` and `#tag` are page terms. They rank by distance like words and are colored in the status line as typed. A page term hits the page itself and every block that references it.
 - `-[[Page]]` drops the whole branch: the page, every block on it, every block that references it, and everything under those blocks.
 - `in:[[Page]]` (or `in:#tag`) keeps only results inside that branch. Up to 4 scopes. A page that does not exist shows `No page named "…"`.
+- Time filters: `after:2026-11-01`, `before:2026-12`, `during:2026-11` (a month), `during:2026` (a year), `during:2026-11-15` (a day), and relative `last:30d` / `last:8w` / `last:6m`. Dates use the browser's local time zone; `after` is inclusive and `before` is exclusive. A result passes when the newest edit/create time among the result and its evidence is inside the window, or when its page is a Roam daily note (`Month Dth, YYYY`) whose date is inside the window. Time filters apply to every pass, near misses, and weak groups. The status line shows the window muted (`Nov 2026`, `last 30 days`); bad dates are ignored and listed.
 - `in:word` without `[[` or `#` is an ordinary word, and an unclosed `[[` is plain text while you type.
 - Unquoted terms shorter than 2 characters are ignored.
 - Stop words (`a an and are as at be by for from in is it of on or that the this to was with`) are ignored unless quoted, or unless nothing else would be left.
@@ -91,6 +100,7 @@ Open **Settings → Strata**:
 | Unfold to show findings | On | When you open a result in the main window, unfold the blocks that hold the findings and flash each word. |
 | Match other word forms | On | When a word is typed in another form, also show results with its stem, after the exact ones. |
 | Keep a private search log | Off | Record debounced counts and booleans only (no query text, block ids, or titles) in this browser's `localStorage` (`strata:log:<graph>`, up to 2,000 entries). Turning it off stops logging without deleting existing entries. |
+| Follow page links | On | Also find words across non-daily pages linked with `[[Page]]` (with at least one child and up to 50 linking blocks), after exact and word-form results. |
 
 ## Saved searches
 
@@ -110,17 +120,16 @@ When you open a result in the main window (not the sidebar), Strata unfolds exac
 Strata publishes one read-only tool on `window.RoamExtensionTools["roam-strata"]` (group `Search`) for Tool Hub (Roam chat and local MCP):
 
 - `strata_search`
-  - `query` (string, required): search terms, `"exact phrases"`, `-exclude`
+  - `query` (string, required): search terms, `"exact phrases"`, `-exclude`, `[[Page]]` / `#tag`, `-[[Page]]`, `in:[[Page]]`, and time filters (`after:`, `before:`, `during:`, `last:`)
   - `levels` (integer `2`–`8`, optional): overrides the Levels setting
   - `limit` (integer `1`–`25`, optional, default `10`): maximum results returned
   - `autocorrect` (boolean, optional, default `true`): auto-apply 1-edit typo fixes for missing words
-- Returns `{ ok, query, levels, total, form_total, missing, scopes, hidden, corrected, suggestions, results }`, plus `missing_scopes` when an `in:` page does not exist, `closest` when `total` is `0`, and `groups` on weak non-zero 3+ term searches. Hidden branches apply, and the order does not use your open history. When `autocorrect` is on and missing unquoted words have 1-edit fixes, `results` are for the corrected query and `corrected` maps `{ typed: fixed }`. `total` counts every result; `form_total` counts the ones found only through another word form, each marked `word_form: true` and listed after the exact ones. Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, `quality`). When `total` is `0`, `closest` holds merged near misses for 3+ term queries (each with `without`), or `[]` when none exist. When `total > 0` for a 3+ term search and the best result scores `< 50` points, `groups` returns `[{ without, results }]` (up to 5 deduped rows per group). Texts are cut at 300 characters.
+- Returns `{ ok, query, levels, total, form_total, link_total, missing, scopes, hidden, corrected, suggestions, results }`, plus `window: { from, to }` when a time filter is active, `missing_scopes` when an `in:` page does not exist, `closest` when `total` is `0`, and `groups` on weak non-zero 3+ term searches. Hidden branches apply, and the order does not use your open history. When `autocorrect` is on and missing unquoted words have 1-edit fixes, `results` are for the corrected query and `corrected` maps `{ typed: fixed }`. `total` counts every result; `form_total` counts results found only through another word form (`word_form: true`, after exact ones); `link_total` counts results found only through non-daily `[[Page]]` links (`via_page_link: true`, after word-form ones). Each result has `uid`, `type` (`"block"` or `"page"`), `page`, `path`, `text`, `points`, and `evidence` (`uid`, `text`, `levels_down`, `terms`, `via_reference`, optional `via_page_link`, `quality`). When `total` is `0`, `closest` holds merged near misses for 3+ term queries (each with `without`), or `[]` when none exist. When `total > 0` for a 3+ term search and the best result scores `< 50` points, `groups` returns `[{ without, results }]` (up to 5 deduped rows per group). Texts are cut at 300 characters.
 
 ## Not yet
 
 - Sibling distance
 - An inline `{{strata}}` block
-- Following page links as edges
 - Editing in the preview
 
 ## Install

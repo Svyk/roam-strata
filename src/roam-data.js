@@ -1,8 +1,11 @@
+import { LINK_FAN_IN } from "./engine.js";
 import { isPatternTerm } from "./query.js";
 
 const EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
 
 const REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
+
+const PAGE_REFS_QUERY = "[:find ?r ?p :where [?r :block/refs ?p] [?p :node/title]]";
 
 // Pattern is always passed as a query input, never spliced into query text.
 const BLOCK_TERM_QUERY =
@@ -104,10 +107,12 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
     async buildIndex() {
       const edgeRows = await runQuery(EDGES_QUERY);
       const parents = new Map();
+      const hasChild = new Set();
       if (edgeRows) {
         for (let i = 0; i < edgeRows.length; i += 1) {
           const row = edgeRows[i];
           parents.set(row[0], row[1]);
+          hasChild.add(row[1]);
         }
       }
 
@@ -131,9 +136,33 @@ export function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
 
       await pause();
 
+      const pageRefRows = await runQuery(PAGE_REFS_QUERY);
+      const pageReferrers = new Map();
+      const overCapPages = new Set();
+      if (pageRefRows) {
+        for (let i = 0; i < pageRefRows.length; i += 1) {
+          const row = pageRefRows[i];
+          const referrer = row[0];
+          const pageId = row[1];
+          if (!hasChild.has(pageId) || overCapPages.has(pageId)) continue;
+          let list = pageReferrers.get(pageId);
+          if (!list) {
+            list = [referrer];
+            pageReferrers.set(pageId, list);
+          } else if (list.length >= LINK_FAN_IN) {
+            overCapPages.add(pageId);
+            pageReferrers.delete(pageId);
+          } else {
+            list.push(referrer);
+          }
+        }
+      }
+
+      await pause();
+
       const codeRows = await runQuery(BLOCK_TERM_QUERY, CODE_BLOCKS_PATTERN);
       const codeBlocks = new Set(copyColumnZero(codeRows));
-      return { parents, referrers, codeBlocks };
+      return { parents, referrers, pageReferrers, codeBlocks };
     },
 
     async scanTerm(term) {

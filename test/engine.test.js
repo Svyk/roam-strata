@@ -1215,3 +1215,67 @@ test("v0.3 an exclude hit outside the scope, in an excluded branch or in code do
   assert.deepEqual(rank({ ...base, excludedNodes: new Set([9]) }).results.map((r) => r.id), [2]);
   assert.deepEqual(rank({ ...base, skip: new Set([9]) }).results.map((r) => r.id), [2]);
 });
+
+test("v0.5 pageLinkParentsOf reaches blocks on a linked page as one level down and distinguishes viaPageLink from viaRef", () => {
+  // Page 10 has child 11 (term 1) and grandchild 12 (term 2).
+  // Page 1 has block 2 (term 0) which links [[Page 10]] via pageLinkParentsOf(10) = [2],
+  // and block 3 (term 3) block-referenced by block 2 via parentsOf(3) = [2].
+  const { parentOf, parentsOf } = makeGraph(
+    [[2, 1], [11, 10], [12, 11], [21, 20]],
+    [[2, 21]],
+  );
+  const pageLinkParentsOf = (id) => (id === 10 ? [2] : []);
+
+  // Without pageLinkParentsOf, terms on 2, 11, 12 cannot meet.
+  const withoutLinks = rank({
+    includeHits: [[2], [11], [12]],
+    parentsOf,
+    parentOf,
+    maxLevels: 4,
+  });
+  assert.deepEqual(withoutLinks.results, []);
+
+  // With pageLinkParentsOf: 2 holds term 0 (mark 0), 11 is mark 2 (11 -> 10 -[link]-> 2),
+  // 12 is mark 3 (12 -> 11 -> 10 -[link]-> 2), 21 is mark 1 via block ref (21 -[ref]-> 2).
+  const withLinks = rank({
+    includeHits: [[2], [11], [12], [21]],
+    parentsOf,
+    parentOf,
+    pageLinkParentsOf,
+    maxLevels: 4,
+  });
+  assert.deepEqual(withLinks.results.map((r) => r.id), [2]);
+  const [res] = withLinks.results;
+  assert.deepEqual(res.marks, [0, 2, 3, 1]);
+  assert.deepEqual(res.viaRef, [false, false, false, true]);
+  assert.deepEqual(res.viaPageLink, [false, true, true, false]);
+
+  // A block that only links a page already holding all words is hidden by hidden-result pruning.
+  const hiddenCheck = rank({
+    includeHits: [[11], [12]],
+    parentsOf,
+    parentOf,
+    pageLinkParentsOf,
+    maxLevels: 4,
+  });
+  assert.deepEqual(hiddenCheck.results.map((r) => r.id), [11]);
+
+  // Equal-length non-link path beats page-link flag: if 11 is ALSO a block ref of 1 (mark 2 via 2? no,
+  // if 2 block-refs 11 directly at mark 1, mark 1 beats mark 2; if 2 has child 3 which block-refs 11,
+  // both paths to 2 have length 2: 11 -[ref]-> 3 -> 2 (no page link) vs 11 -> 10 -[link]-> 2).
+  const { parentOf: pOf2, parentsOf: psOf2 } = makeGraph(
+    [[2, 1], [3, 2], [11, 10]],
+    [[3, 11]],
+  );
+  const tie = rank({
+    includeHits: [[2], [11]],
+    parentsOf: psOf2,
+    parentOf: pOf2,
+    pageLinkParentsOf: (id) => (id === 10 ? [2] : []),
+    maxLevels: 4,
+  });
+  assert.equal(tie.results[0].id, 2);
+  assert.deepEqual(tie.results[0].marks, [0, 2]);
+  assert.deepEqual(tie.results[0].viaRef, [false, true]);
+  assert.deepEqual(tie.results[0].viaPageLink, [false, false]);
+});

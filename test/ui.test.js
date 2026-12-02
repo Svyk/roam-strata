@@ -1910,3 +1910,218 @@ test("v0.4.1 UI + session: scoped miss keeps 'No \"statin\" inside the scope.' w
   assert.match(textOf(findByClass(handle.dialog, "strata-status")[0]), /^Showing results for ezetimibe/);
   handle.close();
 });
+
+test("v0.5 UI: Through page links heading across loadMore, ⇢ evidence arrow, muted time window, bad dates, and followPageLinks setting", async () => {
+  const seenOptions = [];
+  const revealStarts = [];
+  const revealPlans = [];
+  const loadMoreRow = {
+    uid: "b-link-2",
+    isPage: false,
+    pageTitle: "Journal",
+    pageUid: "pg-j",
+    text: "consult [[Cardiology]] second",
+    path: [{ uid: "pg-j", text: "Journal" }],
+    points: 1010,
+    marks: [0, 2],
+    viaPageLink: true,
+    evidence: [
+      { uid: "b-ev-link", text: "statin note", mark: 2, terms: ["statin"], viaRef: false, viaPageLink: true },
+    ],
+  };
+
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async revealPlan(uid, evidence) {
+      revealPlans.push({ uid, evidence });
+      return { ancestors: [], toExpand: [] };
+    },
+    async expandBlocks() { return 0; },
+    async search(text, opts) {
+      seenOptions.push({ text, opts });
+      if (text.includes("emptywin")) {
+        return {
+          cancelled: false,
+          query: {
+            include: ["emptywin"],
+            exclude: [],
+            refInclude: [],
+            refExclude: [],
+            scopes: [],
+            timeFilters: [{ kind: "during", precision: "month", year: 2026, month: 11, day: 1, raw: "during:2026-11" }],
+            terms: [{ kind: "word", term: "emptywin", quoted: false }],
+            ignored: ["after:2026-13"],
+          },
+          levels: 4,
+          total: 0,
+          exactTotal: 0,
+          formTotal: 0,
+          linkTotal: 0,
+          window: { from: "2026-11-01", to: "2026-12-01", fromMs: 1, toMs: 2, label: "Nov 2026" },
+          closest: false,
+          weak: false,
+          groups: [],
+          missing: [],
+          missingTerms: [],
+          missingScopes: [],
+          missingFiltered: [],
+          unresolvedRefs: [],
+          scopes: [],
+          hidden: [],
+          terms: ["emptywin"],
+          results: [],
+          hasMore: false,
+          loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 0, exactTotal: 0, formTotal: 0, linkTotal: 0 }),
+        };
+      }
+      return {
+        cancelled: false,
+        query: {
+          include: ["consult", "statin"],
+          exclude: [],
+          refInclude: [],
+          refExclude: [],
+          scopes: [],
+          timeFilters: [{ kind: "last", amount: 30, unit: "d", raw: "last:30d" }],
+          terms: [
+            { kind: "word", term: "consult", quoted: false },
+            { kind: "word", term: "statin", quoted: false },
+          ],
+          ignored: [],
+        },
+        levels: 4,
+        total: 3,
+        exactTotal: 1,
+        formTotal: 0,
+        linkTotal: 2,
+        window: { from: "2026-11-01", to: "2026-12-02", fromMs: 1, toMs: 2, label: "last 30 days" },
+        closest: false,
+        weak: false,
+        groups: [],
+        missing: [],
+        missingTerms: [],
+        missingScopes: [],
+        missingFiltered: [],
+        unresolvedRefs: [],
+        scopes: [],
+        hidden: [],
+        terms: ["consult", "statin"],
+        results: [
+          {
+            uid: "b-exact",
+            isPage: false,
+            pageTitle: "Notes",
+            pageUid: "pg-n",
+            text: "consult statin",
+            path: [{ uid: "pg-n", text: "Notes" }],
+            points: 2000,
+            marks: [0, 1],
+            evidence: [
+              { uid: "b-child", text: "child statin", mark: 1, terms: ["statin"], viaRef: false, viaPageLink: false },
+            ],
+          },
+          {
+            uid: "b-link-1",
+            isPage: false,
+            pageTitle: "Journal",
+            pageUid: "pg-j",
+            text: "consult [[Cardiology]] first",
+            path: [{ uid: "pg-j", text: "Journal" }],
+            points: 1010,
+            marks: [0, 2],
+            viaPageLink: true,
+            evidence: [
+              { uid: "b-ev-link", text: "statin note", mark: 2, terms: ["statin"], viaRef: false, viaPageLink: true },
+              { uid: "b-ev-ref", text: "ref statin", mark: 1, terms: ["statin"], viaRef: true, viaPageLink: false },
+            ],
+          },
+        ],
+        hasMore: true,
+        loadMore: async () => ({
+          cancelled: false,
+          results: [loadMoreRow],
+          hasMore: false,
+          total: 3,
+          exactTotal: 1,
+          formTotal: 0,
+          linkTotal: 2,
+        }),
+      };
+    },
+  };
+
+  let followPageLinks = true;
+  const { doc, win } = createStubDom();
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: { mainWindow: { openBlock() {} } } },
+    searchSession,
+    reveal: { start(plan) { revealStarts.push(plan); } },
+    getSettings: () => ({
+      levels: 4,
+      searchCode: false,
+      preview: false,
+      followRefs: true,
+      followPageLinks,
+      hiddenBranches: [],
+      wordForms: true,
+      reveal: true,
+    }),
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = "consult statin last:30d";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  await flush();
+
+  assert.equal(seenOptions[0].opts.followPageLinks, true);
+  const statusText = textOf(findByClass(handle.dialog, "strata-status")[0]);
+  assert.ok(statusText.includes("1 result · 2 via page links"), `unexpected status: ${statusText}`);
+  assert.ok(statusText.includes("last 30 days"), `status should show window: ${statusText}`);
+
+  // Heading appears once before first link-only row and does not duplicate across loadMore.
+  const headingsBefore = findByClass(handle.dialog, "strata-links-heading");
+  assert.equal(headingsBefore.length, 1);
+  assert.equal(headingsBefore[0].textContent, "Through page links:");
+
+  // Evidence arrows: ↳ for real child, ⇢ for page link, ↗ for block ref.
+  const arrows = findByClass(handle.dialog, "strata-evidence-arrow").map((el) => el.textContent);
+  assert.deepEqual(arrows, ["↳", "⇢", "↗"]);
+
+  // Click Show 50 more -> heading stays once, second link row appended.
+  findByClass(handle.dialog, "strata-more-row")[0].dispatchEvent({ type: "click" });
+  await flush();
+  await flush();
+  assert.equal(findByClass(handle.dialog, "strata-links-heading").length, 1);
+  assert.equal(findByClass(handle.dialog, "strata-row").length, 3);
+
+  // Empty result with window + bad date shows muted Nov 2026, ignored bad date, and clear empty message.
+  followPageLinks = false;
+  input.value = "emptywin during:2026-11 after:2026-13";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  await flush();
+  assert.equal(seenOptions[1].opts.followPageLinks, false);
+  const emptyStatus = textOf(findByClass(handle.dialog, "strata-status")[0]);
+  assert.ok(emptyStatus.includes("Nov 2026"), emptyStatus);
+  assert.ok(emptyStatus.includes("ignored: after:2026-13"), emptyStatus);
+  assert.equal(findByClass(handle.dialog, "strata-empty")[0]?.textContent, "No results in Nov 2026.");
+
+  // Re-run link search and open link-only row: reveal does NOT call revealPlan for viaPageLink-only evidence.
+  followPageLinks = true;
+  input.value = "consult statin last:30d";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  await flush();
+  findByClass(handle.dialog, "strata-row")[1].dispatchEvent({ type: "click" });
+  await flush();
+  assert.equal(revealPlans.length, 0, "viaPageLink and viaRef evidence do not trigger revealPlan");
+  assert.equal(revealStarts.length, 1);
+  assert.deepEqual(revealStarts[0].evidenceUids, ["b-link-1"]);
+});

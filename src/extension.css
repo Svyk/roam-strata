@@ -131,7 +131,8 @@
 
 .strata-closest-heading,
 .strata-groups-heading,
-.strata-forms-heading {
+.strata-forms-heading,
+.strata-links-heading {
   padding: 6px 14px 8px;
   font-size: 12px;
   line-height: 1.4;

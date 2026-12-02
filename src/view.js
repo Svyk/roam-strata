@@ -468,19 +468,22 @@ export function truncatePath(path, maxChars = 76) {
 
 export function mergeEvidence(rankedResult, terms, nodeById) {
   const byHitId = new Map();
-  const { marks, evidence, viaRef, qualities } = rankedResult;
+  const { marks, evidence, viaRef, viaPageLink, qualities } = rankedResult;
+  const hasPageLinkField = Array.isArray(viaPageLink);
 
   for (let i = 0; i < terms.length; i += 1) {
     const mark = marks[i];
     if (mark === 0) continue;
     const hitId = evidence[i];
     const isRef = Boolean(viaRef?.[i]);
+    const isPageLink = Boolean(viaPageLink?.[i]);
     const existing = byHitId.get(hitId);
     const quality = qualities ? qualities[i] : undefined;
     if (existing) {
       existing.terms.push(terms[i]);
       if (mark < existing.mark) existing.mark = mark;
       if (isRef) existing.viaRef = true;
+      if (isPageLink) existing.viaPageLink = true;
       if (quality !== undefined && !(existing.quality >= quality)) existing.quality = quality;
     } else {
       const node = nodeById.get(hitId);
@@ -491,6 +494,7 @@ export function mergeEvidence(rankedResult, terms, nodeById) {
         mark,
         terms: [terms[i]],
         viaRef: isRef,
+        viaPageLink: isPageLink,
         quality,
         firstIndex: i,
       });
@@ -500,12 +504,13 @@ export function mergeEvidence(rankedResult, terms, nodeById) {
   const merged = [...byHitId.values()];
   merged.sort((a, b) => (a.mark - b.mark) || (a.firstIndex - b.firstIndex));
 
-  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef, quality }) => ({
+  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef, viaPageLink: isPageLink, quality }) => ({
     uid,
     text,
     mark,
     terms: matchedTerms,
     viaRef: isRef,
+    ...(hasPageLinkField ? { viaPageLink: isPageLink } : {}),
     ...(quality === undefined ? {} : { quality }),
   }));
 }
