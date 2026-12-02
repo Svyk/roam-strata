@@ -12,6 +12,9 @@ export const DEFAULT_INDEX_TTL_MS = 60_000;
 export const DEFAULT_TERM_TTL_MS = 30_000;
 export const DEFAULT_PAGE_SIZE = 50;
 export const DEFAULT_ROW_BUDGET = 150_000;
+export const WEAK_POINTS = 50;
+export const GROUP_LIMIT = 5;
+export const SINGLE_MISSING_GROUP_LIMIT = 25;
 
 const WORD_START = /^[\p{L}\p{N}]/u;
 const WORD_END = /[\p{L}\p{N}]$/u;
@@ -72,25 +75,6 @@ function collectIdsForSlice(slice, parents) {
   return [...ids];
 }
 
-export function mergeNearMissRuns(runs, order = DEFAULT_ORDER) {
-  const compare = createComparator(order);
-  const mergedById = new Map();
-  for (const { dropIndex, without, terms, results } of runs) {
-    for (const item of results) {
-      const prev = mergedById.get(item.id);
-      if (!prev) {
-        mergedById.set(item.id, { ...item, without, dropIndex, terms });
-        continue;
-      }
-      const diff = compare(item, prev);
-      if (diff < 0 || (diff === 0 && dropIndex < prev.dropIndex)) {
-        mergedById.set(item.id, { ...item, without, dropIndex, terms });
-      }
-    }
-  }
-  return [...mergedById.values()].sort(compare);
-}
-
 function buildViewModels(slice, terms, parents, nodeById) {
   const parentOf = (id) => parents.get(id);
   const models = [];
@@ -99,9 +83,9 @@ function buildViewModels(slice, terms, parents, nodeById) {
     const node = nodeById.get(item.id);
     if (!node || !node.uid) continue;
     const path = buildPath(item.id, parentOf, nodeById);
-    const itemTerms = item.terms || terms;
-    const evidence = mergeEvidence(item, itemTerms, nodeById);
-    models.push({
+    const evTerms = item.subTerms || item.terms || terms;
+    const evidence = mergeEvidence(item, evTerms, nodeById);
+    const model = {
       uid: node.uid,
       isPage: Boolean(node.isPage),
       pageTitle: node.pageTitle || (path[0]?.text ?? ""),
@@ -112,8 +96,11 @@ function buildViewModels(slice, terms, parents, nodeById) {
       marks: item.marks,
       evidence,
       without: item.without ?? null,
-      ...(item.wordForm ? { wordForm: true, terms: item.terms } : {}),
-    });
+    };
+    if (item.wordForm) model.wordForm = true;
+    if (item.fullTerms) model.terms = item.fullTerms;
+    else if (item.wordForm) model.terms = item.terms;
+    models.push(model);
   }
 
   return models;
@@ -552,7 +539,8 @@ export function createSearchSession({
       total: 0,
       exactTotal: 0,
       formTotal: 0,
-      closest: false,
+      weak: false,
+      groups: [],
       missing: [],
       missingTerms: [],
       missingScopes: [],
@@ -961,38 +949,10 @@ export function createSearchSession({
           effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
         }
 
-        let activeResults = [...ranked.results, ...formOnly];
-        let exactRaw = ranked.results.length;
-        let isClosest = false;
-
-        if (activeResults.length === 0 && terms.length >= 3 && effectiveMissing.length <= 1) {
-          const dropIndexes = effectiveMissing.length === 1
-            ? [effectiveMissing[0]]
-            : terms.map((_, idx) => idx);
-
-          const runs = [];
-          for (const dropIdx of dropIndexes) {
-            const keep = (_, idx) => idx !== dropIdx;
-            const subRanked = rank({
-              ...rankArgs,
-              includeHits: includeHits.filter(keep),
-              includeQuality: includeQuality.filter(keep),
-            });
-            runs.push({
-              dropIndex: dropIdx,
-              without: needles[dropIdx],
-              terms: needles.filter(keep),
-              results: subRanked.results,
-            });
-          }
-
-          const merged = mergeNearMissRuns(runs, order);
-          if (merged.length > 0) {
-            activeResults = merged;
-            exactRaw = merged.length;
-            isClosest = true;
-          }
-        }
+        const activeResults = [...ranked.results, ...formOnly];
+        const exactRaw = ranked.results.length;
+        const bestPoints = activeResults.reduce((best, item) => (item.points > best ? item.points : best), 0);
+        const isWeak = terms.length >= 3 && (activeResults.length === 0 || bestPoints < WEAK_POINTS);
 
         const activeRawTotal = activeResults.length;
         const formRaw = activeRawTotal - exactRaw;
@@ -1047,6 +1007,103 @@ export function createSearchSession({
         } else {
           firstBatch = await pullBatch(limit);
           if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        }
+
+        let groups = [];
+        if (!uidsOnly && isWeak && effectiveMissing.length <= 1) {
+          const dropIndexes = effectiveMissing.length === 1
+            ? [effectiveMissing[0]]
+            : terms.map((_, idx) => idx);
+          const perGroupLimit = effectiveMissing.length === 1 ? SINGLE_MISSING_GROUP_LIMIT : GROUP_LIMIT;
+          const exactIds = new Set(activeResults.map((item) => item.id));
+          const compare = createComparator(order);
+
+          const rawGroups = [];
+          for (const dropIdx of dropIndexes) {
+            const keep = (_, idx) => idx !== dropIdx;
+            const subExact = rank({
+              ...rankArgs,
+              includeHits: includeHits.filter(keep),
+              includeQuality: includeQuality.filter(keep),
+            });
+            const subHasForms = stemScans.some((scan, idx) => idx !== dropIdx && Boolean(scan));
+            let subFormOnly = [];
+            if (subHasForms) {
+              const subForm = rank({
+                ...rankArgs,
+                includeHits: formHits.filter(keep),
+                includeQuality: formQuality.filter(keep),
+                timeOf: formTimeOf,
+              });
+              const subExactIds = new Set(subExact.results.map((item) => item.id));
+              subFormOnly = subForm.results
+                .filter((item) => !subExactIds.has(item.id))
+                .map((item) => ({ ...item, wordForm: true }));
+            }
+            const candidates = [...subExact.results, ...subFormOnly].filter((item) => !exactIds.has(item.id));
+            if (candidates.length === 0) continue;
+            rawGroups.push({
+              dropIndex: dropIdx,
+              without: needles[dropIdx],
+              subExactTerms: needles.filter(keep),
+              subFormTerms: formNeedles.filter(keep),
+              candidates,
+            });
+          }
+
+          const seenIds = new Set(exactIds);
+          const remaining = [...rawGroups];
+          const selectedGroups = [];
+          while (remaining.length > 0) {
+            for (let i = remaining.length - 1; i >= 0; i -= 1) {
+              const avail = remaining[i].candidates.filter((item) => !seenIds.has(item.id));
+              if (avail.length === 0) {
+                remaining.splice(i, 1);
+              } else {
+                remaining[i].avail = avail;
+              }
+            }
+            if (remaining.length === 0) break;
+            let bestIdx = 0;
+            for (let i = 1; i < remaining.length; i += 1) {
+              const aTop = remaining[bestIdx].avail[0];
+              const bTop = remaining[i].avail[0];
+              if (
+                bTop.points > aTop.points
+                || (bTop.points === aTop.points && compare(bTop, aTop) < 0)
+                || (bTop.points === aTop.points && compare(bTop, aTop) === 0 && remaining[i].dropIndex < remaining[bestIdx].dropIndex)
+              ) {
+                bestIdx = i;
+              }
+            }
+            const chosen = remaining.splice(bestIdx, 1)[0];
+            const slice = chosen.avail.slice(0, perGroupLimit);
+            for (const item of slice) seenIds.add(item.id);
+            selectedGroups.push({
+              dropIndex: chosen.dropIndex,
+              without: chosen.without,
+              items: slice.map((item) => ({
+                ...item,
+                without: chosen.without,
+                subTerms: item.wordForm ? chosen.subFormTerms : chosen.subExactTerms,
+                fullTerms: item.wordForm ? formNeedles : needles,
+              })),
+            });
+          }
+
+          if (selectedGroups.length > 0) {
+            const allGroupItems = selectedGroups.flatMap((g) => g.items);
+            const groupIds = collectIdsForSlice(allGroupItems, parentsSnapshot);
+            const groupNodes = await adapter.pullNodes(groupIds);
+            if (isCancelled()) return { cancelled: true };
+            groups = selectedGroups
+              .map((g) => ({
+                without: g.without,
+                termIndex: g.dropIndex,
+                results: buildViewModels(g.items, needles, parentsSnapshot, groupNodes),
+              }))
+              .filter((g) => g.results.length > 0);
+          }
         }
 
         const loadMore = async (count = pageSize) => {
@@ -1115,7 +1172,8 @@ export function createSearchSession({
           total: resolvedTotal,
           exactTotal: resolved.exactTotal,
           formTotal: resolved.formTotal,
-          closest: isClosest && resolvedTotal > 0,
+          weak: isWeak,
+          groups,
           missing: effectiveMissing,
           missingTerms: effectiveMissing.map((i) => needles[i]),
           missingScopes: [],

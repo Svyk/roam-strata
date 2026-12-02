@@ -506,7 +506,7 @@ var MIN_TOOL_LIMIT = 1;
 var MAX_TOOL_LIMIT = 25;
 var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
 var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
-var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Zero total: closest lists near misses for 3+ words, suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10). word_form results match another form of a word and follow the exact ones; form_total counts them.`;
+var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Weak 3+ word searches return groups (each without one word); suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.`;
 var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit"]);
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
@@ -620,8 +620,7 @@ function createSearchTool(runtime) {
           const suggested = await session.suggest(response.query, { standalone: true });
           if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
         }
-        const isClosest = Boolean(response.closest);
-        const total = isClosest ? 0 : response.total;
+        const total = response.total;
         const payload = {
           ok: true,
           query: {
@@ -631,20 +630,23 @@ function createSearchTool(runtime) {
           },
           levels,
           total,
-          form_total: isClosest ? 0 : response.formTotal ?? 0,
+          form_total: response.formTotal ?? 0,
           missing: [...response.missingTerms || []],
           scopes: [...response.scopes || []],
           hidden: [...response.hidden || []],
           suggestions,
-          results: isClosest ? [] : response.results.map(formatResult)
+          results: response.results.map(formatResult)
         };
         if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
         if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
         if (response.missingScopes?.length > 0) {
           payload.missing_scopes = [...response.missingScopes];
         }
-        if (total === 0) {
-          payload.closest = isClosest ? response.results.map((item) => ({ ...formatResult(item), without: item.without })) : [];
+        if (response.weak) {
+          payload.groups = (response.groups || []).map((group) => ({
+            without: group.without,
+            results: group.results.map(formatResult)
+          }));
         }
         return payload;
       } catch (error) {
@@ -2041,6 +2043,9 @@ var DEFAULT_INDEX_TTL_MS = 6e4;
 var DEFAULT_TERM_TTL_MS = 3e4;
 var DEFAULT_PAGE_SIZE = 50;
 var DEFAULT_ROW_BUDGET = 15e4;
+var WEAK_POINTS = 50;
+var GROUP_LIMIT = 5;
+var SINGLE_MISSING_GROUP_LIMIT = 25;
 var WORD_START = /^[\p{L}\p{N}]/u;
 var WORD_END = /[\p{L}\p{N}]$/u;
 function escapeRegExp2(str) {
@@ -2093,24 +2098,6 @@ function collectIdsForSlice(slice, parents) {
   }
   return [...ids];
 }
-function mergeNearMissRuns(runs, order = DEFAULT_ORDER) {
-  const compare = createComparator(order);
-  const mergedById = /* @__PURE__ */ new Map();
-  for (const { dropIndex, without, terms, results } of runs) {
-    for (const item of results) {
-      const prev = mergedById.get(item.id);
-      if (!prev) {
-        mergedById.set(item.id, { ...item, without, dropIndex, terms });
-        continue;
-      }
-      const diff = compare(item, prev);
-      if (diff < 0 || diff === 0 && dropIndex < prev.dropIndex) {
-        mergedById.set(item.id, { ...item, without, dropIndex, terms });
-      }
-    }
-  }
-  return [...mergedById.values()].sort(compare);
-}
 function buildViewModels(slice, terms, parents, nodeById) {
   const parentOf = (id) => parents.get(id);
   const models = [];
@@ -2118,9 +2105,9 @@ function buildViewModels(slice, terms, parents, nodeById) {
     const node = nodeById.get(item.id);
     if (!node || !node.uid) continue;
     const path = buildPath(item.id, parentOf, nodeById);
-    const itemTerms = item.terms || terms;
-    const evidence = mergeEvidence(item, itemTerms, nodeById);
-    models.push({
+    const evTerms = item.subTerms || item.terms || terms;
+    const evidence = mergeEvidence(item, evTerms, nodeById);
+    const model = {
       uid: node.uid,
       isPage: Boolean(node.isPage),
       pageTitle: node.pageTitle || (path[0]?.text ?? ""),
@@ -2130,9 +2117,12 @@ function buildViewModels(slice, terms, parents, nodeById) {
       points: item.points,
       marks: item.marks,
       evidence,
-      without: item.without ?? null,
-      ...item.wordForm ? { wordForm: true, terms: item.terms } : {}
-    });
+      without: item.without ?? null
+    };
+    if (item.wordForm) model.wordForm = true;
+    if (item.fullTerms) model.terms = item.fullTerms;
+    else if (item.wordForm) model.terms = item.terms;
+    models.push(model);
   }
   return models;
 }
@@ -2533,7 +2523,8 @@ function createSearchSession({
       total: 0,
       exactTotal: 0,
       formTotal: 0,
-      closest: false,
+      weak: false,
+      groups: [],
       missing: [],
       missingTerms: [],
       missingScopes: [],
@@ -2884,33 +2875,10 @@ function createSearchSession({
           formOnly = formRanked.results.filter((item) => !exactIds.has(item.id)).map((item) => ({ ...item, wordForm: true, terms: formNeedles }));
           effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
         }
-        let activeResults = [...ranked.results, ...formOnly];
-        let exactRaw = ranked.results.length;
-        let isClosest = false;
-        if (activeResults.length === 0 && terms.length >= 3 && effectiveMissing.length <= 1) {
-          const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
-          const runs = [];
-          for (const dropIdx of dropIndexes) {
-            const keep = (_, idx) => idx !== dropIdx;
-            const subRanked = rank({
-              ...rankArgs,
-              includeHits: includeHits.filter(keep),
-              includeQuality: includeQuality.filter(keep)
-            });
-            runs.push({
-              dropIndex: dropIdx,
-              without: needles[dropIdx],
-              terms: needles.filter(keep),
-              results: subRanked.results
-            });
-          }
-          const merged = mergeNearMissRuns(runs, order);
-          if (merged.length > 0) {
-            activeResults = merged;
-            exactRaw = merged.length;
-            isClosest = true;
-          }
-        }
+        const activeResults = [...ranked.results, ...formOnly];
+        const exactRaw = ranked.results.length;
+        const bestPoints = activeResults.reduce((best, item) => item.points > best ? item.points : best, 0);
+        const isWeak = terms.length >= 3 && (activeResults.length === 0 || bestPoints < WEAK_POINTS);
         const activeRawTotal = activeResults.length;
         const formRaw = activeRawTotal - exactRaw;
         let cursor = 0;
@@ -2961,6 +2929,89 @@ function createSearchSession({
         } else {
           firstBatch = await pullBatch(limit);
           if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
+        }
+        let groups = [];
+        if (!uidsOnly && isWeak && effectiveMissing.length <= 1) {
+          const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
+          const perGroupLimit = effectiveMissing.length === 1 ? SINGLE_MISSING_GROUP_LIMIT : GROUP_LIMIT;
+          const exactIds = new Set(activeResults.map((item) => item.id));
+          const compare = createComparator(order);
+          const rawGroups = [];
+          for (const dropIdx of dropIndexes) {
+            const keep = (_, idx) => idx !== dropIdx;
+            const subExact = rank({
+              ...rankArgs,
+              includeHits: includeHits.filter(keep),
+              includeQuality: includeQuality.filter(keep)
+            });
+            const subHasForms = stemScans.some((scan, idx) => idx !== dropIdx && Boolean(scan));
+            let subFormOnly = [];
+            if (subHasForms) {
+              const subForm = rank({
+                ...rankArgs,
+                includeHits: formHits.filter(keep),
+                includeQuality: formQuality.filter(keep),
+                timeOf: formTimeOf
+              });
+              const subExactIds = new Set(subExact.results.map((item) => item.id));
+              subFormOnly = subForm.results.filter((item) => !subExactIds.has(item.id)).map((item) => ({ ...item, wordForm: true }));
+            }
+            const candidates = [...subExact.results, ...subFormOnly].filter((item) => !exactIds.has(item.id));
+            if (candidates.length === 0) continue;
+            rawGroups.push({
+              dropIndex: dropIdx,
+              without: needles[dropIdx],
+              subExactTerms: needles.filter(keep),
+              subFormTerms: formNeedles.filter(keep),
+              candidates
+            });
+          }
+          const seenIds = new Set(exactIds);
+          const remaining = [...rawGroups];
+          const selectedGroups = [];
+          while (remaining.length > 0) {
+            for (let i = remaining.length - 1; i >= 0; i -= 1) {
+              const avail = remaining[i].candidates.filter((item) => !seenIds.has(item.id));
+              if (avail.length === 0) {
+                remaining.splice(i, 1);
+              } else {
+                remaining[i].avail = avail;
+              }
+            }
+            if (remaining.length === 0) break;
+            let bestIdx = 0;
+            for (let i = 1; i < remaining.length; i += 1) {
+              const aTop = remaining[bestIdx].avail[0];
+              const bTop = remaining[i].avail[0];
+              if (bTop.points > aTop.points || bTop.points === aTop.points && compare(bTop, aTop) < 0 || bTop.points === aTop.points && compare(bTop, aTop) === 0 && remaining[i].dropIndex < remaining[bestIdx].dropIndex) {
+                bestIdx = i;
+              }
+            }
+            const chosen = remaining.splice(bestIdx, 1)[0];
+            const slice = chosen.avail.slice(0, perGroupLimit);
+            for (const item of slice) seenIds.add(item.id);
+            selectedGroups.push({
+              dropIndex: chosen.dropIndex,
+              without: chosen.without,
+              items: slice.map((item) => ({
+                ...item,
+                without: chosen.without,
+                subTerms: item.wordForm ? chosen.subFormTerms : chosen.subExactTerms,
+                fullTerms: item.wordForm ? formNeedles : needles
+              }))
+            });
+          }
+          if (selectedGroups.length > 0) {
+            const allGroupItems = selectedGroups.flatMap((g) => g.items);
+            const groupIds = collectIdsForSlice(allGroupItems, parentsSnapshot);
+            const groupNodes = await adapter.pullNodes(groupIds);
+            if (isCancelled()) return { cancelled: true };
+            groups = selectedGroups.map((g) => ({
+              without: g.without,
+              termIndex: g.dropIndex,
+              results: buildViewModels(g.items, needles, parentsSnapshot, groupNodes)
+            })).filter((g) => g.results.length > 0);
+          }
         }
         const loadMore = async (count = pageSize) => {
           if (isCancelled()) {
@@ -3020,7 +3071,8 @@ function createSearchSession({
           total: resolvedTotal,
           exactTotal: resolved.exactTotal,
           formTotal: resolved.formTotal,
-          closest: isClosest && resolvedTotal > 0,
+          weak: isWeak,
+          groups,
           missing: effectiveMissing,
           missingTerms: effectiveMissing.map((i) => needles[i]),
           missingScopes: [],
@@ -3974,6 +4026,9 @@ function createSearchWindow({
   let loadingMore = false;
   let results = [];
   let rowElements = [];
+  let groupResults = [];
+  let groupRowElements = [];
+  let groupsSectionEl = null;
   let activeTerms = [];
   let hasMore = false;
   let loadMoreFn = null;
@@ -4022,7 +4077,7 @@ function createSearchWindow({
     }
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { legend, exclude, scopes, hidden, ignored, total, formTotal, closest, suggestions } = statusState;
+    const { legend, exclude, scopes, hidden, ignored, total, formTotal, groupCount, suggestions } = statusState;
     for (let i = 0; i < legend.length; i += 1) {
       if (i > 0) statusEl.append(doc.createTextNode(" "));
       const span = doc.createElement("span");
@@ -4032,8 +4087,9 @@ function createSearchWindow({
     }
     const prefix = legend.length > 0 ? " · " : "";
     const exactTotal = total - formTotal;
-    let countText = closest ? `${prefix}0 results · ${total} close` : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
-    if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    let countText = `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
+    if (formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
     if (suggestions.length > 0) {
       const missing = suggestions.map((item) => item.kind === "ref" ? `[[${item.term}]]` : `"${item.term}"`);
@@ -4067,7 +4123,7 @@ function createSearchWindow({
     statusState = { kind: isHint ? "hint" : "text", text };
     renderStatus();
   }
-  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, closest }) {
+  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, groupCount = 0 }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
@@ -4078,7 +4134,7 @@ function createSearchWindow({
       ignored: [...ignored],
       total,
       formTotal,
-      closest: Boolean(closest),
+      groupCount,
       suggestions: []
     };
     renderStatus();
@@ -4106,7 +4162,24 @@ function createSearchWindow({
     });
   }
   function totalSelectableRows() {
-    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0);
+    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0) + groupResults.length;
+  }
+  function selectableAt(index) {
+    if (index < 0) return null;
+    if (mode === "saved") {
+      return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
+    }
+    if (index < results.length) {
+      return { kind: "result", el: rowElements[index], result: results[index] };
+    }
+    if (hasMore && index === results.length) {
+      return { kind: "more", el: moreRowEl };
+    }
+    const groupIdx = index - results.length - (hasMore ? 1 : 0);
+    if (groupIdx >= 0 && groupIdx < groupResults.length) {
+      return { kind: "result", el: groupRowElements[groupIdx], result: groupResults[groupIdx] };
+    }
+    return null;
   }
   function updateSelection(nextIndex, { scroll = false } = {}) {
     const count = totalSelectableRows();
@@ -4118,24 +4191,22 @@ function createSearchWindow({
     const clamped = Math.max(0, Math.min(count - 1, nextIndex));
     if (clamped === selectedIndex) return;
     cancelRefresh();
-    if (selectedIndex >= 0) {
-      const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-      if (prevEl) {
-        prevEl.classList.remove("strata-row-selected");
-        prevEl.setAttribute("aria-selected", "false");
-      }
+    const prev = selectableAt(selectedIndex);
+    if (prev?.el) {
+      prev.el.classList.remove("strata-row-selected");
+      prev.el.setAttribute("aria-selected", "false");
     }
     selectedIndex = clamped;
-    const nextEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-    if (nextEl) {
-      nextEl.classList.add("strata-row-selected");
-      nextEl.setAttribute("aria-selected", "true");
-      if (scroll && typeof nextEl.scrollIntoView === "function") {
-        nextEl.scrollIntoView({ block: "nearest" });
+    const next = selectableAt(selectedIndex);
+    if (next?.el) {
+      next.el.classList.add("strata-row-selected");
+      next.el.setAttribute("aria-selected", "true");
+      if (scroll && typeof next.el.scrollIntoView === "function") {
+        next.el.scrollIntoView({ block: "nearest" });
       }
     }
-    if (selectedIndex < results.length) {
-      preview?.show(results[selectedIndex], results[selectedIndex].terms || activeTerms);
+    if (next?.kind === "result") {
+      preview?.show(next.result, next.result.terms || activeTerms);
     } else {
       preview?.clear();
     }
@@ -4181,7 +4252,8 @@ function createSearchWindow({
     close();
     if (plan) reveal.start(plan);
   }
-  function createRowElement(result, index) {
+  function createRowElement(result, indexOrGetter) {
+    const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
     const row = doc.createElement("div");
     row.className = "strata-row";
     row.setAttribute("role", "option");
@@ -4239,7 +4311,7 @@ function createSearchWindow({
       }
     }
     row.addEventListener("mouseenter", () => {
-      updateSelection(index, { scroll: false });
+      updateSelection(getIndex(), { scroll: false });
     });
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
@@ -4281,9 +4353,13 @@ function createSearchWindow({
       const next = await loadMoreFn();
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
       const onMore = selectedIndex === prevCount;
+      const prevGroupIdx = selectedIndex > prevCount ? selectedIndex - prevCount - 1 : -1;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
+      }
+      if (groupsSectionEl) {
+        groupsSectionEl.remove();
       }
       const fragment = doc.createDocumentFragment();
       for (const item of next.results) {
@@ -4306,12 +4382,17 @@ function createSearchWindow({
         renderStatus();
       }
       renderMoreRow();
+      if (groupsSectionEl) {
+        listEl.append(groupsSectionEl);
+      }
       if (onMore) {
         selectedIndex = -1;
         updateSelection(prevCount, { scroll: true });
-      } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {
+      } else if (prevGroupIdx >= 0) {
+        selectedIndex = results.length + (hasMore ? 1 : 0) + prevGroupIdx;
+      } else if (selectedIndex >= totalSelectableRows() && totalSelectableRows() > 0) {
         selectedIndex = -1;
-        updateSelection(results.length - 1, { scroll: true });
+        updateSelection(totalSelectableRows() - 1, { scroll: true });
       }
     } catch (error) {
       if (!closed && myRunId === searchRunId) {
@@ -4327,6 +4408,9 @@ function createSearchWindow({
   function renderEmptyMessage(message) {
     listEl.replaceChildren();
     rowElements = [];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
     moreRowEl = null;
     selectedIndex = -1;
     preview?.clear();
@@ -4337,7 +4421,7 @@ function createSearchWindow({
       listEl.append(emptyEl);
     }
   }
-  function queryStatusFor(response, total, closest) {
+  function queryStatusFor(response, total, groupCount = 0) {
     const query = response.query;
     return {
       legend: (query.terms || []).map((term) => term.kind === "ref" ? term.raw : term.term),
@@ -4349,8 +4433,34 @@ function createSearchWindow({
       hidden: response.hidden || [],
       ignored: query.ignored || [],
       total,
-      closest
+      groupCount
     };
+  }
+  function createGroupsSection(response, groups) {
+    const section = doc.createElement("div");
+    section.className = "strata-groups-section";
+    const intro = doc.createElement("div");
+    intro.className = "strata-groups-heading";
+    intro.textContent = (response.missingTerms || []).length === 1 ? `${missingReason(response)} Without it:` : "One word may be off. Each without one word:";
+    section.append(intro);
+    for (const group of groups) {
+      const heading = doc.createElement("div");
+      heading.className = "strata-group-heading";
+      heading.append(doc.createTextNode('Without "'));
+      const dropped = doc.createElement("span");
+      dropped.className = typeof group.termIndex === "number" && group.termIndex >= 0 ? `strata-mark strata-t${group.termIndex % 8} strata-dropped` : "strata-dropped";
+      dropped.textContent = group.without;
+      heading.append(dropped, doc.createTextNode('":'));
+      section.append(heading);
+      for (const item of group.results || []) {
+        const gIdx = groupResults.length;
+        groupResults.push(item);
+        const rowEl = createRowElement(item, () => results.length + (hasMore ? 1 : 0) + gIdx);
+        groupRowElements.push(rowEl);
+        section.append(rowEl);
+      }
+    }
+    return section;
   }
   function missingReason(response) {
     const first = (response.missing || [])[0];
@@ -4369,6 +4479,10 @@ function createSearchWindow({
     mode = "results";
     cancelRefresh();
     results = [...response.results];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
+    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
     activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
@@ -4384,20 +4498,20 @@ function createSearchWindow({
     if (activeTerms.length === 0) {
       lastRendered = null;
       if (response.query.exclude.length > 0 || (response.query.refExclude || []).length > 0 || (response.query.scopes || []).length > 0) {
-        setQueryStatus(queryStatusFor(response, 0, false));
+        setQueryStatus(queryStatusFor(response, 0, 0));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
       renderEmptyMessage("");
       return;
     }
-    if (response.total === 0) {
-      setQueryStatus(queryStatusFor(response, 0, false));
+    if (response.total === 0 && responseGroups.length === 0) {
+      setQueryStatus(queryStatusFor(response, 0, 0));
       renderEmptyMessage(missingReason(response));
       return;
     }
     setQueryStatus({
-      ...queryStatusFor(response, response.total, Boolean(response.closest)),
+      ...queryStatusFor(response, response.total, responseGroups.length),
       formTotal: response.formTotal || 0
     });
     listEl.replaceChildren();
@@ -4406,12 +4520,6 @@ function createSearchWindow({
     formsHeadingShown = false;
     selectedIndex = -1;
     const fragment = doc.createDocumentFragment();
-    if (response.closest) {
-      const heading = doc.createElement("div");
-      heading.className = "strata-closest-heading";
-      heading.textContent = response.missingTerms.length === 1 ? `${missingReason(response)} Without it:` : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
-      fragment.append(heading);
-    }
     for (let i = 0; i < results.length; i += 1) {
       if (results[i].wordForm && !formsHeadingShown) {
         formsHeadingShown = true;
@@ -4423,6 +4531,10 @@ function createSearchWindow({
     }
     listEl.append(fragment);
     renderMoreRow();
+    if (responseGroups.length > 0) {
+      groupsSectionEl = createGroupsSection(response, responseGroups);
+      listEl.append(groupsSectionEl);
+    }
     updateSelection(0, { scroll: false });
   }
   function searchOptions(currentSettings) {
@@ -4726,11 +4838,12 @@ function createSearchWindow({
         if (!event.shiftKey && !event.altKey) runSavedRow(selectedIndex);
         return;
       }
-      if (selectedIndex === results.length && hasMore) {
+      const chosen = selectableAt(selectedIndex);
+      if (chosen?.kind === "more") {
         void handleLoadMore();
         return;
       }
-      const selected = results[selectedIndex];
+      const selected = chosen?.kind === "result" ? chosen.result : null;
       if (!selected || !selected.uid) return;
       if (event.altKey) {
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;

@@ -119,7 +119,8 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
   assert.ok(entry.guide.length > 0 && entry.guide.length <= MAX_GUIDE_LENGTH);
   assert.match(entry.guide, /blocks under it/i);
   assert.match(entry.guide, /via_reference/);
-  assert.match(entry.guide, /closest/);
+  assert.match(entry.guide, /groups/);
+  assert.doesNotMatch(entry.guide, /\bclosest\b/);
   assert.match(entry.description, /blocks under it/i);
 
   assert.equal(entry.tools.length, 1);
@@ -373,42 +374,51 @@ test("strata_search reports via_reference on reference evidence and honors follo
   assert.equal(withoutRefs.ok, true);
   assert.equal(withoutRefs.total, 0);
   assert.deepEqual(withoutRefs.results, []);
-  assert.deepEqual(withoutRefs.closest, []);
+  assert.equal("closest" in withoutRefs, false);
+  assert.equal("groups" in withoutRefs, false);
 });
 
-test("strata_search returns closest with without when total is 0 and respects limit", async () => {
-  const runtime = makeRuntime([
+test("v0.4 strata_search returns groups on weak searches (5 per group, 25 for one missing) and removes closest", async () => {
+  const nodes = [
     { id: 1, uid: "pg1", text: "Page 1", isPage: true },
-    { id: 2, uid: "b2", text: "alpha beta", parentId: 1 },
     { id: 10, uid: "pg2", text: "Page 2", isPage: true },
-    { id: 11, uid: "b11", text: "beta gamma", parentId: 10 },
     { id: 20, uid: "pg3", text: "Page 3", isPage: true },
-    { id: 21, uid: "b21", text: "alpha gamma", parentId: 20 },
-  ]);
-  const [tool] = createStrataExtensionTools({ runtime, version: "0.2.0" }).tools;
+  ];
+  for (let i = 0; i < 6; i += 1) {
+    nodes.push({ id: 100 + i, uid: `ab${i}`, text: "alpha beta", parentId: 1 });
+  }
+  nodes.push({ id: 200, uid: "bg0", text: "beta gamma", parentId: 10 });
+  nodes.push({ id: 300, uid: "ag0", text: "alpha only", parentId: 20 });
+  nodes.push({ id: 301, uid: "ag0c", text: "gamma child", parentId: 300 });
+
+  const runtime = makeRuntime(nodes);
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.4.0" }).tools;
 
   const out = await tool.execute({ query: "alpha beta gamma", limit: 2 });
   assert.equal(out.ok, true);
   assert.equal(out.total, 0);
   assert.deepEqual(out.results, []);
   assert.deepEqual(out.missing, []);
-  assert.equal(out.closest.length, 2);
-  assert.deepEqual(
-    out.closest.map((r) => ({ uid: r.uid, without: r.without, points: r.points })),
-    [
-      { uid: "b21", without: "beta", points: 2000 },
-      { uid: "b11", without: "alpha", points: 2000 },
-    ],
-  );
+  assert.equal("closest" in out, false);
+  assert.equal(out.groups.length, 3);
+  assert.deepEqual(out.groups.map((g) => g.without), ["alpha", "gamma", "beta"]);
+  assert.equal(out.groups[1].results.length, 5, "each group caps at 5 regardless of tool limit");
+  assert.equal(out.groups[0].results[0].uid, "bg0");
 
-  const oneMissing = await tool.execute({ query: "alpha beta zzq" });
+  // Single missing term gets up to 25 rows
+  const many = [{ id: 1, uid: "pg1", text: "Page 1", isPage: true }];
+  for (let i = 0; i < 27; i += 1) {
+    many.push({ id: 10 + i, uid: `m${i}`, text: `alpha beta ${i}`, parentId: 1 });
+  }
+  const [manyTool] = createStrataExtensionTools({ runtime: makeRuntime(many), version: "0.4.0" }).tools;
+  const oneMissing = await manyTool.execute({ query: "alpha beta zzq" });
   assert.equal(oneMissing.ok, true);
   assert.equal(oneMissing.total, 0);
-  assert.deepEqual(oneMissing.results, []);
   assert.deepEqual(oneMissing.missing, ["zzq"]);
-  assert.equal(oneMissing.closest.length, 1);
-  assert.equal(oneMissing.closest[0].uid, "b2");
-  assert.equal(oneMissing.closest[0].without, "zzq");
+  assert.equal("closest" in oneMissing, false);
+  assert.equal(oneMissing.groups.length, 1);
+  assert.equal(oneMissing.groups[0].without, "zzq");
+  assert.equal(oneMissing.groups[0].results.length, 25);
 });
 
 test("v0.3 guide stays under 900 characters and names the new syntax and the 1-point mark", () => {

@@ -244,6 +244,9 @@ export function createSearchWindow({
   let loadingMore = false;
   let results = [];
   let rowElements = [];
+  let groupResults = [];
+  let groupRowElements = [];
+  let groupsSectionEl = null;
   let activeTerms = [];
   let hasMore = false;
   let loadMoreFn = null;
@@ -297,7 +300,7 @@ export function createSearchWindow({
 
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { legend, exclude, scopes, hidden, ignored, total, formTotal, closest, suggestions } = statusState;
+    const { legend, exclude, scopes, hidden, ignored, total, formTotal, groupCount, suggestions } = statusState;
 
     for (let i = 0; i < legend.length; i += 1) {
       if (i > 0) statusEl.append(doc.createTextNode(" "));
@@ -309,10 +312,9 @@ export function createSearchWindow({
 
     const prefix = legend.length > 0 ? " · " : "";
     const exactTotal = total - formTotal;
-    let countText = closest
-      ? `${prefix}0 results · ${total} close`
-      : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
-    if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    let countText = `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
+    if (formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
 
     if (suggestions.length > 0) {
@@ -353,7 +355,7 @@ export function createSearchWindow({
     renderStatus();
   }
 
-  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, closest }) {
+  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, groupCount = 0 }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
@@ -364,7 +366,7 @@ export function createSearchWindow({
       ignored: [...ignored],
       total,
       formTotal,
-      closest: Boolean(closest),
+      groupCount,
       suggestions: [],
     };
     renderStatus();
@@ -396,7 +398,25 @@ export function createSearchWindow({
   }
 
   function totalSelectableRows() {
-    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0);
+    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0) + groupResults.length;
+  }
+
+  function selectableAt(index) {
+    if (index < 0) return null;
+    if (mode === "saved") {
+      return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
+    }
+    if (index < results.length) {
+      return { kind: "result", el: rowElements[index], result: results[index] };
+    }
+    if (hasMore && index === results.length) {
+      return { kind: "more", el: moreRowEl };
+    }
+    const groupIdx = index - results.length - (hasMore ? 1 : 0);
+    if (groupIdx >= 0 && groupIdx < groupResults.length) {
+      return { kind: "result", el: groupRowElements[groupIdx], result: groupResults[groupIdx] };
+    }
+    return null;
   }
 
   function updateSelection(nextIndex, { scroll = false } = {}) {
@@ -410,26 +430,24 @@ export function createSearchWindow({
     if (clamped === selectedIndex) return;
     cancelRefresh();
 
-    if (selectedIndex >= 0) {
-      const prevEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-      if (prevEl) {
-        prevEl.classList.remove("strata-row-selected");
-        prevEl.setAttribute("aria-selected", "false");
-      }
+    const prev = selectableAt(selectedIndex);
+    if (prev?.el) {
+      prev.el.classList.remove("strata-row-selected");
+      prev.el.setAttribute("aria-selected", "false");
     }
 
     selectedIndex = clamped;
-    const nextEl = selectedIndex < rowElements.length ? rowElements[selectedIndex] : moreRowEl;
-    if (nextEl) {
-      nextEl.classList.add("strata-row-selected");
-      nextEl.setAttribute("aria-selected", "true");
-      if (scroll && typeof nextEl.scrollIntoView === "function") {
-        nextEl.scrollIntoView({ block: "nearest" });
+    const next = selectableAt(selectedIndex);
+    if (next?.el) {
+      next.el.classList.add("strata-row-selected");
+      next.el.setAttribute("aria-selected", "true");
+      if (scroll && typeof next.el.scrollIntoView === "function") {
+        next.el.scrollIntoView({ block: "nearest" });
       }
     }
 
-    if (selectedIndex < results.length) {
-      preview?.show(results[selectedIndex], results[selectedIndex].terms || activeTerms);
+    if (next?.kind === "result") {
+      preview?.show(next.result, next.result.terms || activeTerms);
     } else {
       preview?.clear();
     }
@@ -487,7 +505,8 @@ export function createSearchWindow({
     if (plan) reveal.start(plan);
   }
 
-  function createRowElement(result, index) {
+  function createRowElement(result, indexOrGetter) {
+    const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
     const row = doc.createElement("div");
     row.className = "strata-row";
     row.setAttribute("role", "option");
@@ -554,7 +573,7 @@ export function createSearchWindow({
     }
 
     row.addEventListener("mouseenter", () => {
-      updateSelection(index, { scroll: false });
+      updateSelection(getIndex(), { scroll: false });
     });
 
     row.addEventListener("click", (event) => {
@@ -603,9 +622,13 @@ export function createSearchWindow({
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
 
       const onMore = selectedIndex === prevCount;
+      const prevGroupIdx = selectedIndex > prevCount ? selectedIndex - prevCount - 1 : -1;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
+      }
+      if (groupsSectionEl) {
+        groupsSectionEl.remove();
       }
 
       const fragment = doc.createDocumentFragment();
@@ -629,13 +652,18 @@ export function createSearchWindow({
         renderStatus();
       }
       renderMoreRow();
+      if (groupsSectionEl) {
+        listEl.append(groupsSectionEl);
+      }
 
       if (onMore) {
         selectedIndex = -1;
         updateSelection(prevCount, { scroll: true });
-      } else if (!hasMore && selectedIndex >= results.length && results.length > 0) {
+      } else if (prevGroupIdx >= 0) {
+        selectedIndex = results.length + (hasMore ? 1 : 0) + prevGroupIdx;
+      } else if (selectedIndex >= totalSelectableRows() && totalSelectableRows() > 0) {
         selectedIndex = -1;
-        updateSelection(results.length - 1, { scroll: true });
+        updateSelection(totalSelectableRows() - 1, { scroll: true });
       }
     } catch (error) {
       if (!closed && myRunId === searchRunId) {
@@ -652,6 +680,9 @@ export function createSearchWindow({
   function renderEmptyMessage(message) {
     listEl.replaceChildren();
     rowElements = [];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
     moreRowEl = null;
     selectedIndex = -1;
     preview?.clear();
@@ -663,7 +694,7 @@ export function createSearchWindow({
     }
   }
 
-  function queryStatusFor(response, total, closest) {
+  function queryStatusFor(response, total, groupCount = 0) {
     const query = response.query;
     return {
       legend: (query.terms || []).map((term) => (term.kind === "ref" ? term.raw : term.term)),
@@ -675,8 +706,43 @@ export function createSearchWindow({
       hidden: response.hidden || [],
       ignored: query.ignored || [],
       total,
-      closest,
+      groupCount,
     };
+  }
+
+  function createGroupsSection(response, groups) {
+    const section = doc.createElement("div");
+    section.className = "strata-groups-section";
+
+    const intro = doc.createElement("div");
+    intro.className = "strata-groups-heading";
+    intro.textContent = (response.missingTerms || []).length === 1
+      ? `${missingReason(response)} Without it:`
+      : "One word may be off. Each without one word:";
+    section.append(intro);
+
+    for (const group of groups) {
+      const heading = doc.createElement("div");
+      heading.className = "strata-group-heading";
+      heading.append(doc.createTextNode('Without "'));
+      const dropped = doc.createElement("span");
+      dropped.className = typeof group.termIndex === "number" && group.termIndex >= 0
+        ? `strata-mark strata-t${group.termIndex % 8} strata-dropped`
+        : "strata-dropped";
+      dropped.textContent = group.without;
+      heading.append(dropped, doc.createTextNode('":'));
+      section.append(heading);
+
+      for (const item of group.results || []) {
+        const gIdx = groupResults.length;
+        groupResults.push(item);
+        const rowEl = createRowElement(item, () => results.length + (hasMore ? 1 : 0) + gIdx);
+        groupRowElements.push(rowEl);
+        section.append(rowEl);
+      }
+    }
+
+    return section;
   }
 
   function missingReason(response) {
@@ -699,6 +765,10 @@ export function createSearchWindow({
     mode = "results";
     cancelRefresh();
     results = [...response.results];
+    groupResults = [];
+    groupRowElements = [];
+    groupsSectionEl = null;
+    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
     activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
@@ -723,7 +793,7 @@ export function createSearchWindow({
         || (response.query.refExclude || []).length > 0
         || (response.query.scopes || []).length > 0
       ) {
-        setQueryStatus(queryStatusFor(response, 0, false));
+        setQueryStatus(queryStatusFor(response, 0, 0));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
       }
@@ -731,14 +801,14 @@ export function createSearchWindow({
       return;
     }
 
-    if (response.total === 0) {
-      setQueryStatus(queryStatusFor(response, 0, false));
+    if (response.total === 0 && responseGroups.length === 0) {
+      setQueryStatus(queryStatusFor(response, 0, 0));
       renderEmptyMessage(missingReason(response));
       return;
     }
 
     setQueryStatus({
-      ...queryStatusFor(response, response.total, Boolean(response.closest)),
+      ...queryStatusFor(response, response.total, responseGroups.length),
       formTotal: response.formTotal || 0,
     });
 
@@ -749,15 +819,6 @@ export function createSearchWindow({
     selectedIndex = -1;
 
     const fragment = doc.createDocumentFragment();
-    if (response.closest) {
-      const heading = doc.createElement("div");
-      heading.className = "strata-closest-heading";
-      heading.textContent = response.missingTerms.length === 1
-        ? `${missingReason(response)} Without it:`
-        : `No block gathers all ${activeTerms.length} words. Closest, each missing one:`;
-      fragment.append(heading);
-    }
-
     for (let i = 0; i < results.length; i += 1) {
       if (results[i].wordForm && !formsHeadingShown) {
         formsHeadingShown = true;
@@ -769,6 +830,12 @@ export function createSearchWindow({
     }
     listEl.append(fragment);
     renderMoreRow();
+
+    if (responseGroups.length > 0) {
+      groupsSectionEl = createGroupsSection(response, responseGroups);
+      listEl.append(groupsSectionEl);
+    }
+
     updateSelection(0, { scroll: false });
   }
 
@@ -1105,12 +1172,13 @@ export function createSearchWindow({
         return;
       }
 
-      if (selectedIndex === results.length && hasMore) {
+      const chosen = selectableAt(selectedIndex);
+      if (chosen?.kind === "more") {
         void handleLoadMore();
         return;
       }
 
-      const selected = results[selectedIndex];
+      const selected = chosen?.kind === "result" ? chosen.result : null;
       if (!selected || !selected.uid) return;
 
       if (event.altKey) {

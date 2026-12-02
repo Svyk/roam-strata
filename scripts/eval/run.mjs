@@ -801,7 +801,7 @@ export async function supportsOrderOption() {
 }
 
 async function findTargetRank(searchResponse, targetUid) {
-  if (!searchResponse || searchResponse.cancelled || searchResponse.closest) {
+  if (!searchResponse || searchResponse.cancelled) {
     return null;
   }
 
