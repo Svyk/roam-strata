@@ -686,781 +686,542 @@ function buildSemanticQuery(parsedOrText) {
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
 
-// src/settings.js
-var SETTING_IDS = Object.freeze({
-  levels: "levels",
-  searchCode: "search-code",
-  preview: "preview",
-  followRefs: "follow-refs",
-  hiddenBranches: "hidden-branches",
-  reveal: "reveal",
-  wordForms: "word-forms",
-  searchLog: "search-log",
-  followPageLinks: "follow-page-links",
-  searchByMeaning: "search-by-meaning"
-});
-var SETTING_DEFAULTS = Object.freeze({
-  levels: 4,
-  searchCode: false,
-  preview: true,
-  followRefs: true,
-  hiddenBranches: "",
-  reveal: true,
-  wordForms: true,
-  searchLog: false,
-  followPageLinks: true,
-  searchByMeaning: true
-});
-var LEVEL_MIN = 2;
-var LEVEL_MAX = 8;
-var LEVEL_ITEMS = Object.freeze(["2", "3", "4", "5", "6", "7", "8"]);
-function parseLevels(raw, fallback = SETTING_DEFAULTS.levels) {
-  if (raw == null || raw === "") return fallback;
-  const parsed = Number.parseInt(String(raw), 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(LEVEL_MAX, Math.max(LEVEL_MIN, parsed));
+// src/engine.js
+var UNITS_BY_MARK = [
+  1e8,
+  1e7,
+  1e6,
+  1e5,
+  1e4,
+  1e3,
+  100,
+  10,
+  1
+];
+var POINTS_DIVISOR = 1e5;
+var LINK_FAN_IN = 50;
+var NEAR_FIRST_SURPRISE = 10;
+function unitsForMark(mark) {
+  if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
+  return Math.max(1, Math.round(10 ** (8 - mark)));
 }
-function parseHiddenBranches(raw) {
-  if (typeof raw !== "string" || raw.trim().length === 0) return [];
-  const titles = [];
-  const seen = /* @__PURE__ */ new Set();
-  const add = (title) => {
-    const clean = title.trim();
-    if (clean.length === 0 || seen.has(clean)) return;
-    seen.add(clean);
-    titles.push(clean);
-  };
-  let i = 0;
-  const length = raw.length;
-  while (i < length) {
-    while (i < length && (raw[i] === "," || /\s/.test(raw[i]))) i += 1;
-    if (i >= length) break;
-    if (raw.startsWith("[[", i)) {
-      let depth = 1;
-      let j2 = i + 2;
-      while (j2 < length && depth > 0) {
-        if (raw.startsWith("[[", j2)) {
-          depth += 1;
-          j2 += 2;
-        } else if (raw.startsWith("]]", j2)) {
-          depth -= 1;
-          j2 += 2;
-        } else {
-          j2 += 1;
-        }
-      }
-      if (depth === 0) {
-        add(raw.slice(i + 2, j2 - 2));
-        i = j2;
-        continue;
-      }
+var DEFAULT_ORDER = Object.freeze([
+  "units",
+  "quality",
+  "floorSignificance",
+  "frecency",
+  "significance",
+  "recency",
+  "id"
+]);
+function sortValue(item, key) {
+  if (key === "floorSignificance") return Math.floor(item.significance ?? 0);
+  return item[key] ?? 0;
+}
+function createComparator(order = DEFAULT_ORDER) {
+  const keys = order && order.length > 0 ? [...order] : [...DEFAULT_ORDER];
+  return (a, b) => {
+    for (let i = 0; i < keys.length; i += 1) {
+      const diff = sortValue(b, keys[i]) - sortValue(a, keys[i]);
+      if (diff !== 0) return diff;
     }
-    let j = i;
-    while (j < length && raw[j] !== ",") j += 1;
-    add(raw.slice(i, j));
-    i = j;
-  }
-  return titles;
-}
-function readSettings(extensionAPI) {
-  const get = (id) => extensionAPI?.settings?.get?.(id) ?? null;
-  const rawLevels = get(SETTING_IDS.levels);
-  const rawSearchCode = get(SETTING_IDS.searchCode);
-  const rawPreview = get(SETTING_IDS.preview);
-  const rawFollowRefs = get(SETTING_IDS.followRefs);
-  const rawHiddenBranches = get(SETTING_IDS.hiddenBranches);
-  const rawReveal = get(SETTING_IDS.reveal);
-  const rawWordForms = get(SETTING_IDS.wordForms);
-  const rawSearchLog = get(SETTING_IDS.searchLog);
-  const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
-  const rawSearchByMeaning = get(SETTING_IDS.searchByMeaning);
-  return {
-    levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
-    searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
-    preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview),
-    followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs),
-    hiddenBranches: parseHiddenBranches(rawHiddenBranches),
-    reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
-    wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
-    searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
-    followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks),
-    searchByMeaning: rawSearchByMeaning == null ? SETTING_DEFAULTS.searchByMeaning : Boolean(rawSearchByMeaning)
+    return 0;
   };
 }
-async function initializeSettings(extensionAPI) {
-  if (extensionAPI.settings.canSet === false) return;
-  if (extensionAPI.settings.get(SETTING_IDS.levels) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.levels, String(SETTING_DEFAULTS.levels));
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.searchCode) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.searchCode, SETTING_DEFAULTS.searchCode);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.preview) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.preview, SETTING_DEFAULTS.preview);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.followRefs) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.followRefs, SETTING_DEFAULTS.followRefs);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.hiddenBranches) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.hiddenBranches, SETTING_DEFAULTS.hiddenBranches);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.reveal) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.reveal, SETTING_DEFAULTS.reveal);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.wordForms) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.wordForms, SETTING_DEFAULTS.wordForms);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.searchLog) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.searchLog, SETTING_DEFAULTS.searchLog);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.followPageLinks) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.followPageLinks, SETTING_DEFAULTS.followPageLinks);
-  }
-  if (extensionAPI.settings.get(SETTING_IDS.searchByMeaning) == null) {
-    await extensionAPI.settings.set(SETTING_IDS.searchByMeaning, SETTING_DEFAULTS.searchByMeaning);
-  }
+function qualityLookup(source) {
+  if (typeof source === "number") return () => source;
+  if (source && typeof source.get === "function") return (id) => source.get(id) ?? 1;
+  return () => 1;
 }
-function createSettingsPanel() {
-  return {
-    tabTitle: "Strata",
-    settings: [
-      {
-        id: SETTING_IDS.levels,
-        name: "Levels",
-        description: "Maximum depth below a result where search terms can meet (2 to 8).",
-        action: {
-          type: "select",
-          items: [...LEVEL_ITEMS]
-        }
-      },
-      {
-        id: SETTING_IDS.searchCode,
-        name: "Search code blocks",
-        description: "Include fenced code blocks in search results.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.preview,
-        name: "Preview",
-        description: "Show a read-only preview of the selected result.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.followRefs,
-        name: "Follow block references",
-        description: "Count a referenced block as one level below the block that references it.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.hiddenBranches,
-        name: "Hidden branches",
-        description: "Page titles whose blocks and the blocks that reference them stay out of results, separated by commas. Use [[Title, with comma]] for a comma in a title.",
-        action: {
-          type: "input",
-          placeholder: "Private, [[Journal, old]]"
-        }
-      },
-      {
-        id: SETTING_IDS.reveal,
-        name: "Unfold to show findings",
-        description: "When you open a result, unfold the blocks that hold the findings and flash each word.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.wordForms,
-        name: "Match other word forms",
-        description: "When a word is typed in another form, also show results with its stem, after the exact ones.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.searchLog,
-        name: "Keep a private search log",
-        description: "Record anonymous search counts and open ranks in this browser only. No query text, block ids or titles are stored.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.followPageLinks,
-        name: "Follow page links",
-        description: "Also find words across non-daily pages linked with [[Page]] (up to 50 links), after exact and word-form results.",
-        action: {
-          type: "switch"
-        }
-      },
-      {
-        id: SETTING_IDS.searchByMeaning,
-        name: "Search by meaning",
-        description: "After typing settles, show Roam semantic search hits in a By meaning section (at the top on weak or empty searches, otherwise below the first 10 results).",
-        action: {
-          type: "switch"
-        }
-      }
-    ]
+function createDepthCounter(childrenOf, memo) {
+  const memos = memo || [];
+  const count = (node, levels) => {
+    if (levels <= 0 || typeof childrenOf !== "function") return 1;
+    let map = memos[levels];
+    if (!map) {
+      map = /* @__PURE__ */ new Map();
+      memos[levels] = map;
+    }
+    const cached = map.get(node);
+    if (cached !== void 0) return cached;
+    let total = 1;
+    const kids = childrenOf(node);
+    if (kids) {
+      for (let i = 0; i < kids.length; i += 1) total += count(kids[i], levels - 1);
+    }
+    map.set(node, total);
+    return total;
   };
+  return count;
 }
-
-// src/ai-tools.js
-var EXTENSION_TOOLS_KEY = "roam-strata";
-var MAX_TEXT_LENGTH = 300;
-var DEFAULT_TOOL_LIMIT = 10;
-var MIN_TOOL_LIMIT = 1;
-var MAX_TOOL_LIMIT = 25;
-var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
-var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
-var GUIDE = 'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Zero total returns closest (3+ words); weak 3+ word matches (<50 pts) return groups. 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. by_meaning: true adds Roam semantic hits in meaning. levels 2-8; limit 1-25 (10).';
-var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit", "autocorrect", "by_meaning"]);
-function clipText(value, maxLen = MAX_TEXT_LENGTH) {
-  const text = String(value ?? "");
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, maxLen - 1)}…`;
+function bucketMapOf(bucket) {
+  if (!bucket) return null;
+  if (bucket instanceof Map) return bucket;
+  if (bucket.best instanceof Map) return bucket.best;
+  return null;
 }
-function validateArgs(args) {
-  if (!args || typeof args !== "object" || Array.isArray(args)) {
-    return { ok: false, error: "Arguments must be an object." };
+function pairwiseAssociation(bucketA, bucketB, universe) {
+  const mapA = bucketMapOf(bucketA);
+  const mapB = bucketMapOf(bucketB);
+  if (!mapA || !mapB || !(universe > 0)) return 0;
+  const [small, large] = mapA.size <= mapB.size ? [mapA, mapB] : [mapB, mapA];
+  let overlap = 0;
+  for (const key of small.keys()) {
+    if (large.has(key)) overlap += 1;
   }
-  for (const key of Object.keys(args)) {
-    if (!ALLOWED_PARAMS.has(key)) {
-      return { ok: false, error: `Unknown parameter: ${key}` };
+  const expected = mapA.size * mapB.size / universe;
+  return Math.log((overlap + 0.5) / (expected + 0.5));
+}
+var ODD_TIE_EPS = 1e-12;
+function findOddWord(buckets, universe) {
+  if (!Array.isArray(buckets) || buckets.length < 3 || !(universe > 0)) return null;
+  const k = buckets.length;
+  const maps = new Array(k);
+  for (let i = 0; i < k; i += 1) {
+    const raw = buckets[i];
+    if (raw && typeof raw.hitCount === "number" && raw.hitCount <= 0) return null;
+    const map = bucketMapOf(raw);
+    if (!map || map.size === 0) return null;
+    maps[i] = map;
+  }
+  const sums = new Float64Array(k);
+  for (let i = 0; i < k; i += 1) {
+    for (let j = i + 1; j < k; j += 1) {
+      const a = pairwiseAssociation(maps[i], maps[j], universe);
+      sums[i] += a;
+      sums[j] += a;
     }
   }
-  if (typeof args.query !== "string" || args.query.trim().length === 0) {
-    return { ok: false, error: "query must be a non-empty string." };
-  }
-  let levels = null;
-  if (args.levels !== void 0) {
-    if (typeof args.levels !== "number" || !Number.isInteger(args.levels) || args.levels < LEVEL_MIN || args.levels > LEVEL_MAX) {
-      return {
-        ok: false,
-        error: `levels must be an integer from ${LEVEL_MIN} to ${LEVEL_MAX}.`
-      };
+  const scores = new Array(k);
+  let minIdx = -1;
+  let minScore = Number.POSITIVE_INFINITY;
+  let secondScore = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < k; i += 1) {
+    const score = sums[i] / (k - 1);
+    scores[i] = score;
+    if (score < minScore) {
+      secondScore = minScore;
+      minScore = score;
+      minIdx = i;
+    } else if (score < secondScore) {
+      secondScore = score;
     }
-    levels = args.levels;
   }
-  let limit = DEFAULT_TOOL_LIMIT;
-  if (args.limit !== void 0) {
-    if (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < MIN_TOOL_LIMIT || args.limit > MAX_TOOL_LIMIT) {
-      return {
-        ok: false,
-        error: `limit must be an integer from ${MIN_TOOL_LIMIT} to ${MAX_TOOL_LIMIT}.`
-      };
-    }
-    limit = args.limit;
-  }
-  let autocorrect = true;
-  if (args.autocorrect !== void 0) {
-    if (typeof args.autocorrect !== "boolean") {
-      return { ok: false, error: "autocorrect must be a boolean." };
-    }
-    autocorrect = args.autocorrect;
-  }
-  let byMeaning = false;
-  if (args.by_meaning !== void 0) {
-    if (typeof args.by_meaning !== "boolean") {
-      return { ok: false, error: "by_meaning must be a boolean." };
-    }
-    byMeaning = args.by_meaning;
-  }
-  return { ok: true, query: args.query, levels, limit, autocorrect, byMeaning };
+  if (minIdx === -1 || !Number.isFinite(minScore)) return null;
+  if (Math.abs(secondScore - minScore) <= ODD_TIE_EPS) return null;
+  return { index: minIdx, score: minScore, scores };
 }
-function formatMeaningResult(item) {
-  return {
-    uid: item.uid,
-    type: item.isPage ? "page" : "block",
-    page: clipText(item.pageTitle),
-    path: (item.path || []).map((step) => clipText(step.text)),
-    text: clipText(item.text)
-  };
-}
-function formatResult(item) {
-  return {
-    ...item.wordForm ? { word_form: true } : {},
-    ...item.viaPageLink ? { via_page_link: true } : {},
-    uid: item.uid,
-    type: item.isPage ? "page" : "block",
-    page: clipText(item.pageTitle),
-    path: (item.path || []).map((step) => clipText(step.text)),
-    text: clipText(item.text),
-    points: item.points,
-    evidence: (item.evidence || []).map((ev) => ({
-      uid: ev.uid,
-      text: clipText(ev.text),
-      levels_down: ev.mark,
-      terms: (ev.terms || []).map((t) => isPatternTerm(t) ? t.pattern : t),
-      via_reference: Boolean(ev.viaRef),
-      ...ev.viaPageLink ? { via_page_link: true } : {},
-      quality: ev.quality ?? null
-    }))
-  };
-}
-function createSearchTool(runtime) {
-  return {
-    name: "strata_search",
-    description: TOOL_DESCRIPTION,
-    readOnly: true,
-    parameters: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, in:[[Page]] to scope to a page, and time filters after:/before:/during:/last:.'
-        },
-        levels: {
-          type: "integer",
-          minimum: LEVEL_MIN,
-          maximum: LEVEL_MAX,
-          description: "Maximum levels below a result to search (2 to 8). Defaults to the Levels setting."
-        },
-        limit: {
-          type: "integer",
-          minimum: MIN_TOOL_LIMIT,
-          maximum: MAX_TOOL_LIMIT,
-          default: DEFAULT_TOOL_LIMIT,
-          description: "Maximum number of results to return (1 to 25, default 10)."
-        },
-        autocorrect: {
-          type: "boolean",
-          default: true,
-          description: "Auto-apply 1-edit typo fixes for missing words (default true)."
-        },
-        by_meaning: {
-          type: "boolean",
-          default: false,
-          description: "Also query Roam semantic search (costs one network call) and return filtered hits in meaning."
-        }
-      },
-      required: ["query"],
-      additionalProperties: false
-    },
-    async execute(args) {
-      const checked = validateArgs(args);
-      if (!checked.ok) return checked;
-      if (!runtime || typeof runtime.getSession !== "function") {
-        return { ok: false, error: "Strata is not running." };
-      }
-      try {
-        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : {
-          levels: 4,
-          searchCode: false,
-          followRefs: true,
-          followPageLinks: true,
-          hiddenBranches: [],
-          wordForms: true
-        };
-        const levels = checked.levels ?? settings.levels;
-        const session = runtime.getSession();
-        const response = await session.search(checked.query, {
-          maxLevels: levels,
-          searchCode: settings.searchCode,
-          followRefs: settings.followRefs ?? true,
-          followPageLinks: settings.followPageLinks ?? true,
-          hiddenBranches: settings.hiddenBranches ?? [],
-          wordForms: settings.wordForms ?? true,
-          autocorrect: checked.autocorrect,
-          byMeaning: checked.byMeaning,
-          frecency: false,
-          limit: checked.limit,
-          standalone: true
-        });
-        let suggestions = {};
-        if (typeof session.suggest === "function" && !response.cancelled && (response.missing || []).length > 0) {
-          const suggested = await session.suggest(response.query, { standalone: true });
-          if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
-        }
-        const isClosest = Boolean(response.closest);
-        const total = isClosest ? 0 : response.total;
-        const payload = {
-          ok: true,
-          query: {
-            include: [...response.query.include],
-            exclude: [...response.query.exclude],
-            ignored: [...response.query.ignored]
-          },
-          levels,
-          total,
-          form_total: isClosest ? 0 : response.formTotal ?? 0,
-          link_total: isClosest ? 0 : response.linkTotal ?? 0,
-          missing: [...response.missingTerms || []],
-          scopes: [...response.scopes || []],
-          hidden: [...response.hidden || []],
-          corrected: { ...response.corrected || {} },
-          suggestions,
-          results: isClosest ? [] : response.results.map(formatResult)
-        };
-        if (response.window) {
-          payload.window = { from: response.window.from, to: response.window.to };
-        }
-        if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
-        if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
-        if (response.missingScopes?.length > 0) {
-          payload.missing_scopes = [...response.missingScopes];
-        }
-        if (total === 0) {
-          payload.closest = isClosest ? response.results.map((item) => ({ ...formatResult(item), without: item.without })) : [];
-        } else if (response.weak) {
-          payload.groups = (response.groups || []).map((group) => ({
-            without: group.without,
-            results: group.results.map(formatResult)
-          }));
-        }
-        if (checked.byMeaning) {
-          payload.meaning = Array.isArray(response.meaning) ? response.meaning.map(formatMeaningResult) : [];
-        }
-        return payload;
-      } catch (error) {
-        return { ok: false, error: String(error?.message || error) };
+function rowSurprise({ nodeId, dropIndex = -1, logComplements, count, maxLevels }) {
+  if (!Array.isArray(logComplements) || logComplements.length === 0) return 0;
+  const n = typeof count === "function" ? Math.max(1, count(nodeId, maxLevels)) : 1;
+  let total = 0;
+  for (let i = 0; i < logComplements.length; i += 1) {
+    if (i === dropIndex) continue;
+    const lc = logComplements[i];
+    if (lc < 0) {
+      const prob = -Math.expm1(n * lc);
+      if (prob > 0 && prob < 1) {
+        total -= Math.log(prob);
       }
     }
-  };
-}
-function createStrataExtensionTools({ runtime, version }) {
-  return {
-    name: "Strata",
-    version,
-    description: DESCRIPTION,
-    group: "Search",
-    guide: GUIDE,
-    tools: [createSearchTool(runtime)]
-  };
-}
-function installStrataExtensionTools(win, registration) {
-  if (!win) return () => {
-  };
-  const registry = win.RoamExtensionTools = win.RoamExtensionTools || {};
-  registry[EXTENSION_TOOLS_KEY] = registration;
-  return () => {
-    if (win.RoamExtensionTools?.[EXTENSION_TOOLS_KEY] === registration) {
-      delete win.RoamExtensionTools[EXTENSION_TOOLS_KEY];
-    }
-  };
-}
-
-// src/frecency.js
-var FRECENCY_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1e3;
-var FRECENCY_MAX_ENTRIES = 500;
-function frecencyKey(graphName) {
-  return `strata:opens:${graphName}`;
-}
-function currentScore(entry, now) {
-  if (!entry || typeof entry.s !== "number" || typeof entry.last !== "number") return 0;
-  const age = Math.max(0, now - entry.last);
-  return entry.s * 0.5 ** (age / FRECENCY_HALF_LIFE_MS);
-}
-function sanitize(raw) {
-  const entries = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return entries;
-  for (const [uid, entry] of Object.entries(raw)) {
-    if (entry && typeof entry === "object" && Number.isFinite(entry.s) && Number.isFinite(entry.last) && entry.s > 0) {
-      entries[uid] = { s: entry.s, last: entry.last };
-    }
   }
-  return entries;
+  return total;
 }
-function loadFrecency(storage, key) {
-  try {
-    const raw = storage?.getItem?.(key);
-    if (!raw) return {};
-    return sanitize(JSON.parse(raw));
-  } catch {
-    return {};
-  }
-}
-function saveFrecency(storage, key, entries) {
-  if (typeof storage?.setItem !== "function") return false;
-  try {
-    storage.setItem(key, JSON.stringify(entries));
-    return true;
-  } catch {
-    return false;
-  }
-}
-function frecencyScores(entries, now) {
-  const scores = {};
-  for (const [uid, entry] of Object.entries(entries || {})) {
-    const score = currentScore(entry, now);
-    if (score > 0) scores[uid] = score;
-  }
-  return scores;
-}
-function recordOpen(entries, uid, now, maxEntries = FRECENCY_MAX_ENTRIES) {
-  if (typeof uid !== "string" || uid.length === 0) return { ...entries || {} };
-  const next = { ...entries || {} };
-  next[uid] = { s: currentScore(next[uid], now) + 1, last: now };
-  const uids = Object.keys(next);
-  if (uids.length > maxEntries) {
-    uids.sort((a, b) => currentScore(next[a], now) - currentScore(next[b], now) || (a < b ? -1 : 1));
-    for (let i = 0; i < uids.length - maxEntries; i += 1) delete next[uids[i]];
-  }
-  return next;
-}
-
-// src/log.js
-var LOG_MAX_ENTRIES = 2e3;
-var LOG_IDLE_MS = 3e3;
-var LOG_REPHRASE_WINDOW_MS = 6e4;
-function logKey(graphName) {
-  return `strata:log:${graphName}`;
-}
-function sanitizeEntry(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  if (!Number.isFinite(raw.at)) return null;
-  const num = (v) => Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0;
-  const rank2 = Number.isFinite(raw.openedRank) && raw.openedRank >= 1 ? Math.trunc(raw.openedRank) : null;
-  return {
-    at: raw.at,
-    words: num(raw.words),
-    phrases: num(raw.phrases),
-    refs: num(raw.refs),
-    scopes: num(raw.scopes),
-    excludes: num(raw.excludes),
-    total: num(raw.total),
-    exactTotal: num(raw.exactTotal),
-    formTotal: num(raw.formTotal),
-    meaningCount: num(raw.meaningCount),
-    weak: Boolean(raw.weak),
-    corrected: Boolean(raw.corrected),
-    opened: Boolean(raw.opened),
-    openedRank: rank2,
-    openedFromGroup: Boolean(raw.openedFromGroup),
-    openedFromMeaning: Boolean(raw.openedFromMeaning),
-    sidebar: Boolean(raw.sidebar),
-    copied: Boolean(raw.copied),
-    rephrased: Boolean(raw.rephrased)
-  };
-}
-function loadLog(storage, key) {
-  try {
-    const raw = storage?.getItem?.(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const out = [];
-    for (let i = 0; i < parsed.length; i += 1) {
-      const clean = sanitizeEntry(parsed[i]);
-      if (clean) out.push(clean);
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-function saveLog(storage, key, entries) {
-  if (typeof storage?.setItem !== "function") return false;
-  try {
-    const trimmed = entries.length > LOG_MAX_ENTRIES ? entries.slice(entries.length - LOG_MAX_ENTRIES) : entries;
-    storage.setItem(key, JSON.stringify(trimmed));
-    return true;
-  } catch {
-    return false;
-  }
-}
-function clearLog(storage, key) {
-  try {
-    storage?.removeItem?.(key);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function extractQueryCounts(query) {
-  const terms = Array.isArray(query?.terms) ? query.terms : [];
-  let words = 0;
-  let phrases = 0;
-  let refs = 0;
-  for (let i = 0; i < terms.length; i += 1) {
-    const t = terms[i];
-    if (!t) continue;
-    if (t.kind === "ref") refs += 1;
-    else if (t.quoted) phrases += 1;
-    else words += 1;
-  }
-  const scopes = Array.isArray(query?.scopes) ? query.scopes.length : 0;
-  const excludes = (Array.isArray(query?.exclude) ? query.exclude.length : 0) + (Array.isArray(query?.refExclude) ? query.refExclude.length : 0);
-  return { words, phrases, refs, scopes, excludes };
-}
-function extractMemoryWords(query) {
-  const set = /* @__PURE__ */ new Set();
-  for (const term of query?.terms || []) {
-    if (term?.kind === "word" && typeof term.term === "string" && term.term.length > 0) {
-      set.add(term.term.toLowerCase());
-    }
-  }
-  return set;
-}
-function sharesWord(a, b) {
-  if (!a || !b || a.size === 0 || b.size === 0) return false;
-  for (const word of a) {
-    if (b.has(word)) return true;
-  }
-  return false;
-}
-function summarizeLog(entries) {
-  const list = Array.isArray(entries) ? entries : [];
-  const n = list.length;
-  const share = (count) => n === 0 ? 0 : Number((count / n).toFixed(4));
-  let withResult = 0;
-  let opened = 0;
-  let rephrased = 0;
-  let corrected = 0;
-  let weak = 0;
-  let openedFromGroup = 0;
-  let openedFromMeaning = 0;
-  const openedRankHistogram = { "1": 0, "2-3": 0, "4-10": 0, "11+": 0 };
-  for (let i = 0; i < list.length; i += 1) {
-    const entry = list[i];
-    if ((entry.total || 0) >= 1) withResult += 1;
-    if (entry.opened) {
-      opened += 1;
-      const r = entry.openedRank;
-      if (typeof r === "number" && r >= 1) {
-        if (r === 1) openedRankHistogram["1"] += 1;
-        else if (r <= 3) openedRankHistogram["2-3"] += 1;
-        else if (r <= 10) openedRankHistogram["4-10"] += 1;
-        else openedRankHistogram["11+"] += 1;
-      }
-      if (entry.openedFromGroup) openedFromGroup += 1;
-      if (entry.openedFromMeaning) openedFromMeaning += 1;
-    }
-    if (entry.rephrased) rephrased += 1;
-    if (entry.corrected) corrected += 1;
-    if (entry.weak) weak += 1;
-  }
-  return {
-    summary: {
-      entries: n,
-      shareWithResult: share(withResult),
-      shareOpened: share(opened),
-      openedRankHistogram,
-      shareRephrased: share(rephrased),
-      shareCorrected: share(corrected),
-      shareWeak: share(weak),
-      shareOpenedFromGroup: share(openedFromGroup),
-      shareOpenedFromMeaning: share(openedFromMeaning)
-    },
-    entries: list
-  };
-}
-function createSearchLogger({
-  storage = null,
-  getStorage = null,
-  key = null,
-  getKey = null,
-  isEnabled = () => false,
-  now = () => Date.now(),
-  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
-  clearTimer = (id) => globalThis.clearTimeout(id)
-} = {}) {
-  let pending = null;
-  let timerId = null;
-  let lastUnopened = null;
-  const resolveStorage = () => typeof getStorage === "function" ? getStorage() : storage;
-  const resolveKey = () => typeof getKey === "function" ? getKey() : key;
-  function cancelTimer() {
-    if (timerId !== null) {
-      clearTimer(timerId);
-      timerId = null;
-    }
-  }
-  function flush() {
-    cancelTimer();
-    const current = pending;
-    pending = null;
-    if (!current || !isEnabled()) return;
-    const store = resolveStorage();
-    const storageKey = resolveKey();
-    if (!store || !storageKey) return;
-    const entries = loadLog(store, storageKey);
-    if (lastUnopened && current.entry.at - lastUnopened.at <= LOG_REPHRASE_WINDOW_MS && sharesWord(current.words, lastUnopened.words)) {
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        if (entries[i].at === lastUnopened.at) {
-          entries[i].rephrased = true;
-          break;
+function buildBucket(hits, parentsOf, maxLevels, qualityOf, pageLinkParentsOf = null) {
+  const best = /* @__PURE__ */ new Map();
+  const source = /* @__PURE__ */ new Map();
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+  const usedLink = hasPageLinks ? /* @__PURE__ */ new Map() : null;
+  const ordered = [...hits].sort((a, b) => qualityOf(b) - qualityOf(a) || b - a);
+  let hitCount = 0;
+  for (let i = 0; i < ordered.length; i += 1) {
+    const hit = ordered[i];
+    if (i > 0 && hit === ordered[i - 1]) continue;
+    hitCount += 1;
+    const existingHit = best.get(hit);
+    if (existingHit !== void 0 && existingHit <= 0) continue;
+    best.set(hit, 0);
+    source.set(hit, hit);
+    if (hasPageLinks) usedLink.set(hit, false);
+    if (maxLevels <= 0) continue;
+    if (!hasPageLinks) {
+      const queue2 = [hit, 0];
+      let head2 = 0;
+      while (head2 < queue2.length) {
+        const node = queue2[head2++];
+        const nextMark = queue2[head2++] + 1;
+        const parents = parentsOf(node);
+        if (!parents || parents.length === 0) continue;
+        for (let p = 0; p < parents.length; p += 1) {
+          const parent = parents[p];
+          if (parent === void 0) continue;
+          const existing = best.get(parent);
+          if (existing !== void 0 && existing <= nextMark) continue;
+          best.set(parent, nextMark);
+          source.set(parent, hit);
+          if (nextMark < maxLevels) {
+            queue2.push(parent, nextMark);
+          }
         }
       }
+      continue;
     }
-    entries.push(current.entry);
-    saveLog(store, storageKey, entries);
-    if (current.entry.opened) {
-      lastUnopened = null;
-    } else {
-      lastUnopened = { at: current.entry.at, words: current.words };
-    }
-  }
-  function noteSearch({ query, total = 0, exactTotal = null, formTotal = 0, weak = false, corrected = false } = {}) {
-    cancelTimer();
-    if (!isEnabled()) {
-      pending = null;
-      return;
-    }
-    const counts = extractQueryCounts(query);
-    if (counts.words + counts.phrases + counts.refs === 0) {
-      pending = null;
-      return;
-    }
-    const resolvedExact = exactTotal === null || exactTotal === void 0 ? Math.max(0, total - formTotal) : exactTotal;
-    pending = {
-      words: extractMemoryWords(query),
-      entry: {
-        at: now(),
-        words: counts.words,
-        phrases: counts.phrases,
-        refs: counts.refs,
-        scopes: counts.scopes,
-        excludes: counts.excludes,
-        total: Math.max(0, Number(total) || 0),
-        exactTotal: Math.max(0, Number(resolvedExact) || 0),
-        formTotal: Math.max(0, Number(formTotal) || 0),
-        meaningCount: 0,
-        weak: Boolean(weak),
-        corrected: Boolean(corrected),
-        opened: false,
-        openedRank: null,
-        openedFromGroup: false,
-        openedFromMeaning: false,
-        sidebar: false,
-        copied: false,
-        rephrased: false
+    const queue = [hit, 0, false];
+    let head = 0;
+    const relax = (parent, nextMark, nextUsedLink) => {
+      if (parent === void 0) return;
+      const existing = best.get(parent);
+      if (existing !== void 0) {
+        if (existing < nextMark) return;
+        if (existing === nextMark) {
+          if (source.get(parent) === hit && usedLink.get(parent) === true && !nextUsedLink) {
+            usedLink.set(parent, false);
+            if (nextMark < maxLevels) queue.push(parent, nextMark, false);
+          }
+          return;
+        }
       }
+      best.set(parent, nextMark);
+      source.set(parent, hit);
+      usedLink.set(parent, nextUsedLink);
+      if (nextMark < maxLevels) queue.push(parent, nextMark, nextUsedLink);
     };
-    timerId = setTimer(() => {
-      timerId = null;
-      flush();
-    }, LOG_IDLE_MS);
+    while (head < queue.length) {
+      const node = queue[head++];
+      const nextMark = queue[head++] + 1;
+      const nodeUsedLink = queue[head++];
+      const parents = parentsOf(node);
+      if (parents && parents.length > 0) {
+        for (let p = 0; p < parents.length; p += 1) {
+          relax(parents[p], nextMark, nodeUsedLink);
+        }
+      }
+      const linkParents = pageLinkParentsOf(node);
+      if (linkParents && linkParents.length > 0) {
+        for (let p = 0; p < linkParents.length; p += 1) {
+          relax(linkParents[p], nextMark, true);
+        }
+      }
+    }
   }
-  function noteMeaning(count = 0) {
-    if (!isEnabled() || !pending) return;
-    pending.entry.meaningCount = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
+  return { best, source, usedLink, hitCount };
+}
+function isViaRef(resultId, evidenceId, mark, parentOf) {
+  let current = evidenceId;
+  for (let step = 0; step < mark; step += 1) {
+    current = parentOf(current);
+    if (current === void 0) return true;
   }
-  function noteOpen({ rank: rank2 = null, sidebar = false, fromGroup = false, fromMeaning = false } = {}) {
-    if (!isEnabled() || !pending) return;
-    pending.entry.opened = true;
-    pending.entry.openedRank = typeof rank2 === "number" && rank2 >= 1 ? Math.trunc(rank2) : null;
-    pending.entry.openedFromGroup = Boolean(fromGroup);
-    pending.entry.openedFromMeaning = Boolean(fromMeaning);
-    pending.entry.sidebar = Boolean(sidebar);
-    flush();
+  return current !== resultId;
+}
+function rank({
+  includeHits,
+  excludeHits = [],
+  parentsOf,
+  parentOf,
+  pageLinkParentsOf = null,
+  maxLevels = 4,
+  skip = null,
+  excludedNodes = null,
+  scopeNodes = null,
+  includeQuality = null,
+  nodeCount = 0,
+  childrenOf = null,
+  countMemo = null,
+  timeOf = null,
+  frecencyById = null,
+  order = DEFAULT_ORDER,
+  returnBuckets = false
+}) {
+  if (!includeHits || includeHits.length === 0) {
+    return { results: [], total: 0, missing: [] };
   }
-  function noteCopy() {
-    if (!isEnabled() || !pending) return;
-    pending.entry.copied = true;
-    flush();
+  const realParentOf = typeof parentOf === "function" ? parentOf : () => void 0;
+  const resolveParents = typeof parentsOf === "function" ? parentsOf : (id) => {
+    const parent = realParentOf(id);
+    return parent === void 0 ? [] : [parent];
+  };
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+  const allParentsOf = hasPageLinks ? (id) => {
+    const base = resolveParents(id);
+    const links = pageLinkParentsOf(id);
+    if (!links || links.length === 0) return base;
+    if (!base || base.length === 0) return links;
+    return [...base, ...links];
+  } : resolveParents;
+  const termCount = includeHits.length;
+  const hasSkip = skip && skip.size > 0;
+  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
+  const hasScope = Boolean(scopeNodes);
+  const dropHit = (id) => hasSkip && skip.has(id) || hasExcludedNodes && excludedNodes.has(id) || hasScope && !scopeNodes.has(id);
+  const hasDrop = hasSkip || hasExcludedNodes || hasScope;
+  const cleanedInclude = [];
+  const missing = [];
+  for (let i = 0; i < termCount; i += 1) {
+    const raw = includeHits[i] || [];
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
+    cleanedInclude.push(kept);
+    if (kept.length === 0) missing.push(i);
   }
-  function reset() {
-    cancelTimer();
-    pending = null;
-    lastUnopened = null;
+  if (missing.length > 0) {
+    return { results: [], total: 0, missing };
   }
-  return { noteSearch, noteMeaning, noteOpen, noteCopy, flush, reset };
+  const qualityOfTerm = [];
+  for (let i = 0; i < termCount; i += 1) {
+    qualityOfTerm.push(qualityLookup(includeQuality?.[i]));
+  }
+  const buckets = new Array(termCount);
+  let smallestIndex = 0;
+  for (let i = 0; i < termCount; i += 1) {
+    buckets[i] = buildBucket(
+      cleanedInclude[i],
+      resolveParents,
+      maxLevels,
+      qualityOfTerm[i],
+      hasPageLinks ? pageLinkParentsOf : null
+    );
+    if (buckets[i].best.size < buckets[smallestIndex].best.size) {
+      smallestIndex = i;
+    }
+  }
+  const excludeBuckets = [];
+  for (const raw of excludeHits) {
+    if (!raw || raw.length === 0) continue;
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
+    if (kept.length > 0) {
+      excludeBuckets.push(buildBucket(kept, allParentsOf, maxLevels, () => 0).best);
+    }
+  }
+  const universe = hasScope ? scopeNodes.size : nodeCount;
+  const logComplement = buckets.map((bucket) => {
+    if (!(universe > 0)) return 0;
+    const p = bucket.hitCount / universe;
+    return p > 0 && p < 1 ? Math.log1p(-p) : 0;
+  });
+  const count = createDepthCounter(childrenOf, countMemo);
+  const candidates = [];
+  for (const [nodeId] of buckets[smallestIndex].best) {
+    if (hasExcludedNodes && excludedNodes.has(nodeId)) continue;
+    if (hasScope && !scopeNodes.has(nodeId)) continue;
+    let matchedAll = true;
+    for (let i = 0; i < termCount; i += 1) {
+      if (i === smallestIndex) continue;
+      if (!buckets[i].best.has(nodeId)) {
+        matchedAll = false;
+        break;
+      }
+    }
+    if (!matchedAll) continue;
+    let excluded = false;
+    for (let j = 0; j < excludeBuckets.length; j += 1) {
+      if (excludeBuckets[j].has(nodeId)) {
+        excluded = true;
+        break;
+      }
+    }
+    if (excluded) continue;
+    const marks = new Array(termCount);
+    const evidence = new Array(termCount);
+    const qualities = new Array(termCount);
+    let units = 0;
+    let quality = 0;
+    let significance = 0;
+    let recency = 0;
+    for (let i = 0; i < termCount; i += 1) {
+      const m = buckets[i].best.get(nodeId);
+      const evidenceId = buckets[i].source.get(nodeId);
+      marks[i] = m;
+      evidence[i] = evidenceId;
+      units += unitsForMark(m);
+      qualities[i] = qualityOfTerm[i](evidenceId);
+      quality += qualities[i];
+      if (logComplement[i] !== 0) {
+        significance -= Math.log(-Math.expm1(count(nodeId, m) * logComplement[i]));
+      }
+      if (typeof timeOf === "function") {
+        const time = timeOf(evidenceId) || 0;
+        if (time > recency) recency = time;
+      }
+    }
+    candidates.push({
+      id: nodeId,
+      units,
+      points: units / POINTS_DIVISOR,
+      marks,
+      evidence,
+      qualities,
+      quality,
+      significance,
+      recency,
+      frecency: frecencyById?.get(nodeId) ?? 0
+    });
+  }
+  const byUnits = [...candidates].sort((a, b) => b.units - a.units || b.id - a.id);
+  const maxBelow = /* @__PURE__ */ new Map();
+  for (let i = 0; i < byUnits.length; i += 1) {
+    const { id, units } = byUnits[i];
+    const parents = allParentsOf(id);
+    if (!parents || parents.length === 0) continue;
+    const stack = [];
+    for (let p = 0; p < parents.length; p += 1) {
+      const parent = parents[p];
+      if (parent === void 0 || maxBelow.has(parent)) continue;
+      maxBelow.set(parent, units);
+      stack.push(parent);
+    }
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const curParents = allParentsOf(cur);
+      if (!curParents || curParents.length === 0) continue;
+      for (let p = 0; p < curParents.length; p += 1) {
+        const parent = curParents[p];
+        if (parent === void 0 || maxBelow.has(parent)) continue;
+        maxBelow.set(parent, units);
+        stack.push(parent);
+      }
+    }
+  }
+  const compare = createComparator(order);
+  candidates.sort(compare);
+  const results = [];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    const bestBelow = maxBelow.get(candidate.id);
+    if (bestBelow !== void 0 && bestBelow > candidate.units) continue;
+    const viaRef = new Array(termCount);
+    const viaPageLink = hasPageLinks ? new Array(termCount) : null;
+    for (let t = 0; t < termCount; t += 1) {
+      const viaNonTree = isViaRef(candidate.id, candidate.evidence[t], candidate.marks[t], realParentOf);
+      if (!viaNonTree) {
+        viaRef[t] = false;
+        if (viaPageLink) viaPageLink[t] = false;
+      } else if (hasPageLinks && buckets[t].usedLink.get(candidate.id)) {
+        viaRef[t] = false;
+        viaPageLink[t] = true;
+      } else {
+        viaRef[t] = true;
+        if (viaPageLink) viaPageLink[t] = false;
+      }
+    }
+    results.push({
+      ...candidate,
+      viaRef,
+      ...viaPageLink ? { viaPageLink } : {}
+    });
+  }
+  return returnBuckets ? { results, total: results.length, missing: [], buckets } : { results, total: results.length, missing: [] };
+}
+
+// src/suggest.js
+var SUGGEST_CHUNK_SIZE = 5e3;
+var URL_PATTERN = /(?:https?:\/\/|www\.)\S+/giu;
+var BLOCK_REF_PATTERN = /\(\([^()]*\)\)/gu;
+var WORD_PATTERN = /\p{L}{3,}/gu;
+var SUGGESTIBLE_PATTERN = /^\p{L}{4,}$/u;
+function isSuggestibleWord(term) {
+  return typeof term === "string" && SUGGESTIBLE_PATTERN.test(term);
+}
+function maxDistanceFor(length) {
+  if (length < 4) return 0;
+  return length <= 5 ? 1 : 2;
+}
+function osaDistance(a, b, max) {
+  const n = a.length;
+  const m = b.length;
+  const over = max + 1;
+  if (Math.abs(n - m) > max) return over;
+  if (n === 0) return m <= max ? m : over;
+  if (m === 0) return n <= max ? n : over;
+  let prev2 = new Array(m + 1).fill(over);
+  let prev = new Array(m + 1).fill(over);
+  for (let j = 0; j <= m && j <= max; j += 1) prev[j] = j;
+  for (let i = 1; i <= n; i += 1) {
+    const cur = new Array(m + 1).fill(over);
+    cur[0] = i <= max ? i : over;
+    let rowMin = cur[0];
+    const lo = Math.max(1, i - max);
+    const hi = Math.min(m, i + max);
+    for (let j = lo; j <= hi; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let value = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        value = Math.min(value, prev2[j - 2] + 1);
+      }
+      if (value > over) value = over;
+      cur[j] = value;
+      if (value < rowMin) rowMin = value;
+    }
+    if (rowMin > max) return over;
+    prev2 = prev;
+    prev = cur;
+  }
+  return Math.min(prev[m], over);
+}
+function tokenizeWords(text) {
+  if (typeof text !== "string" || text.length === 0) return [];
+  const cleaned = text.replace(BLOCK_REF_PATTERN, " ").replace(URL_PATTERN, " ");
+  const matches = cleaned.match(WORD_PATTERN);
+  if (!matches) return [];
+  const out = [];
+  for (let i = 0; i < matches.length; i += 1) {
+    const word = matches[i].toLowerCase();
+    if (!STOP_WORDS.has(word)) out.push(word);
+  }
+  return out;
+}
+function countWordsInto(counts, texts, from = 0, to = texts.length) {
+  const end = Math.min(to, texts.length);
+  for (let i = from; i < end; i += 1) {
+    const words = tokenizeWords(texts[i]);
+    for (let w = 0; w < words.length; w += 1) {
+      counts.set(words[w], (counts.get(words[w]) || 0) + 1);
+    }
+  }
+}
+async function buildWordCounts(textLists, { yieldTurn, isCancelled = () => false, chunkSize = SUGGEST_CHUNK_SIZE } = {}) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const texts of textLists) {
+    for (let from = 0; from < texts.length; from += chunkSize) {
+      if (isCancelled()) return null;
+      countWordsInto(counts, texts, from, from + chunkSize);
+      if (typeof yieldTurn === "function") await yieldTurn();
+    }
+  }
+  if (isCancelled()) return null;
+  return counts;
+}
+function bestSuggestion(word, counts) {
+  if (!isSuggestibleWord(word) || !counts) return null;
+  const target = word.toLowerCase();
+  const max = maxDistanceFor(target.length);
+  let best = null;
+  for (const [candidate, count] of counts) {
+    if (candidate === target) continue;
+    if (Math.abs(candidate.length - target.length) > max) continue;
+    const distance = osaDistance(target, candidate, max);
+    if (distance > max) continue;
+    if (best === null || distance < best.distance || distance === best.distance && count > best.count || distance === best.distance && count === best.count && candidate < best.word) {
+      best = { word: candidate, distance, count };
+    }
+  }
+  return best;
+}
+function bestTitleSuggestion(typed, titles) {
+  if (typeof typed !== "string" || !titles) return null;
+  const target = typed.toLowerCase();
+  const max = maxDistanceFor(target.length);
+  let best = null;
+  for (const title of titles) {
+    if (title === typed) continue;
+    const lower = title.toLowerCase();
+    if (Math.abs(lower.length - target.length) > max) continue;
+    const distance = osaDistance(target, lower, max);
+    if (distance > max) continue;
+    if (best === null || distance < best.distance || distance === best.distance && title.length < best.title.length || distance === best.distance && title.length === best.title.length && title < best.title) {
+      best = { title, distance };
+    }
+  }
+  return best;
 }
 
 // src/view.js
@@ -1916,989 +1677,6 @@ function mergeEvidence(rankedResult, terms, nodeById) {
   }));
 }
 
-// src/reveal.js
-var REVEAL_WAIT_MS = 1500;
-var FLASH_MS = 3e3;
-var FLASH_HOST_CLASS = "strata-flash-host";
-var FLASH_PREFIX = "strata-flash-";
-var SKIP_CLASSES = ["rm-reference-main", "rm-block-children"];
-function blockSelector(uid) {
-  const safe = String(uid).replace(/["\\]/g, "\\$&");
-  return `.rm-block[data-block-uid="${safe}"]`;
-}
-function textOf(node) {
-  return typeof node.data === "string" ? node.data : String(node.textContent ?? "");
-}
-function collectBlockText(root, out = []) {
-  if (!root) return out;
-  if (root.nodeType === 3) {
-    if (textOf(root).length > 0) out.push(root);
-    return out;
-  }
-  const kids = root.childNodes || root.children;
-  if (!kids) return out;
-  for (let i = 0; i < kids.length; i += 1) {
-    const kid = kids[i];
-    if (kid && kid.nodeType !== 3 && SKIP_CLASSES.some((name) => kid.classList?.contains?.(name))) continue;
-    collectBlockText(kid, out);
-  }
-  return out;
-}
-function scrollableParent(el, win) {
-  let node = el.parentElement || el.parent || null;
-  while (node) {
-    let overflowY = "";
-    try {
-      overflowY = win?.getComputedStyle?.(node)?.overflowY ?? "";
-    } catch {
-      overflowY = "";
-    }
-    if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight) return node;
-    node = node.parentElement || node.parent || null;
-  }
-  return null;
-}
-function scrollToThird(el, doc, win) {
-  const container = scrollableParent(el, win);
-  if (container && typeof el.getBoundingClientRect === "function" && typeof container.getBoundingClientRect === "function") {
-    const elRect = el.getBoundingClientRect();
-    const boxRect = container.getBoundingClientRect();
-    const view = Number(container.clientHeight) || Number(boxRect.height) || 0;
-    container.scrollTop = Math.max(0, Math.round((Number(container.scrollTop) || 0) + elRect.top - boxRect.top - view / 3));
-    return;
-  }
-  el.scrollIntoView?.({ block: "center" });
-}
-function createRevealController({
-  doc = null,
-  win = null,
-  MutationObserverCtor = null,
-  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
-  clearTimer = (id) => globalThis.clearTimeout(id)
-} = {}) {
-  let generation = 0;
-  let waitTimer = null;
-  let flashTimer = null;
-  let observer = null;
-  let host = null;
-  let setNames = [];
-  const resolveDoc = () => doc || globalThis.document || null;
-  const resolveWin = () => win || globalThis.window || null;
-  const registry = () => {
-    const w = resolveWin();
-    return (w?.CSS ?? globalThis.CSS)?.highlights ?? null;
-  };
-  const highlightCtor = () => {
-    const ctor = resolveWin()?.Highlight ?? globalThis.Highlight;
-    return typeof ctor === "function" ? ctor : null;
-  };
-  function stopWaiting() {
-    if (waitTimer !== null) {
-      clearTimer(waitTimer);
-      waitTimer = null;
-    }
-    if (observer) {
-      observer.disconnect();
-      observer = null;
-    }
-  }
-  function clearFlash() {
-    if (flashTimer !== null) {
-      clearTimer(flashTimer);
-      flashTimer = null;
-    }
-    if (host) {
-      host.classList?.remove?.(FLASH_HOST_CLASS);
-      host = null;
-    }
-    const highlights = registry();
-    if (highlights && typeof highlights.delete === "function") {
-      for (const name of setNames) highlights.delete(name);
-      if (typeof highlights.keys === "function") {
-        for (const name of [...highlights.keys()]) {
-          if (typeof name === "string" && name.startsWith(FLASH_PREFIX)) highlights.delete(name);
-        }
-      }
-    }
-    setNames = [];
-  }
-  function clear() {
-    generation += 1;
-    stopWaiting();
-    clearFlash();
-  }
-  function flash(article, plan, firstEl) {
-    const ownerDoc = resolveDoc();
-    const highlights = registry();
-    const Ctor = highlightCtor();
-    if (!ownerDoc || !highlights || !Ctor || typeof ownerDoc.createRange !== "function") return;
-    scrollToThird(firstEl, ownerDoc, resolveWin());
-    const nodes = [];
-    const seenUids = /* @__PURE__ */ new Set();
-    for (const uid of plan.evidenceUids) {
-      if (seenUids.has(uid)) continue;
-      seenUids.add(uid);
-      const blockEl = article.querySelector(blockSelector(uid));
-      if (blockEl) collectBlockText(blockEl, nodes);
-    }
-    const matches = findTextMatches(nodes.map(textOf), plan.terms);
-    const rangesByColor = /* @__PURE__ */ new Map();
-    for (const match of matches) {
-      const textNode = nodes[match.node];
-      if (!textNode) continue;
-      try {
-        const range = ownerDoc.createRange();
-        range.setStart(textNode, match.start);
-        range.setEnd(textNode, match.end);
-        const color = match.term % 8;
-        if (!rangesByColor.has(color)) rangesByColor.set(color, []);
-        rangesByColor.get(color).push(range);
-      } catch {
-      }
-    }
-    if (rangesByColor.size === 0) return;
-    host = article;
-    host.classList?.add?.(FLASH_HOST_CLASS);
-    for (const [color, ranges] of rangesByColor) {
-      const name = `${FLASH_PREFIX}t${color}`;
-      highlights.set(name, new Ctor(...ranges));
-      setNames.push(name);
-    }
-    const myGen = generation;
-    flashTimer = setTimer(() => {
-      flashTimer = null;
-      if (myGen === generation) clearFlash();
-    }, FLASH_MS);
-  }
-  function start(plan) {
-    clear();
-    const ownerDoc = resolveDoc();
-    const highlights = registry();
-    if (!ownerDoc || !highlights || !highlightCtor()) return;
-    const uids = (plan?.evidenceUids || []).filter((uid) => typeof uid === "string" && uid.length > 0);
-    const terms = (plan?.terms || []).filter((term) => typeof term === "string" || isPatternTerm(term));
-    if (uids.length === 0 || terms.length === 0) return;
-    const normalized = { resultUid: plan.resultUid, evidenceUids: uids, terms };
-    const myGen = generation;
-    const attempt = () => {
-      if (myGen !== generation) return true;
-      const article = ownerDoc.querySelector(".roam-article");
-      if (!article) return false;
-      let firstEl = null;
-      for (const uid of uids) {
-        firstEl = article.querySelector(blockSelector(uid));
-        if (firstEl) break;
-      }
-      if (!firstEl) return false;
-      stopWaiting();
-      flash(article, normalized, firstEl);
-      return true;
-    };
-    if (attempt()) return;
-    const Observer = MutationObserverCtor || resolveWin()?.MutationObserver || globalThis.MutationObserver;
-    if (typeof Observer === "function") {
-      const target = ownerDoc.querySelector(".roam-article") || ownerDoc.body;
-      if (target) {
-        observer = new Observer(() => {
-          attempt();
-        });
-        observer.observe(target, { childList: true, subtree: true });
-      }
-    }
-    waitTimer = setTimer(() => {
-      waitTimer = null;
-      if (myGen === generation) stopWaiting();
-    }, REVEAL_WAIT_MS);
-  }
-  return {
-    start,
-    clear,
-    get active() {
-      return waitTimer !== null || flashTimer !== null;
-    }
-  };
-}
-
-// src/engine.js
-var UNITS_BY_MARK = [
-  1e8,
-  1e7,
-  1e6,
-  1e5,
-  1e4,
-  1e3,
-  100,
-  10,
-  1
-];
-var POINTS_DIVISOR = 1e5;
-var LINK_FAN_IN = 50;
-function unitsForMark(mark) {
-  if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
-  return Math.max(1, Math.round(10 ** (8 - mark)));
-}
-var DEFAULT_ORDER = Object.freeze([
-  "units",
-  "quality",
-  "floorSignificance",
-  "frecency",
-  "significance",
-  "recency",
-  "id"
-]);
-function sortValue(item, key) {
-  if (key === "floorSignificance") return Math.floor(item.significance ?? 0);
-  return item[key] ?? 0;
-}
-function createComparator(order = DEFAULT_ORDER) {
-  const keys = order && order.length > 0 ? [...order] : [...DEFAULT_ORDER];
-  return (a, b) => {
-    for (let i = 0; i < keys.length; i += 1) {
-      const diff = sortValue(b, keys[i]) - sortValue(a, keys[i]);
-      if (diff !== 0) return diff;
-    }
-    return 0;
-  };
-}
-function qualityLookup(source) {
-  if (typeof source === "number") return () => source;
-  if (source && typeof source.get === "function") return (id) => source.get(id) ?? 1;
-  return () => 1;
-}
-function makeCounter(childrenOf, memo) {
-  const memos = memo || [];
-  const count = (node, levels) => {
-    if (levels <= 0 || typeof childrenOf !== "function") return 1;
-    let map = memos[levels];
-    if (!map) {
-      map = /* @__PURE__ */ new Map();
-      memos[levels] = map;
-    }
-    const cached = map.get(node);
-    if (cached !== void 0) return cached;
-    let total = 1;
-    const kids = childrenOf(node);
-    if (kids) {
-      for (let i = 0; i < kids.length; i += 1) total += count(kids[i], levels - 1);
-    }
-    map.set(node, total);
-    return total;
-  };
-  return count;
-}
-function buildBucket(hits, parentsOf, maxLevels, qualityOf, pageLinkParentsOf = null) {
-  const best = /* @__PURE__ */ new Map();
-  const source = /* @__PURE__ */ new Map();
-  const hasPageLinks = typeof pageLinkParentsOf === "function";
-  const usedLink = hasPageLinks ? /* @__PURE__ */ new Map() : null;
-  const ordered = [...hits].sort((a, b) => qualityOf(b) - qualityOf(a) || b - a);
-  let hitCount = 0;
-  for (let i = 0; i < ordered.length; i += 1) {
-    const hit = ordered[i];
-    if (i > 0 && hit === ordered[i - 1]) continue;
-    hitCount += 1;
-    const existingHit = best.get(hit);
-    if (existingHit !== void 0 && existingHit <= 0) continue;
-    best.set(hit, 0);
-    source.set(hit, hit);
-    if (hasPageLinks) usedLink.set(hit, false);
-    if (maxLevels <= 0) continue;
-    if (!hasPageLinks) {
-      const queue2 = [hit, 0];
-      let head2 = 0;
-      while (head2 < queue2.length) {
-        const node = queue2[head2++];
-        const nextMark = queue2[head2++] + 1;
-        const parents = parentsOf(node);
-        if (!parents || parents.length === 0) continue;
-        for (let p = 0; p < parents.length; p += 1) {
-          const parent = parents[p];
-          if (parent === void 0) continue;
-          const existing = best.get(parent);
-          if (existing !== void 0 && existing <= nextMark) continue;
-          best.set(parent, nextMark);
-          source.set(parent, hit);
-          if (nextMark < maxLevels) {
-            queue2.push(parent, nextMark);
-          }
-        }
-      }
-      continue;
-    }
-    const queue = [hit, 0, false];
-    let head = 0;
-    const relax = (parent, nextMark, nextUsedLink) => {
-      if (parent === void 0) return;
-      const existing = best.get(parent);
-      if (existing !== void 0) {
-        if (existing < nextMark) return;
-        if (existing === nextMark) {
-          if (source.get(parent) === hit && usedLink.get(parent) === true && !nextUsedLink) {
-            usedLink.set(parent, false);
-            if (nextMark < maxLevels) queue.push(parent, nextMark, false);
-          }
-          return;
-        }
-      }
-      best.set(parent, nextMark);
-      source.set(parent, hit);
-      usedLink.set(parent, nextUsedLink);
-      if (nextMark < maxLevels) queue.push(parent, nextMark, nextUsedLink);
-    };
-    while (head < queue.length) {
-      const node = queue[head++];
-      const nextMark = queue[head++] + 1;
-      const nodeUsedLink = queue[head++];
-      const parents = parentsOf(node);
-      if (parents && parents.length > 0) {
-        for (let p = 0; p < parents.length; p += 1) {
-          relax(parents[p], nextMark, nodeUsedLink);
-        }
-      }
-      const linkParents = pageLinkParentsOf(node);
-      if (linkParents && linkParents.length > 0) {
-        for (let p = 0; p < linkParents.length; p += 1) {
-          relax(linkParents[p], nextMark, true);
-        }
-      }
-    }
-  }
-  return { best, source, usedLink, hitCount };
-}
-function isViaRef(resultId, evidenceId, mark, parentOf) {
-  let current = evidenceId;
-  for (let step = 0; step < mark; step += 1) {
-    current = parentOf(current);
-    if (current === void 0) return true;
-  }
-  return current !== resultId;
-}
-function rank({
-  includeHits,
-  excludeHits = [],
-  parentsOf,
-  parentOf,
-  pageLinkParentsOf = null,
-  maxLevels = 4,
-  skip = null,
-  excludedNodes = null,
-  scopeNodes = null,
-  includeQuality = null,
-  nodeCount = 0,
-  childrenOf = null,
-  countMemo = null,
-  timeOf = null,
-  frecencyById = null,
-  order = DEFAULT_ORDER
-}) {
-  if (!includeHits || includeHits.length === 0) {
-    return { results: [], total: 0, missing: [] };
-  }
-  const realParentOf = typeof parentOf === "function" ? parentOf : () => void 0;
-  const resolveParents = typeof parentsOf === "function" ? parentsOf : (id) => {
-    const parent = realParentOf(id);
-    return parent === void 0 ? [] : [parent];
-  };
-  const hasPageLinks = typeof pageLinkParentsOf === "function";
-  const allParentsOf = hasPageLinks ? (id) => {
-    const base = resolveParents(id);
-    const links = pageLinkParentsOf(id);
-    if (!links || links.length === 0) return base;
-    if (!base || base.length === 0) return links;
-    return [...base, ...links];
-  } : resolveParents;
-  const termCount = includeHits.length;
-  const hasSkip = skip && skip.size > 0;
-  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
-  const hasScope = Boolean(scopeNodes);
-  const dropHit = (id) => hasSkip && skip.has(id) || hasExcludedNodes && excludedNodes.has(id) || hasScope && !scopeNodes.has(id);
-  const hasDrop = hasSkip || hasExcludedNodes || hasScope;
-  const cleanedInclude = [];
-  const missing = [];
-  for (let i = 0; i < termCount; i += 1) {
-    const raw = includeHits[i] || [];
-    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
-    cleanedInclude.push(kept);
-    if (kept.length === 0) missing.push(i);
-  }
-  if (missing.length > 0) {
-    return { results: [], total: 0, missing };
-  }
-  const qualityOfTerm = [];
-  for (let i = 0; i < termCount; i += 1) {
-    qualityOfTerm.push(qualityLookup(includeQuality?.[i]));
-  }
-  const buckets = new Array(termCount);
-  let smallestIndex = 0;
-  for (let i = 0; i < termCount; i += 1) {
-    buckets[i] = buildBucket(
-      cleanedInclude[i],
-      resolveParents,
-      maxLevels,
-      qualityOfTerm[i],
-      hasPageLinks ? pageLinkParentsOf : null
-    );
-    if (buckets[i].best.size < buckets[smallestIndex].best.size) {
-      smallestIndex = i;
-    }
-  }
-  const excludeBuckets = [];
-  for (const raw of excludeHits) {
-    if (!raw || raw.length === 0) continue;
-    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
-    if (kept.length > 0) {
-      excludeBuckets.push(buildBucket(kept, allParentsOf, maxLevels, () => 0).best);
-    }
-  }
-  const universe = hasScope ? scopeNodes.size : nodeCount;
-  const logComplement = buckets.map((bucket) => {
-    if (!(universe > 0)) return 0;
-    const p = bucket.hitCount / universe;
-    return p > 0 && p < 1 ? Math.log1p(-p) : 0;
-  });
-  const count = makeCounter(childrenOf, countMemo);
-  const candidates = [];
-  for (const [nodeId] of buckets[smallestIndex].best) {
-    if (hasExcludedNodes && excludedNodes.has(nodeId)) continue;
-    if (hasScope && !scopeNodes.has(nodeId)) continue;
-    let matchedAll = true;
-    for (let i = 0; i < termCount; i += 1) {
-      if (i === smallestIndex) continue;
-      if (!buckets[i].best.has(nodeId)) {
-        matchedAll = false;
-        break;
-      }
-    }
-    if (!matchedAll) continue;
-    let excluded = false;
-    for (let j = 0; j < excludeBuckets.length; j += 1) {
-      if (excludeBuckets[j].has(nodeId)) {
-        excluded = true;
-        break;
-      }
-    }
-    if (excluded) continue;
-    const marks = new Array(termCount);
-    const evidence = new Array(termCount);
-    const qualities = new Array(termCount);
-    let units = 0;
-    let quality = 0;
-    let significance = 0;
-    let recency = 0;
-    for (let i = 0; i < termCount; i += 1) {
-      const m = buckets[i].best.get(nodeId);
-      const evidenceId = buckets[i].source.get(nodeId);
-      marks[i] = m;
-      evidence[i] = evidenceId;
-      units += unitsForMark(m);
-      qualities[i] = qualityOfTerm[i](evidenceId);
-      quality += qualities[i];
-      if (logComplement[i] !== 0) {
-        significance -= Math.log(-Math.expm1(count(nodeId, m) * logComplement[i]));
-      }
-      if (typeof timeOf === "function") {
-        const time = timeOf(evidenceId) || 0;
-        if (time > recency) recency = time;
-      }
-    }
-    candidates.push({
-      id: nodeId,
-      units,
-      points: units / POINTS_DIVISOR,
-      marks,
-      evidence,
-      qualities,
-      quality,
-      significance,
-      recency,
-      frecency: frecencyById?.get(nodeId) ?? 0
-    });
-  }
-  const byUnits = [...candidates].sort((a, b) => b.units - a.units || b.id - a.id);
-  const maxBelow = /* @__PURE__ */ new Map();
-  for (let i = 0; i < byUnits.length; i += 1) {
-    const { id, units } = byUnits[i];
-    const parents = allParentsOf(id);
-    if (!parents || parents.length === 0) continue;
-    const stack = [];
-    for (let p = 0; p < parents.length; p += 1) {
-      const parent = parents[p];
-      if (parent === void 0 || maxBelow.has(parent)) continue;
-      maxBelow.set(parent, units);
-      stack.push(parent);
-    }
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      const curParents = allParentsOf(cur);
-      if (!curParents || curParents.length === 0) continue;
-      for (let p = 0; p < curParents.length; p += 1) {
-        const parent = curParents[p];
-        if (parent === void 0 || maxBelow.has(parent)) continue;
-        maxBelow.set(parent, units);
-        stack.push(parent);
-      }
-    }
-  }
-  const compare = createComparator(order);
-  candidates.sort(compare);
-  const results = [];
-  for (let i = 0; i < candidates.length; i += 1) {
-    const candidate = candidates[i];
-    const bestBelow = maxBelow.get(candidate.id);
-    if (bestBelow !== void 0 && bestBelow > candidate.units) continue;
-    const viaRef = new Array(termCount);
-    const viaPageLink = hasPageLinks ? new Array(termCount) : null;
-    for (let t = 0; t < termCount; t += 1) {
-      const viaNonTree = isViaRef(candidate.id, candidate.evidence[t], candidate.marks[t], realParentOf);
-      if (!viaNonTree) {
-        viaRef[t] = false;
-        if (viaPageLink) viaPageLink[t] = false;
-      } else if (hasPageLinks && buckets[t].usedLink.get(candidate.id)) {
-        viaRef[t] = false;
-        viaPageLink[t] = true;
-      } else {
-        viaRef[t] = true;
-        if (viaPageLink) viaPageLink[t] = false;
-      }
-    }
-    results.push({
-      ...candidate,
-      viaRef,
-      ...viaPageLink ? { viaPageLink } : {}
-    });
-  }
-  return { results, total: results.length, missing: [] };
-}
-
-// src/roam-data.js
-var EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
-var REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
-var PAGE_REFS_QUERY = "[:find ?r ?p :where [?r :block/refs ?p] [?p :node/title]]";
-var BLOCK_TERM_QUERY = "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
-var BLOCK_TERM_TEXT_QUERY = "[:find ?b ?s ?t :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?b :edit/time 0) ?t]]";
-var PAGE_TERM_TEXT_QUERY = "[:find ?p ?s ?t :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?p :edit/time 0) ?e] [(get-else $ ?p :create/time 0) ?c] [(max ?e ?c) ?t]]";
-var PAGE_TITLES_QUERY = "[:find ?p ?title :where [?p :node/title ?title]]";
-var PAGE_COUNT_QUERY = "[:find (count ?p) :where [?p :node/title]]";
-var REF_BLOCKS_QUERY = "[:find ?b ?t :in $ ?p :where [?b :block/refs ?p] [(get-else $ ?b :edit/time 0) ?t]]";
-var UIDS_TO_IDS_QUERY = "[:find ?u ?e :in $ [?u ...] :where [?e :block/uid ?u]]";
-var ALL_BLOCK_STRINGS_QUERY = "[:find ?b ?s :where [?b :block/string ?s]]";
-var PAGE_TIME_PATTERN = "[:db/id :edit/time :create/time]";
-var UID_PATTERN = "[:db/id :block/uid]";
-var OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
-var CODE_BLOCKS_PATTERN = "^\\s*```";
-var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title :edit/time :create/time {:block/page [:node/title :block/uid]}]";
-function isSemanticSearchEnabled(roamApi) {
-  const data = roamApi?.data;
-  if (!data || typeof data.async?.semanticSearch !== "function") return false;
-  const flag = data.semanticSearchEnabled;
-  if (typeof flag === "function") {
-    try {
-      return Boolean(flag.call(data));
-    } catch {
-      return false;
-    }
-  }
-  return Boolean(flag);
-}
-function escapeTermPattern(term) {
-  if (isPatternTerm(term)) {
-    return `(?i)${term.pattern}`;
-  }
-  return `(?i)${String(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
-}
-function resolveQueryFn(roamApi) {
-  const asyncFastQ = roamApi?.data?.async?.fast?.q;
-  if (typeof asyncFastQ === "function") {
-    return (query, ...inputs) => asyncFastQ.call(roamApi.data.async.fast, query, ...inputs);
-  }
-  const syncFastQ = roamApi?.data?.fast?.q;
-  if (typeof syncFastQ === "function") {
-    return (query, ...inputs) => Promise.resolve(syncFastQ.call(roamApi.data.fast, query, ...inputs));
-  }
-  throw new Error("Roam fast.q API is unavailable");
-}
-function resolvePullManyFn(roamApi) {
-  const asyncPull = roamApi?.data?.async?.pull_many;
-  if (typeof asyncPull === "function") {
-    return (pattern, ids) => asyncPull.call(roamApi.data.async, pattern, ids);
-  }
-  const syncPull = roamApi?.data?.pull_many;
-  if (typeof syncPull === "function") {
-    return (pattern, ids) => Promise.resolve(syncPull.call(roamApi.data, pattern, ids));
-  }
-  throw new Error("Roam pull_many API is unavailable");
-}
-function copyColumnZero(rows) {
-  const out = [];
-  if (!rows) return out;
-  for (let i = 0; i < rows.length; i += 1) {
-    out.push(rows[i][0]);
-  }
-  return out;
-}
-function splitRows(rows) {
-  const ids = [];
-  const texts = [];
-  const times = [];
-  if (rows) {
-    for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i];
-      ids.push(row[0]);
-      texts.push(row[1]);
-      times.push(Number(row[2]) || 0);
-    }
-  }
-  return { ids, texts, times };
-}
-function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
-  if (!roamApi?.data) {
-    throw new TypeError("A roamAlphaAPI object with data methods is required");
-  }
-  const runQuery = resolveQueryFn(roamApi);
-  const runPullMany = resolvePullManyFn(roamApi);
-  const pause = yieldTurn || (() => new Promise((resolve) => globalThis.setTimeout(resolve, 0)));
-  return {
-    async buildIndex() {
-      const edgeRows = await runQuery(EDGES_QUERY);
-      const parents = /* @__PURE__ */ new Map();
-      const hasChild = /* @__PURE__ */ new Set();
-      if (edgeRows) {
-        for (let i = 0; i < edgeRows.length; i += 1) {
-          const row = edgeRows[i];
-          parents.set(row[0], row[1]);
-          hasChild.add(row[1]);
-        }
-      }
-      await pause();
-      const refRows = await runQuery(REFS_QUERY);
-      const referrers = /* @__PURE__ */ new Map();
-      if (refRows) {
-        for (let i = 0; i < refRows.length; i += 1) {
-          const row = refRows[i];
-          const referrer = row[0];
-          const target = row[1];
-          let list = referrers.get(target);
-          if (!list) {
-            list = [];
-            referrers.set(target, list);
-          }
-          list.push(referrer);
-        }
-      }
-      await pause();
-      const pageRefRows = await runQuery(PAGE_REFS_QUERY);
-      const pageReferrers = /* @__PURE__ */ new Map();
-      const overCapPages = /* @__PURE__ */ new Set();
-      if (pageRefRows) {
-        for (let i = 0; i < pageRefRows.length; i += 1) {
-          const row = pageRefRows[i];
-          const referrer = row[0];
-          const pageId = row[1];
-          if (!hasChild.has(pageId) || overCapPages.has(pageId)) continue;
-          let list = pageReferrers.get(pageId);
-          if (!list) {
-            list = [referrer];
-            pageReferrers.set(pageId, list);
-          } else if (list.length >= LINK_FAN_IN) {
-            overCapPages.add(pageId);
-            pageReferrers.delete(pageId);
-          } else {
-            list.push(referrer);
-          }
-        }
-      }
-      await pause();
-      const codeRows = await runQuery(BLOCK_TERM_QUERY, CODE_BLOCKS_PATTERN);
-      const codeBlocks = new Set(copyColumnZero(codeRows));
-      return { parents, referrers, pageReferrers, codeBlocks };
-    },
-    async scanTerm(term) {
-      const pattern = escapeTermPattern(term);
-      const blockRows = await runQuery(BLOCK_TERM_TEXT_QUERY, pattern);
-      const blockCols = splitRows(blockRows);
-      const pageRows = await runQuery(PAGE_TERM_TEXT_QUERY, pattern);
-      const pageCols = splitRows(pageRows);
-      return {
-        blocks: blockCols.ids,
-        blockTexts: blockCols.texts,
-        blockTimes: blockCols.times,
-        pages: pageCols.ids,
-        pageTexts: pageCols.texts,
-        pageTimes: pageCols.times
-      };
-    },
-    // Blocks that reference page `pageId`, plus the page itself as a page hit.
-    async scanRefs(pageId) {
-      const rows = await runQuery(REF_BLOCKS_QUERY, pageId);
-      const blocks = [];
-      const blockTimes = [];
-      if (rows) {
-        for (let i = 0; i < rows.length; i += 1) {
-          blocks.push(rows[i][0]);
-          blockTimes.push(Number(rows[i][1]) || 0);
-        }
-      }
-      let pageTime = 0;
-      const pulled = await runPullMany(PAGE_TIME_PATTERN, [pageId]);
-      const raw = pulled?.[0];
-      if (raw) {
-        pageTime = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
-      }
-      return { blocks, blockTimes, pages: [pageId], pageTimes: [pageTime] };
-    },
-    async pageTitles() {
-      const rows = await runQuery(PAGE_TITLES_QUERY);
-      const exact = /* @__PURE__ */ new Map();
-      const seenLower = /* @__PURE__ */ new Map();
-      if (rows) {
-        for (let i = 0; i < rows.length; i += 1) {
-          const id = rows[i][0];
-          const title = rows[i][1];
-          if (typeof title !== "string") continue;
-          exact.set(title, id);
-          const lower2 = title.toLowerCase();
-          seenLower.set(lower2, seenLower.has(lower2) ? null : id);
-        }
-      }
-      const lower = /* @__PURE__ */ new Map();
-      for (const [key, id] of seenLower) {
-        if (id !== null) lower.set(key, id);
-      }
-      return { exact, lower };
-    },
-    async pageCount() {
-      const rows = await runQuery(PAGE_COUNT_QUERY);
-      return Number(rows?.[0]?.[0]) || 0;
-    },
-    async allBlockStrings() {
-      const rows = await runQuery(ALL_BLOCK_STRINGS_QUERY);
-      const out = [];
-      if (rows) {
-        for (let i = 0; i < rows.length; i += 1) {
-          if (typeof rows[i][1] === "string") out.push(rows[i][1]);
-        }
-      }
-      return out;
-    },
-    async uidsToIds(uids) {
-      const map = /* @__PURE__ */ new Map();
-      const unique = [...new Set((uids || []).filter((u) => typeof u === "string" && u.length > 0))];
-      if (unique.length === 0) return map;
-      const rows = await runQuery(UIDS_TO_IDS_QUERY, unique);
-      if (rows) {
-        for (let i = 0; i < rows.length; i += 1) map.set(rows[i][0], rows[i][1]);
-      }
-      return map;
-    },
-    async pullOpenState(ids) {
-      const map = /* @__PURE__ */ new Map();
-      const unique = [...new Set(ids || [])];
-      if (unique.length === 0) return map;
-      const pulled = await runPullMany(OPEN_STATE_PATTERN, unique);
-      if (!pulled) return map;
-      for (let i = 0; i < pulled.length; i += 1) {
-        const raw = pulled[i];
-        if (!raw) continue;
-        const id = raw[":db/id"] ?? unique[i];
-        map.set(id, {
-          id,
-          uid: raw[":block/uid"],
-          open: raw[":block/open"],
-          isPage: typeof raw[":node/title"] === "string"
-        });
-      }
-      return map;
-    },
-    // Map of node id to uid for the given ids (saved-search refresh pulls nothing else).
-    async pullUids(ids) {
-      const map = /* @__PURE__ */ new Map();
-      const unique = [...new Set(ids || [])];
-      if (unique.length === 0) return map;
-      const pulled = await runPullMany(UID_PATTERN, unique);
-      if (!pulled) return map;
-      for (let i = 0; i < pulled.length; i += 1) {
-        const raw = pulled[i];
-        const uid = raw?.[":block/uid"];
-        if (typeof uid !== "string" || uid.length === 0) continue;
-        map.set(raw[":db/id"] ?? unique[i], uid);
-      }
-      return map;
-    },
-    async expandBlock(uid) {
-      const block = roamApi.data?.block;
-      if (typeof block?.update !== "function") return false;
-      try {
-        await block.update({ block: { uid, open: true } });
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    async pullNodes(ids) {
-      const unique = [...new Set(ids)];
-      const map = /* @__PURE__ */ new Map();
-      if (unique.length === 0) return map;
-      const pulled = await runPullMany(PULL_PATTERN, unique);
-      if (!pulled) return map;
-      for (let i = 0; i < pulled.length; i += 1) {
-        const raw = pulled[i];
-        if (!raw) continue;
-        const rawUid = raw[":block/uid"];
-        if (typeof rawUid !== "string" || rawUid.trim().length === 0) continue;
-        const title = raw[":node/title"];
-        const str = raw[":block/string"];
-        const hasTitle = typeof title === "string";
-        const hasString = typeof str === "string";
-        if (!hasTitle && !hasString) continue;
-        const id = raw[":db/id"] ?? unique[i];
-        const isPage = hasTitle;
-        const pageObj = raw[":block/page"];
-        const time = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
-        map.set(id, {
-          id,
-          uid: rawUid,
-          isPage,
-          text: isPage ? title : str,
-          pageTitle: isPage ? title : String(pageObj?.[":node/title"] ?? ""),
-          pageUid: isPage ? rawUid : String(pageObj?.[":block/uid"] ?? ""),
-          time
-        });
-      }
-      return map;
-    },
-    semanticSearchEnabled() {
-      return isSemanticSearchEnabled(roamApi);
-    },
-    async semanticSearch(searchStr, { k = 25 } = {}) {
-      if (!isSemanticSearchEnabled(roamApi)) {
-        return { available: false, hits: [] };
-      }
-      const query = String(searchStr ?? "").trim();
-      if (query.length === 0) {
-        return { available: true, hits: [] };
-      }
-      try {
-        const raw = await roamApi.data.async.semanticSearch({ "search-str": query, k });
-        return { available: true, hits: Array.isArray(raw) ? raw : [] };
-      } catch {
-        return { available: false, hits: [] };
-      }
-    }
-  };
-}
-
-// src/suggest.js
-var SUGGEST_CHUNK_SIZE = 5e3;
-var URL_PATTERN = /(?:https?:\/\/|www\.)\S+/giu;
-var BLOCK_REF_PATTERN = /\(\([^()]*\)\)/gu;
-var WORD_PATTERN = /\p{L}{3,}/gu;
-var SUGGESTIBLE_PATTERN = /^\p{L}{4,}$/u;
-function isSuggestibleWord(term) {
-  return typeof term === "string" && SUGGESTIBLE_PATTERN.test(term);
-}
-function maxDistanceFor(length) {
-  if (length < 4) return 0;
-  return length <= 5 ? 1 : 2;
-}
-function osaDistance(a, b, max) {
-  const n = a.length;
-  const m = b.length;
-  const over = max + 1;
-  if (Math.abs(n - m) > max) return over;
-  if (n === 0) return m <= max ? m : over;
-  if (m === 0) return n <= max ? n : over;
-  let prev2 = new Array(m + 1).fill(over);
-  let prev = new Array(m + 1).fill(over);
-  for (let j = 0; j <= m && j <= max; j += 1) prev[j] = j;
-  for (let i = 1; i <= n; i += 1) {
-    const cur = new Array(m + 1).fill(over);
-    cur[0] = i <= max ? i : over;
-    let rowMin = cur[0];
-    const lo = Math.max(1, i - max);
-    const hi = Math.min(m, i + max);
-    for (let j = lo; j <= hi; j += 1) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let value = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        value = Math.min(value, prev2[j - 2] + 1);
-      }
-      if (value > over) value = over;
-      cur[j] = value;
-      if (value < rowMin) rowMin = value;
-    }
-    if (rowMin > max) return over;
-    prev2 = prev;
-    prev = cur;
-  }
-  return Math.min(prev[m], over);
-}
-function tokenizeWords(text) {
-  if (typeof text !== "string" || text.length === 0) return [];
-  const cleaned = text.replace(BLOCK_REF_PATTERN, " ").replace(URL_PATTERN, " ");
-  const matches = cleaned.match(WORD_PATTERN);
-  if (!matches) return [];
-  const out = [];
-  for (let i = 0; i < matches.length; i += 1) {
-    const word = matches[i].toLowerCase();
-    if (!STOP_WORDS.has(word)) out.push(word);
-  }
-  return out;
-}
-function countWordsInto(counts, texts, from = 0, to = texts.length) {
-  const end = Math.min(to, texts.length);
-  for (let i = from; i < end; i += 1) {
-    const words = tokenizeWords(texts[i]);
-    for (let w = 0; w < words.length; w += 1) {
-      counts.set(words[w], (counts.get(words[w]) || 0) + 1);
-    }
-  }
-}
-async function buildWordCounts(textLists, { yieldTurn, isCancelled = () => false, chunkSize = SUGGEST_CHUNK_SIZE } = {}) {
-  const counts = /* @__PURE__ */ new Map();
-  for (const texts of textLists) {
-    for (let from = 0; from < texts.length; from += chunkSize) {
-      if (isCancelled()) return null;
-      countWordsInto(counts, texts, from, from + chunkSize);
-      if (typeof yieldTurn === "function") await yieldTurn();
-    }
-  }
-  if (isCancelled()) return null;
-  return counts;
-}
-function bestSuggestion(word, counts) {
-  if (!isSuggestibleWord(word) || !counts) return null;
-  const target = word.toLowerCase();
-  const max = maxDistanceFor(target.length);
-  let best = null;
-  for (const [candidate, count] of counts) {
-    if (candidate === target) continue;
-    if (Math.abs(candidate.length - target.length) > max) continue;
-    const distance = osaDistance(target, candidate, max);
-    if (distance > max) continue;
-    if (best === null || distance < best.distance || distance === best.distance && count > best.count || distance === best.distance && count === best.count && candidate < best.word) {
-      best = { word: candidate, distance, count };
-    }
-  }
-  return best;
-}
-function bestTitleSuggestion(typed, titles) {
-  if (typeof typed !== "string" || !titles) return null;
-  const target = typed.toLowerCase();
-  const max = maxDistanceFor(target.length);
-  let best = null;
-  for (const title of titles) {
-    if (title === typed) continue;
-    const lower = title.toLowerCase();
-    if (Math.abs(lower.length - target.length) > max) continue;
-    const distance = osaDistance(target, lower, max);
-    if (distance > max) continue;
-    if (best === null || distance < best.distance || distance === best.distance && title.length < best.title.length || distance === best.distance && title.length === best.title.length && title < best.title) {
-      best = { title, distance };
-    }
-  }
-  return best;
-}
-
 // src/search.js
 var DEFAULT_INDEX_TTL_MS = 6e4;
 var DEFAULT_TERM_TTL_MS = 3e4;
@@ -2906,10 +1684,12 @@ var DEFAULT_WORD_COUNTS_TTL_MS = 6e4;
 var DEFAULT_PAGE_SIZE = 50;
 var DEFAULT_ROW_BUDGET = 15e4;
 var WEAK_POINTS = 50;
+var LEAD_LIMIT = 3;
 var GROUP_LIMIT = 5;
 var SINGLE_MISSING_GROUP_LIMIT = 25;
 var MEANING_K = 25;
 var MEANING_TOP_STRATA = 10;
+var MEANING_WEAK_TOP_NEAR = 5;
 function isWeakForMeaning(response) {
   if (!response || response.closest) return true;
   if (!Array.isArray(response.results) || response.results.length === 0) return true;
@@ -3013,6 +1793,7 @@ function buildViewModels(slice, terms, parents, nodeById) {
       evidence,
       without: item.without ?? null
     };
+    if (item.likely) model.likely = true;
     if (item.wordForm) model.wordForm = true;
     if (item.linkOnly) model.viaPageLink = true;
     if (item.fullTerms) model.terms = item.fullTerms;
@@ -3607,6 +2388,10 @@ function createSearchSession({
       bestPoints: 0,
       closest: false,
       weak: false,
+      oddWord: null,
+      likely: [],
+      searchSurprise: 0,
+      nearFirst: false,
       groups: [],
       corrected: {},
       missing: [],
@@ -3972,17 +2757,20 @@ function createSearchSession({
           const dailyDate = dailyPageDates.get(rootPageOf(item.id, index.parents));
           return dailyDate ? isDailyDateInWindow(dailyDate, window, callTzOffset) : false;
         }) : (list) => list;
-        const ranked = rank({ ...rankArgs, includeHits, includeQuality });
+        const ranked = rank({ ...rankArgs, includeHits, includeQuality, returnBuckets: true });
         const exactResults = applyWindow(ranked.results);
         let formOnly = [];
+        let formRankedBuckets = null;
         let effectiveMissing = ranked.missing;
         if (formsRan) {
           const formRanked = rank({
             ...rankArgs,
             includeHits: formHits,
             includeQuality: formQuality,
-            timeOf: formTimeOf
+            timeOf: formTimeOf,
+            returnBuckets: true
           });
+          formRankedBuckets = formRanked.buckets || null;
           const exactIds = new Set(exactResults.map((item) => item.id));
           formOnly = applyWindow(formRanked.results).filter((item) => !exactIds.has(item.id)).map((item) => ({ ...item, wordForm: true, terms: formNeedles }));
           effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
@@ -4010,28 +2798,85 @@ function createSearchSession({
         let isClosest = false;
         let isWeak = false;
         const bestStrataPoints = activeResults.reduce((best, item) => item.points > best ? item.points : best, 0);
+        const isWeakSearch = activeResults.length === 0 || bestStrataPoints < WEAK_POINTS;
+        const universe = scopeNodes ? scopeNodes.size : nodeCount;
+        let oddWord = null;
+        if (!uidsOnly && isWeakSearch && terms.length >= 3 && effectiveMissing.length === 0) {
+          const oddBuckets = ranked.buckets || formRankedBuckets;
+          const foundOdd = findOddWord(oddBuckets, universe);
+          if (foundOdd) {
+            oddWord = { index: foundOdd.index, term: needles[foundOdd.index] };
+          }
+        }
+        function runDropOne(dropIdx) {
+          const keep = (_, idx) => idx !== dropIdx;
+          const subExact = applyWindow(rank({
+            ...rankArgs,
+            includeHits: includeHits.filter(keep),
+            includeQuality: includeQuality.filter(keep)
+          }).results);
+          const subExactIds = new Set(subExact.map((item) => item.id));
+          const subHasForms = stemScans.some((scan, idx) => idx !== dropIdx && Boolean(scan));
+          let subFormOnly = [];
+          if (subHasForms) {
+            const subForm = rank({
+              ...rankArgs,
+              includeHits: formHits.filter(keep),
+              includeQuality: formQuality.filter(keep),
+              timeOf: formTimeOf
+            });
+            subFormOnly = applyWindow(subForm.results).filter((item) => !subExactIds.has(item.id)).map((item) => ({ ...item, wordForm: true }));
+          }
+          let subLinkOnly = [];
+          if (pageLinkParentsOf) {
+            const subLink = rank({
+              ...rankArgs,
+              includeHits: includeHits.filter(keep),
+              includeQuality: includeQuality.filter(keep),
+              pageLinkParentsOf
+            });
+            const subListedIds = /* @__PURE__ */ new Set([...subExactIds, ...subFormOnly.map((item) => item.id)]);
+            subLinkOnly = applyWindow(subLink.results).filter((item) => !subListedIds.has(item.id)).map((item) => ({ ...item, linkOnly: true }));
+          }
+          return {
+            dropIndex: dropIdx,
+            without: needles[dropIdx],
+            subExactTerms: needles.filter(keep),
+            subFormTerms: formNeedles.filter(keep),
+            combined: [...subExact, ...subFormOnly, ...subLinkOnly]
+          };
+        }
+        let leadItems = [];
         if (activeResults.length === 0) {
           if (terms.length >= 3 && effectiveMissing.length <= 1) {
             const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
-            const runs = [];
-            for (const dropIdx of dropIndexes) {
-              const keep = (_, idx) => idx !== dropIdx;
-              const subRanked = rank({
-                ...rankArgs,
-                includeHits: includeHits.filter(keep),
-                includeQuality: includeQuality.filter(keep)
-              });
-              runs.push({
-                dropIndex: dropIdx,
-                without: needles[dropIdx],
-                terms: needles.filter(keep),
-                results: applyWindow(subRanked.results)
-              });
+            const dropRuns = dropIndexes.map((dropIdx) => runDropOne(dropIdx));
+            const leadIdSet = /* @__PURE__ */ new Set();
+            if (!uidsOnly && oddWord !== null) {
+              const oddRun = dropRuns.find((r) => r.dropIndex === oddWord.index);
+              if (oddRun && oddRun.combined.length > 0) {
+                leadItems = oddRun.combined.slice(0, LEAD_LIMIT).map((item) => ({
+                  ...item,
+                  dropIndex: oddWord.index,
+                  without: oddWord.term,
+                  likely: true,
+                  subTerms: item.wordForm ? oddRun.subFormTerms : oddRun.subExactTerms,
+                  fullTerms: item.wordForm ? formNeedles : needles
+                }));
+                for (const item of leadItems) leadIdSet.add(item.id);
+              }
             }
+            const runs = dropRuns.map((run) => ({
+              dropIndex: run.dropIndex,
+              without: run.without,
+              terms: run.subExactTerms,
+              results: run.combined.map((item) => item.wordForm ? { ...item, subTerms: run.subFormTerms, fullTerms: formNeedles } : { ...item, subTerms: run.subExactTerms })
+            }));
             const merged = mergeNearMissRuns(runs, order);
-            if (merged.length > 0) {
-              activeResults = merged;
-              exactRaw = merged.length;
+            const remainingMerged = leadIdSet.size > 0 ? merged.filter((item) => !leadIdSet.has(item.id)) : merged;
+            if (remainingMerged.length > 0) {
+              activeResults = remainingMerged;
+              exactRaw = remainingMerged.length;
               formRaw = 0;
               linkRaw = 0;
               isClosest = true;
@@ -4046,6 +2891,10 @@ function createSearchSession({
         let droppedForm = 0;
         let droppedLink = 0;
         const countDropped = (slice, models) => {
+          if (isClosest) {
+            droppedExact += slice.length - models.length;
+            return;
+          }
           const sliceForms = slice.filter((item) => item.wordForm).length;
           const sliceLinks = slice.filter((item) => item.linkOnly).length;
           const modelForms = models.filter((model) => model.wordForm).length;
@@ -4064,21 +2913,26 @@ function createSearchSession({
         const parentsSnapshot = index.parents;
         async function pullBatch(targetCount) {
           const collected = [];
+          const pulledItems = [];
           while (collected.length < targetCount && cursor < activeResults.length) {
             const needed = targetCount - collected.length;
             const nextEnd = Math.min(activeResults.length, cursor + needed);
             const slice = activeResults.slice(cursor, nextEnd);
             const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
             const nodeById = await adapter.pullNodes(idsToPull);
-            if (isCancelled()) return { cancelled: true, results: [] };
+            if (isCancelled()) return { cancelled: true, results: [], items: [] };
             const models = buildViewModels(slice, needles, parentsSnapshot, nodeById);
             countDropped(slice, models);
             cursor = nextEnd;
             for (const m of models) collected.push(m);
+            for (const item of slice) {
+              const node = nodeById.get(item.id);
+              if (node && node.uid) pulledItems.push(item);
+            }
           }
-          return { cancelled: false, results: collected };
+          return { cancelled: false, results: collected, items: pulledItems };
         }
-        let firstBatch = { cancelled: false, results: [] };
+        let firstBatch = { cancelled: false, results: [], items: [] };
         let topUids = null;
         if (uidsOnly) {
           const topItems = activeResults.slice(0, limit);
@@ -4088,7 +2942,8 @@ function createSearchSession({
           topUids = topIds.map((id) => uidById.get(id)).filter((uid) => typeof uid === "string" && uid.length > 0);
           for (const item of topItems) {
             if (typeof uidById.get(item.id) === "string" && uidById.get(item.id).length > 0) continue;
-            if (item.wordForm) droppedForm += 1;
+            if (isClosest) droppedExact += 1;
+            else if (item.wordForm) droppedForm += 1;
             else if (item.linkOnly) droppedLink += 1;
             else droppedExact += 1;
           }
@@ -4096,7 +2951,10 @@ function createSearchSession({
           firstBatch = await pullBatch(limit);
           if (firstBatch.cancelled || isCancelled()) return { cancelled: true };
         }
+        let likely = [];
+        let leadPulledItems = [];
         let groups = [];
+        let groupPulledItems = [];
         if (!uidsOnly && isWeak && effectiveMissing.length <= 1) {
           const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
           const perGroupLimit = effectiveMissing.length === 1 ? SINGLE_MISSING_GROUP_LIMIT : GROUP_LIMIT;
@@ -4104,46 +2962,32 @@ function createSearchSession({
           const compare = createComparator(order);
           const rawGroups = [];
           for (const dropIdx of dropIndexes) {
-            const keep = (_, idx) => idx !== dropIdx;
-            const subExact = applyWindow(rank({
-              ...rankArgs,
-              includeHits: includeHits.filter(keep),
-              includeQuality: includeQuality.filter(keep)
-            }).results);
-            const subExactIds = new Set(subExact.map((item) => item.id));
-            const subHasForms = stemScans.some((scan, idx) => idx !== dropIdx && Boolean(scan));
-            let subFormOnly = [];
-            if (subHasForms) {
-              const subForm = rank({
-                ...rankArgs,
-                includeHits: formHits.filter(keep),
-                includeQuality: formQuality.filter(keep),
-                timeOf: formTimeOf
-              });
-              subFormOnly = applyWindow(subForm.results).filter((item) => !subExactIds.has(item.id)).map((item) => ({ ...item, wordForm: true }));
-            }
-            let subLinkOnly = [];
-            if (pageLinkParentsOf) {
-              const subLink = rank({
-                ...rankArgs,
-                includeHits: includeHits.filter(keep),
-                includeQuality: includeQuality.filter(keep),
-                pageLinkParentsOf
-              });
-              const subListedIds = /* @__PURE__ */ new Set([...subExactIds, ...subFormOnly.map((item) => item.id)]);
-              subLinkOnly = applyWindow(subLink.results).filter((item) => !subListedIds.has(item.id)).map((item) => ({ ...item, linkOnly: true }));
-            }
-            const candidates = [...subExact, ...subFormOnly, ...subLinkOnly].filter((item) => !exactIds.has(item.id));
+            const run = runDropOne(dropIdx);
+            const candidates = run.combined.filter((item) => !exactIds.has(item.id));
             if (candidates.length === 0) continue;
             rawGroups.push({
               dropIndex: dropIdx,
-              without: needles[dropIdx],
-              subExactTerms: needles.filter(keep),
-              subFormTerms: formNeedles.filter(keep),
+              without: run.without,
+              subExactTerms: run.subExactTerms,
+              subFormTerms: run.subFormTerms,
               candidates
             });
           }
           const seenIds = new Set(exactIds);
+          if (oddWord !== null) {
+            const oddGroup = rawGroups.find((g) => g.dropIndex === oddWord.index);
+            if (oddGroup && oddGroup.candidates.length > 0) {
+              leadItems = oddGroup.candidates.slice(0, LEAD_LIMIT).map((item) => ({
+                ...item,
+                dropIndex: oddWord.index,
+                without: oddWord.term,
+                likely: true,
+                subTerms: item.wordForm ? oddGroup.subFormTerms : oddGroup.subExactTerms,
+                fullTerms: item.wordForm ? formNeedles : needles
+              }));
+              for (const item of leadItems) seenIds.add(item.id);
+            }
+          }
           const remaining = [...rawGroups];
           const selectedGroups = [];
           while (remaining.length > 0) {
@@ -4172,22 +3016,96 @@ function createSearchSession({
               without: chosen.without,
               items: slice.map((item) => ({
                 ...item,
+                dropIndex: chosen.dropIndex,
                 without: chosen.without,
                 subTerms: item.wordForm ? chosen.subFormTerms : chosen.subExactTerms,
                 fullTerms: item.wordForm ? formNeedles : needles
               }))
             });
           }
-          if (selectedGroups.length > 0) {
-            const allGroupItems = selectedGroups.flatMap((g) => g.items);
-            const groupIds = collectIdsForSlice(allGroupItems, parentsSnapshot);
-            const groupNodes = await adapter.pullNodes(groupIds);
+          const allExtraItems = [...leadItems, ...selectedGroups.flatMap((g) => g.items)];
+          if (allExtraItems.length > 0) {
+            const extraIds = collectIdsForSlice(allExtraItems, parentsSnapshot);
+            const extraNodes = await adapter.pullNodes(extraIds);
             if (isCancelled()) return { cancelled: true };
+            if (leadItems.length > 0) {
+              likely = buildViewModels(leadItems, needles, parentsSnapshot, extraNodes);
+              leadPulledItems = leadItems.filter((item) => {
+                const node = extraNodes.get(item.id);
+                return Boolean(node && node.uid);
+              });
+            }
             groups = selectedGroups.map((g) => ({
               without: g.without,
               termIndex: g.dropIndex,
-              results: buildViewModels(g.items, needles, parentsSnapshot, groupNodes)
+              results: buildViewModels(g.items, needles, parentsSnapshot, extraNodes)
             })).filter((g) => g.results.length > 0);
+            for (const g of selectedGroups) {
+              for (const item of g.items) {
+                const node = extraNodes.get(item.id);
+                if (node && node.uid) groupPulledItems.push(item);
+              }
+            }
+          }
+        } else if (!uidsOnly && leadItems.length > 0) {
+          const leadIds = collectIdsForSlice(leadItems, parentsSnapshot);
+          const leadNodes = await adapter.pullNodes(leadIds);
+          if (isCancelled()) return { cancelled: true };
+          likely = buildViewModels(leadItems, needles, parentsSnapshot, leadNodes);
+          leadPulledItems = leadItems.filter((item) => {
+            const node = leadNodes.get(item.id);
+            return Boolean(node && node.uid);
+          });
+        }
+        let searchSurprise = 0;
+        let nearFirst = false;
+        let nearSideTopUids = [];
+        if (!uidsOnly && isWeakSearch) {
+          const nearSideItems = [...leadPulledItems, ...firstBatch.items, ...groupPulledItems];
+          const topThree = nearSideItems.slice(0, 3);
+          if (topThree.length > 0 && universe > 0) {
+            const hasSkip = skip && skip.size > 0;
+            const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
+            const hasScope = Boolean(scopeNodes);
+            const dropHit = (id) => hasSkip && skip.has(id) || hasExcludedNodes && excludedNodes.has(id) || hasScope && !scopeNodes.has(id);
+            const hasDrop = hasSkip || hasExcludedNodes || hasScope;
+            const hitCountOf = (rawHits, bucket) => {
+              if (bucket && typeof bucket.hitCount === "number") return bucket.hitCount;
+              if (!rawHits || rawHits.length === 0) return 0;
+              const unique = /* @__PURE__ */ new Set();
+              for (let h = 0; h < rawHits.length; h += 1) {
+                const id = rawHits[h];
+                if (!hasDrop || !dropHit(id)) unique.add(id);
+              }
+              return unique.size;
+            };
+            const makeLogComplements = (hitLists, bucketList) => hitLists.map((hits, i) => {
+              const p = hitCountOf(hits, bucketList?.[i]) / universe;
+              return p > 0 && p < 1 ? Math.log1p(-p) : 0;
+            });
+            const exactLogComplements = makeLogComplements(includeHits, ranked.buckets);
+            const formLogComplements = formsRan ? makeLogComplements(formHits, formRankedBuckets) : exactLogComplements;
+            const count = createDepthCounter(childrenOf, index.countMemo);
+            for (let i = 0; i < topThree.length; i += 1) {
+              const item = topThree[i];
+              const s = rowSurprise({
+                nodeId: item.id,
+                dropIndex: typeof item.dropIndex === "number" ? item.dropIndex : -1,
+                logComplements: item.wordForm ? formLogComplements : exactLogComplements,
+                count,
+                maxLevels
+              });
+              if (s > searchSurprise) searchSurprise = s;
+            }
+            nearFirst = searchSurprise >= NEAR_FIRST_SURPRISE;
+          }
+          if (nearFirst) {
+            const nearModels = [
+              ...likely,
+              ...firstBatch.results,
+              ...groups.flatMap((g) => g.results)
+            ];
+            nearSideTopUids = nearModels.slice(0, MEANING_WEAK_TOP_NEAR).map((m) => m.uid);
           }
         }
         const loadMore = async (count = pageSize) => {
@@ -4277,7 +3195,7 @@ function createSearchSession({
             return { cancelled: false, available: true, results: [], total: 0 };
           }
           const skipUidSet = skipUids === void 0 ? new Set(
-            bestPoints < WEAK_POINTS || isClosest || resolvedTotal === 0 ? [] : firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid)
+            bestPoints < WEAK_POINTS || isClosest || resolvedTotal === 0 ? nearFirst ? nearSideTopUids : [] : firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid)
           ) : new Set(skipUids || []);
           const candidateUids = hitUids.filter((uid) => !skipUidSet.has(uid));
           if (candidateUids.length === 0 || typeof adapter.uidsToIds !== "function") {
@@ -4356,6 +3274,10 @@ function createSearchSession({
           bestPoints,
           closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
+          oddWord,
+          likely,
+          searchSurprise,
+          nearFirst,
           groups,
           corrected: {},
           missing: effectiveMissing,
@@ -4496,6 +3418,1330 @@ function createSearchSession({
             finishStandaloneWordCounts();
           }
         }
+      }
+    }
+  };
+}
+
+// src/settings.js
+var SETTING_IDS = Object.freeze({
+  levels: "levels",
+  searchCode: "search-code",
+  preview: "preview",
+  followRefs: "follow-refs",
+  hiddenBranches: "hidden-branches",
+  reveal: "reveal",
+  wordForms: "word-forms",
+  searchLog: "search-log",
+  followPageLinks: "follow-page-links",
+  searchByMeaning: "search-by-meaning"
+});
+var SETTING_DEFAULTS = Object.freeze({
+  levels: 4,
+  searchCode: false,
+  preview: true,
+  followRefs: true,
+  hiddenBranches: "",
+  reveal: true,
+  wordForms: true,
+  searchLog: false,
+  followPageLinks: true,
+  searchByMeaning: true
+});
+var LEVEL_MIN = 2;
+var LEVEL_MAX = 8;
+var LEVEL_ITEMS = Object.freeze(["2", "3", "4", "5", "6", "7", "8"]);
+function parseLevels(raw, fallback = SETTING_DEFAULTS.levels) {
+  if (raw == null || raw === "") return fallback;
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(LEVEL_MAX, Math.max(LEVEL_MIN, parsed));
+}
+function parseHiddenBranches(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) return [];
+  const titles = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (title) => {
+    const clean = title.trim();
+    if (clean.length === 0 || seen.has(clean)) return;
+    seen.add(clean);
+    titles.push(clean);
+  };
+  let i = 0;
+  const length = raw.length;
+  while (i < length) {
+    while (i < length && (raw[i] === "," || /\s/.test(raw[i]))) i += 1;
+    if (i >= length) break;
+    if (raw.startsWith("[[", i)) {
+      let depth = 1;
+      let j2 = i + 2;
+      while (j2 < length && depth > 0) {
+        if (raw.startsWith("[[", j2)) {
+          depth += 1;
+          j2 += 2;
+        } else if (raw.startsWith("]]", j2)) {
+          depth -= 1;
+          j2 += 2;
+        } else {
+          j2 += 1;
+        }
+      }
+      if (depth === 0) {
+        add(raw.slice(i + 2, j2 - 2));
+        i = j2;
+        continue;
+      }
+    }
+    let j = i;
+    while (j < length && raw[j] !== ",") j += 1;
+    add(raw.slice(i, j));
+    i = j;
+  }
+  return titles;
+}
+function readSettings(extensionAPI) {
+  const get = (id) => extensionAPI?.settings?.get?.(id) ?? null;
+  const rawLevels = get(SETTING_IDS.levels);
+  const rawSearchCode = get(SETTING_IDS.searchCode);
+  const rawPreview = get(SETTING_IDS.preview);
+  const rawFollowRefs = get(SETTING_IDS.followRefs);
+  const rawHiddenBranches = get(SETTING_IDS.hiddenBranches);
+  const rawReveal = get(SETTING_IDS.reveal);
+  const rawWordForms = get(SETTING_IDS.wordForms);
+  const rawSearchLog = get(SETTING_IDS.searchLog);
+  const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
+  const rawSearchByMeaning = get(SETTING_IDS.searchByMeaning);
+  return {
+    levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
+    searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
+    preview: rawPreview == null ? SETTING_DEFAULTS.preview : Boolean(rawPreview),
+    followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs),
+    hiddenBranches: parseHiddenBranches(rawHiddenBranches),
+    reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
+    wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
+    searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
+    followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks),
+    searchByMeaning: rawSearchByMeaning == null ? SETTING_DEFAULTS.searchByMeaning : Boolean(rawSearchByMeaning)
+  };
+}
+async function initializeSettings(extensionAPI) {
+  if (extensionAPI.settings.canSet === false) return;
+  if (extensionAPI.settings.get(SETTING_IDS.levels) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.levels, String(SETTING_DEFAULTS.levels));
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchCode) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchCode, SETTING_DEFAULTS.searchCode);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.preview) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.preview, SETTING_DEFAULTS.preview);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.followRefs) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.followRefs, SETTING_DEFAULTS.followRefs);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.hiddenBranches) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.hiddenBranches, SETTING_DEFAULTS.hiddenBranches);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.reveal) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.reveal, SETTING_DEFAULTS.reveal);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.wordForms) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.wordForms, SETTING_DEFAULTS.wordForms);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchLog) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchLog, SETTING_DEFAULTS.searchLog);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.followPageLinks) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.followPageLinks, SETTING_DEFAULTS.followPageLinks);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.searchByMeaning) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.searchByMeaning, SETTING_DEFAULTS.searchByMeaning);
+  }
+}
+function createSettingsPanel() {
+  return {
+    tabTitle: "Strata",
+    settings: [
+      {
+        id: SETTING_IDS.levels,
+        name: "Levels",
+        description: "Maximum depth below a result where search terms can meet (2 to 8).",
+        action: {
+          type: "select",
+          items: [...LEVEL_ITEMS]
+        }
+      },
+      {
+        id: SETTING_IDS.searchCode,
+        name: "Search code blocks",
+        description: "Include fenced code blocks in search results.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.preview,
+        name: "Preview",
+        description: "Show a read-only preview of the selected result.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.followRefs,
+        name: "Follow block references",
+        description: "Count a referenced block as one level below the block that references it.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.hiddenBranches,
+        name: "Hidden branches",
+        description: "Page titles whose blocks and the blocks that reference them stay out of results, separated by commas. Use [[Title, with comma]] for a comma in a title.",
+        action: {
+          type: "input",
+          placeholder: "Private, [[Journal, old]]"
+        }
+      },
+      {
+        id: SETTING_IDS.reveal,
+        name: "Unfold to show findings",
+        description: "When you open a result, unfold the blocks that hold the findings and flash each word.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.wordForms,
+        name: "Match other word forms",
+        description: "When a word is typed in another form, also show results with its stem, after the exact ones.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.searchLog,
+        name: "Keep a private search log",
+        description: "Record anonymous search counts and open ranks in this browser only. No query text, block ids or titles are stored.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.followPageLinks,
+        name: "Follow page links",
+        description: "Also find words across non-daily pages linked with [[Page]] (up to 50 links), after exact and word-form results.",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.searchByMeaning,
+        name: "Search by meaning",
+        description: "After typing settles, show Roam semantic search hits in a By meaning section (at the top on weak or empty searches, otherwise below the first 10 results).",
+        action: {
+          type: "switch"
+        }
+      }
+    ]
+  };
+}
+
+// src/ai-tools.js
+var EXTENSION_TOOLS_KEY = "roam-strata";
+var MAX_TEXT_LENGTH = 300;
+var DEFAULT_TOOL_LIMIT = 10;
+var MIN_TOOL_LIMIT = 1;
+var MAX_TOOL_LIMIT = 25;
+var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
+var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
+var GUIDE = 'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Weak searches (0 or <50 pts) return odd_word, likely (<=3), then closest (0 total) or groups (3+ words). 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. by_meaning: true adds Roam semantic hits in meaning. levels 2-8; limit 1-25 (10).';
+var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit", "autocorrect", "by_meaning"]);
+function clipText(value, maxLen = MAX_TEXT_LENGTH) {
+  const text = String(value ?? "");
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+function validateArgs(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return { ok: false, error: "Arguments must be an object." };
+  }
+  for (const key of Object.keys(args)) {
+    if (!ALLOWED_PARAMS.has(key)) {
+      return { ok: false, error: `Unknown parameter: ${key}` };
+    }
+  }
+  if (typeof args.query !== "string" || args.query.trim().length === 0) {
+    return { ok: false, error: "query must be a non-empty string." };
+  }
+  let levels = null;
+  if (args.levels !== void 0) {
+    if (typeof args.levels !== "number" || !Number.isInteger(args.levels) || args.levels < LEVEL_MIN || args.levels > LEVEL_MAX) {
+      return {
+        ok: false,
+        error: `levels must be an integer from ${LEVEL_MIN} to ${LEVEL_MAX}.`
+      };
+    }
+    levels = args.levels;
+  }
+  let limit = DEFAULT_TOOL_LIMIT;
+  if (args.limit !== void 0) {
+    if (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < MIN_TOOL_LIMIT || args.limit > MAX_TOOL_LIMIT) {
+      return {
+        ok: false,
+        error: `limit must be an integer from ${MIN_TOOL_LIMIT} to ${MAX_TOOL_LIMIT}.`
+      };
+    }
+    limit = args.limit;
+  }
+  let autocorrect = true;
+  if (args.autocorrect !== void 0) {
+    if (typeof args.autocorrect !== "boolean") {
+      return { ok: false, error: "autocorrect must be a boolean." };
+    }
+    autocorrect = args.autocorrect;
+  }
+  let byMeaning = false;
+  if (args.by_meaning !== void 0) {
+    if (typeof args.by_meaning !== "boolean") {
+      return { ok: false, error: "by_meaning must be a boolean." };
+    }
+    byMeaning = args.by_meaning;
+  }
+  return { ok: true, query: args.query, levels, limit, autocorrect, byMeaning };
+}
+function formatMeaningResult(item) {
+  return {
+    uid: item.uid,
+    type: item.isPage ? "page" : "block",
+    page: clipText(item.pageTitle),
+    path: (item.path || []).map((step) => clipText(step.text)),
+    text: clipText(item.text)
+  };
+}
+function formatResult(item) {
+  return {
+    ...item.wordForm ? { word_form: true } : {},
+    ...item.viaPageLink ? { via_page_link: true } : {},
+    uid: item.uid,
+    type: item.isPage ? "page" : "block",
+    page: clipText(item.pageTitle),
+    path: (item.path || []).map((step) => clipText(step.text)),
+    text: clipText(item.text),
+    points: item.points,
+    evidence: (item.evidence || []).map((ev) => ({
+      uid: ev.uid,
+      text: clipText(ev.text),
+      levels_down: ev.mark,
+      terms: (ev.terms || []).map((t) => isPatternTerm(t) ? t.pattern : t),
+      via_reference: Boolean(ev.viaRef),
+      ...ev.viaPageLink ? { via_page_link: true } : {},
+      quality: ev.quality ?? null
+    }))
+  };
+}
+function createSearchTool(runtime) {
+  return {
+    name: "strata_search",
+    description: TOOL_DESCRIPTION,
+    readOnly: true,
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, in:[[Page]] to scope to a page, and time filters after:/before:/during:/last:.'
+        },
+        levels: {
+          type: "integer",
+          minimum: LEVEL_MIN,
+          maximum: LEVEL_MAX,
+          description: "Maximum levels below a result to search (2 to 8). Defaults to the Levels setting."
+        },
+        limit: {
+          type: "integer",
+          minimum: MIN_TOOL_LIMIT,
+          maximum: MAX_TOOL_LIMIT,
+          default: DEFAULT_TOOL_LIMIT,
+          description: "Maximum number of results to return (1 to 25, default 10)."
+        },
+        autocorrect: {
+          type: "boolean",
+          default: true,
+          description: "Auto-apply 1-edit typo fixes for missing words (default true)."
+        },
+        by_meaning: {
+          type: "boolean",
+          default: false,
+          description: "Also query Roam semantic search (costs one network call) and return filtered hits in meaning."
+        }
+      },
+      required: ["query"],
+      additionalProperties: false
+    },
+    async execute(args) {
+      const checked = validateArgs(args);
+      if (!checked.ok) return checked;
+      if (!runtime || typeof runtime.getSession !== "function") {
+        return { ok: false, error: "Strata is not running." };
+      }
+      try {
+        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : {
+          levels: 4,
+          searchCode: false,
+          followRefs: true,
+          followPageLinks: true,
+          hiddenBranches: [],
+          wordForms: true
+        };
+        const levels = checked.levels ?? settings.levels;
+        const session = runtime.getSession();
+        const response = await session.search(checked.query, {
+          maxLevels: levels,
+          searchCode: settings.searchCode,
+          followRefs: settings.followRefs ?? true,
+          followPageLinks: settings.followPageLinks ?? true,
+          hiddenBranches: settings.hiddenBranches ?? [],
+          wordForms: settings.wordForms ?? true,
+          autocorrect: checked.autocorrect,
+          byMeaning: checked.byMeaning,
+          frecency: false,
+          limit: checked.limit,
+          standalone: true
+        });
+        let suggestions = {};
+        if (typeof session.suggest === "function" && !response.cancelled && (response.missing || []).length > 0) {
+          const suggested = await session.suggest(response.query, { standalone: true });
+          if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
+        }
+        const isClosest = Boolean(response.closest);
+        const total = isClosest ? 0 : response.total;
+        const payload = {
+          ok: true,
+          query: {
+            include: [...response.query.include],
+            exclude: [...response.query.exclude],
+            ignored: [...response.query.ignored]
+          },
+          levels,
+          total,
+          form_total: isClosest ? 0 : response.formTotal ?? 0,
+          link_total: isClosest ? 0 : response.linkTotal ?? 0,
+          missing: [...response.missingTerms || []],
+          scopes: [...response.scopes || []],
+          hidden: [...response.hidden || []],
+          corrected: { ...response.corrected || {} },
+          suggestions,
+          results: isClosest ? [] : response.results.map(formatResult)
+        };
+        if (response.window) {
+          payload.window = { from: response.window.from, to: response.window.to };
+        }
+        if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
+        if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
+        if (response.missingScopes?.length > 0) {
+          payload.missing_scopes = [...response.missingScopes];
+        }
+        const isWeak = total === 0 || Boolean(response.weak) || isWeakForMeaning(response);
+        if (isWeak) {
+          payload.odd_word = response.oddWord?.term ?? null;
+          payload.likely = (response.likely || []).slice(0, LEAD_LIMIT).map((item) => ({
+            ...formatResult(item),
+            ...item.without ? { without: item.without } : {}
+          }));
+        }
+        if (total === 0) {
+          payload.closest = isClosest ? response.results.map((item) => ({ ...formatResult(item), without: item.without })) : [];
+        } else if (response.weak) {
+          payload.groups = (response.groups || []).map((group) => ({
+            without: group.without,
+            results: group.results.map(formatResult)
+          }));
+        }
+        if (checked.byMeaning) {
+          payload.meaning = Array.isArray(response.meaning) ? response.meaning.map(formatMeaningResult) : [];
+        }
+        return payload;
+      } catch (error) {
+        return { ok: false, error: String(error?.message || error) };
+      }
+    }
+  };
+}
+function createStrataExtensionTools({ runtime, version }) {
+  return {
+    name: "Strata",
+    version,
+    description: DESCRIPTION,
+    group: "Search",
+    guide: GUIDE,
+    tools: [createSearchTool(runtime)]
+  };
+}
+function installStrataExtensionTools(win, registration) {
+  if (!win) return () => {
+  };
+  const registry = win.RoamExtensionTools = win.RoamExtensionTools || {};
+  registry[EXTENSION_TOOLS_KEY] = registration;
+  return () => {
+    if (win.RoamExtensionTools?.[EXTENSION_TOOLS_KEY] === registration) {
+      delete win.RoamExtensionTools[EXTENSION_TOOLS_KEY];
+    }
+  };
+}
+
+// src/frecency.js
+var FRECENCY_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1e3;
+var FRECENCY_MAX_ENTRIES = 500;
+function frecencyKey(graphName) {
+  return `strata:opens:${graphName}`;
+}
+function currentScore(entry, now) {
+  if (!entry || typeof entry.s !== "number" || typeof entry.last !== "number") return 0;
+  const age = Math.max(0, now - entry.last);
+  return entry.s * 0.5 ** (age / FRECENCY_HALF_LIFE_MS);
+}
+function sanitize(raw) {
+  const entries = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return entries;
+  for (const [uid, entry] of Object.entries(raw)) {
+    if (entry && typeof entry === "object" && Number.isFinite(entry.s) && Number.isFinite(entry.last) && entry.s > 0) {
+      entries[uid] = { s: entry.s, last: entry.last };
+    }
+  }
+  return entries;
+}
+function loadFrecency(storage, key) {
+  try {
+    const raw = storage?.getItem?.(key);
+    if (!raw) return {};
+    return sanitize(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+function saveFrecency(storage, key, entries) {
+  if (typeof storage?.setItem !== "function") return false;
+  try {
+    storage.setItem(key, JSON.stringify(entries));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function frecencyScores(entries, now) {
+  const scores = {};
+  for (const [uid, entry] of Object.entries(entries || {})) {
+    const score = currentScore(entry, now);
+    if (score > 0) scores[uid] = score;
+  }
+  return scores;
+}
+function recordOpen(entries, uid, now, maxEntries = FRECENCY_MAX_ENTRIES) {
+  if (typeof uid !== "string" || uid.length === 0) return { ...entries || {} };
+  const next = { ...entries || {} };
+  next[uid] = { s: currentScore(next[uid], now) + 1, last: now };
+  const uids = Object.keys(next);
+  if (uids.length > maxEntries) {
+    uids.sort((a, b) => currentScore(next[a], now) - currentScore(next[b], now) || (a < b ? -1 : 1));
+    for (let i = 0; i < uids.length - maxEntries; i += 1) delete next[uids[i]];
+  }
+  return next;
+}
+
+// src/log.js
+var LOG_MAX_ENTRIES = 2e3;
+var LOG_IDLE_MS = 3e3;
+var LOG_REPHRASE_WINDOW_MS = 6e4;
+function logKey(graphName) {
+  return `strata:log:${graphName}`;
+}
+function sanitizeEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (!Number.isFinite(raw.at)) return null;
+  const num = (v) => Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0;
+  const rank2 = Number.isFinite(raw.openedRank) && raw.openedRank >= 1 ? Math.trunc(raw.openedRank) : null;
+  return {
+    at: raw.at,
+    words: num(raw.words),
+    phrases: num(raw.phrases),
+    refs: num(raw.refs),
+    scopes: num(raw.scopes),
+    excludes: num(raw.excludes),
+    total: num(raw.total),
+    exactTotal: num(raw.exactTotal),
+    formTotal: num(raw.formTotal),
+    meaningCount: num(raw.meaningCount),
+    weak: Boolean(raw.weak),
+    nearFirst: Boolean(raw.nearFirst),
+    corrected: Boolean(raw.corrected),
+    opened: Boolean(raw.opened),
+    openedRank: rank2,
+    openedFromGroup: Boolean(raw.openedFromGroup),
+    openedFromLikely: Boolean(raw.openedFromLikely),
+    openedFromMeaning: Boolean(raw.openedFromMeaning),
+    sidebar: Boolean(raw.sidebar),
+    copied: Boolean(raw.copied),
+    rephrased: Boolean(raw.rephrased)
+  };
+}
+function loadLog(storage, key) {
+  try {
+    const raw = storage?.getItem?.(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (let i = 0; i < parsed.length; i += 1) {
+      const clean = sanitizeEntry(parsed[i]);
+      if (clean) out.push(clean);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function saveLog(storage, key, entries) {
+  if (typeof storage?.setItem !== "function") return false;
+  try {
+    const trimmed = entries.length > LOG_MAX_ENTRIES ? entries.slice(entries.length - LOG_MAX_ENTRIES) : entries;
+    storage.setItem(key, JSON.stringify(trimmed));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function clearLog(storage, key) {
+  try {
+    storage?.removeItem?.(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function extractQueryCounts(query) {
+  const terms = Array.isArray(query?.terms) ? query.terms : [];
+  let words = 0;
+  let phrases = 0;
+  let refs = 0;
+  for (let i = 0; i < terms.length; i += 1) {
+    const t = terms[i];
+    if (!t) continue;
+    if (t.kind === "ref") refs += 1;
+    else if (t.quoted) phrases += 1;
+    else words += 1;
+  }
+  const scopes = Array.isArray(query?.scopes) ? query.scopes.length : 0;
+  const excludes = (Array.isArray(query?.exclude) ? query.exclude.length : 0) + (Array.isArray(query?.refExclude) ? query.refExclude.length : 0);
+  return { words, phrases, refs, scopes, excludes };
+}
+function extractMemoryWords(query) {
+  const set = /* @__PURE__ */ new Set();
+  for (const term of query?.terms || []) {
+    if (term?.kind === "word" && typeof term.term === "string" && term.term.length > 0) {
+      set.add(term.term.toLowerCase());
+    }
+  }
+  return set;
+}
+function sharesWord(a, b) {
+  if (!a || !b || a.size === 0 || b.size === 0) return false;
+  for (const word of a) {
+    if (b.has(word)) return true;
+  }
+  return false;
+}
+function summarizeLog(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  const n = list.length;
+  const share = (count) => n === 0 ? 0 : Number((count / n).toFixed(4));
+  let withResult = 0;
+  let opened = 0;
+  let rephrased = 0;
+  let corrected = 0;
+  let weak = 0;
+  let nearFirst = 0;
+  let openedFromGroup = 0;
+  let openedFromLikely = 0;
+  let openedFromMeaning = 0;
+  const openedRankHistogram = { "1": 0, "2-3": 0, "4-10": 0, "11+": 0 };
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if ((entry.total || 0) >= 1) withResult += 1;
+    if (entry.opened) {
+      opened += 1;
+      const r = entry.openedRank;
+      if (typeof r === "number" && r >= 1) {
+        if (r === 1) openedRankHistogram["1"] += 1;
+        else if (r <= 3) openedRankHistogram["2-3"] += 1;
+        else if (r <= 10) openedRankHistogram["4-10"] += 1;
+        else openedRankHistogram["11+"] += 1;
+      }
+      if (entry.openedFromGroup) openedFromGroup += 1;
+      if (entry.openedFromLikely) openedFromLikely += 1;
+      if (entry.openedFromMeaning) openedFromMeaning += 1;
+    }
+    if (entry.rephrased) rephrased += 1;
+    if (entry.corrected) corrected += 1;
+    if (entry.weak) weak += 1;
+    if (entry.nearFirst) nearFirst += 1;
+  }
+  return {
+    summary: {
+      entries: n,
+      shareWithResult: share(withResult),
+      shareOpened: share(opened),
+      openedRankHistogram,
+      shareRephrased: share(rephrased),
+      shareCorrected: share(corrected),
+      shareWeak: share(weak),
+      shareNearFirst: share(nearFirst),
+      shareOpenedFromGroup: share(openedFromGroup),
+      shareOpenedFromLikely: share(openedFromLikely),
+      shareOpenedFromMeaning: share(openedFromMeaning)
+    },
+    entries: list
+  };
+}
+function createSearchLogger({
+  storage = null,
+  getStorage = null,
+  key = null,
+  getKey = null,
+  isEnabled = () => false,
+  now = () => Date.now(),
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id)
+} = {}) {
+  let pending = null;
+  let timerId = null;
+  let lastUnopened = null;
+  const resolveStorage = () => typeof getStorage === "function" ? getStorage() : storage;
+  const resolveKey = () => typeof getKey === "function" ? getKey() : key;
+  function cancelTimer() {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  }
+  function flush() {
+    cancelTimer();
+    const current = pending;
+    pending = null;
+    if (!current || !isEnabled()) return;
+    const store = resolveStorage();
+    const storageKey = resolveKey();
+    if (!store || !storageKey) return;
+    const entries = loadLog(store, storageKey);
+    if (lastUnopened && current.entry.at - lastUnopened.at <= LOG_REPHRASE_WINDOW_MS && sharesWord(current.words, lastUnopened.words)) {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i].at === lastUnopened.at) {
+          entries[i].rephrased = true;
+          break;
+        }
+      }
+    }
+    entries.push(current.entry);
+    saveLog(store, storageKey, entries);
+    if (current.entry.opened) {
+      lastUnopened = null;
+    } else {
+      lastUnopened = { at: current.entry.at, words: current.words };
+    }
+  }
+  function noteSearch({
+    query,
+    total = 0,
+    exactTotal = null,
+    formTotal = 0,
+    weak = false,
+    nearFirst = false,
+    corrected = false
+  } = {}) {
+    cancelTimer();
+    if (!isEnabled()) {
+      pending = null;
+      return;
+    }
+    const counts = extractQueryCounts(query);
+    if (counts.words + counts.phrases + counts.refs === 0) {
+      pending = null;
+      return;
+    }
+    const resolvedExact = exactTotal === null || exactTotal === void 0 ? Math.max(0, total - formTotal) : exactTotal;
+    pending = {
+      words: extractMemoryWords(query),
+      entry: {
+        at: now(),
+        words: counts.words,
+        phrases: counts.phrases,
+        refs: counts.refs,
+        scopes: counts.scopes,
+        excludes: counts.excludes,
+        total: Math.max(0, Number(total) || 0),
+        exactTotal: Math.max(0, Number(resolvedExact) || 0),
+        formTotal: Math.max(0, Number(formTotal) || 0),
+        meaningCount: 0,
+        weak: Boolean(weak),
+        nearFirst: Boolean(nearFirst),
+        corrected: Boolean(corrected),
+        opened: false,
+        openedRank: null,
+        openedFromGroup: false,
+        openedFromLikely: false,
+        openedFromMeaning: false,
+        sidebar: false,
+        copied: false,
+        rephrased: false
+      }
+    };
+    timerId = setTimer(() => {
+      timerId = null;
+      flush();
+    }, LOG_IDLE_MS);
+  }
+  function noteMeaning(count = 0) {
+    if (!isEnabled() || !pending) return;
+    pending.entry.meaningCount = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
+  }
+  function noteOpen({ rank: rank2 = null, sidebar = false, fromGroup = false, fromLikely = false, fromMeaning = false } = {}) {
+    if (!isEnabled() || !pending) return;
+    pending.entry.opened = true;
+    pending.entry.openedRank = typeof rank2 === "number" && rank2 >= 1 ? Math.trunc(rank2) : null;
+    pending.entry.openedFromGroup = Boolean(fromGroup);
+    pending.entry.openedFromLikely = Boolean(fromLikely);
+    pending.entry.openedFromMeaning = Boolean(fromMeaning);
+    pending.entry.sidebar = Boolean(sidebar);
+    flush();
+  }
+  function noteCopy() {
+    if (!isEnabled() || !pending) return;
+    pending.entry.copied = true;
+    flush();
+  }
+  function reset() {
+    cancelTimer();
+    pending = null;
+    lastUnopened = null;
+  }
+  return { noteSearch, noteMeaning, noteOpen, noteCopy, flush, reset };
+}
+
+// src/reveal.js
+var REVEAL_WAIT_MS = 1500;
+var FLASH_MS = 3e3;
+var FLASH_HOST_CLASS = "strata-flash-host";
+var FLASH_PREFIX = "strata-flash-";
+var SKIP_CLASSES = ["rm-reference-main", "rm-block-children"];
+function blockSelector(uid) {
+  const safe = String(uid).replace(/["\\]/g, "\\$&");
+  return `.rm-block[data-block-uid="${safe}"]`;
+}
+function textOf(node) {
+  return typeof node.data === "string" ? node.data : String(node.textContent ?? "");
+}
+function collectBlockText(root, out = []) {
+  if (!root) return out;
+  if (root.nodeType === 3) {
+    if (textOf(root).length > 0) out.push(root);
+    return out;
+  }
+  const kids = root.childNodes || root.children;
+  if (!kids) return out;
+  for (let i = 0; i < kids.length; i += 1) {
+    const kid = kids[i];
+    if (kid && kid.nodeType !== 3 && SKIP_CLASSES.some((name) => kid.classList?.contains?.(name))) continue;
+    collectBlockText(kid, out);
+  }
+  return out;
+}
+function scrollableParent(el, win) {
+  let node = el.parentElement || el.parent || null;
+  while (node) {
+    let overflowY = "";
+    try {
+      overflowY = win?.getComputedStyle?.(node)?.overflowY ?? "";
+    } catch {
+      overflowY = "";
+    }
+    if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight) return node;
+    node = node.parentElement || node.parent || null;
+  }
+  return null;
+}
+function scrollToThird(el, doc, win) {
+  const container = scrollableParent(el, win);
+  if (container && typeof el.getBoundingClientRect === "function" && typeof container.getBoundingClientRect === "function") {
+    const elRect = el.getBoundingClientRect();
+    const boxRect = container.getBoundingClientRect();
+    const view = Number(container.clientHeight) || Number(boxRect.height) || 0;
+    container.scrollTop = Math.max(0, Math.round((Number(container.scrollTop) || 0) + elRect.top - boxRect.top - view / 3));
+    return;
+  }
+  el.scrollIntoView?.({ block: "center" });
+}
+function createRevealController({
+  doc = null,
+  win = null,
+  MutationObserverCtor = null,
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id)
+} = {}) {
+  let generation = 0;
+  let waitTimer = null;
+  let flashTimer = null;
+  let observer = null;
+  let host = null;
+  let setNames = [];
+  const resolveDoc = () => doc || globalThis.document || null;
+  const resolveWin = () => win || globalThis.window || null;
+  const registry = () => {
+    const w = resolveWin();
+    return (w?.CSS ?? globalThis.CSS)?.highlights ?? null;
+  };
+  const highlightCtor = () => {
+    const ctor = resolveWin()?.Highlight ?? globalThis.Highlight;
+    return typeof ctor === "function" ? ctor : null;
+  };
+  function stopWaiting() {
+    if (waitTimer !== null) {
+      clearTimer(waitTimer);
+      waitTimer = null;
+    }
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+  }
+  function clearFlash() {
+    if (flashTimer !== null) {
+      clearTimer(flashTimer);
+      flashTimer = null;
+    }
+    if (host) {
+      host.classList?.remove?.(FLASH_HOST_CLASS);
+      host = null;
+    }
+    const highlights = registry();
+    if (highlights && typeof highlights.delete === "function") {
+      for (const name of setNames) highlights.delete(name);
+      if (typeof highlights.keys === "function") {
+        for (const name of [...highlights.keys()]) {
+          if (typeof name === "string" && name.startsWith(FLASH_PREFIX)) highlights.delete(name);
+        }
+      }
+    }
+    setNames = [];
+  }
+  function clear() {
+    generation += 1;
+    stopWaiting();
+    clearFlash();
+  }
+  function flash(article, plan, firstEl) {
+    const ownerDoc = resolveDoc();
+    const highlights = registry();
+    const Ctor = highlightCtor();
+    if (!ownerDoc || !highlights || !Ctor || typeof ownerDoc.createRange !== "function") return;
+    scrollToThird(firstEl, ownerDoc, resolveWin());
+    const nodes = [];
+    const seenUids = /* @__PURE__ */ new Set();
+    for (const uid of plan.evidenceUids) {
+      if (seenUids.has(uid)) continue;
+      seenUids.add(uid);
+      const blockEl = article.querySelector(blockSelector(uid));
+      if (blockEl) collectBlockText(blockEl, nodes);
+    }
+    const matches = findTextMatches(nodes.map(textOf), plan.terms);
+    const rangesByColor = /* @__PURE__ */ new Map();
+    for (const match of matches) {
+      const textNode = nodes[match.node];
+      if (!textNode) continue;
+      try {
+        const range = ownerDoc.createRange();
+        range.setStart(textNode, match.start);
+        range.setEnd(textNode, match.end);
+        const color = match.term % 8;
+        if (!rangesByColor.has(color)) rangesByColor.set(color, []);
+        rangesByColor.get(color).push(range);
+      } catch {
+      }
+    }
+    if (rangesByColor.size === 0) return;
+    host = article;
+    host.classList?.add?.(FLASH_HOST_CLASS);
+    for (const [color, ranges] of rangesByColor) {
+      const name = `${FLASH_PREFIX}t${color}`;
+      highlights.set(name, new Ctor(...ranges));
+      setNames.push(name);
+    }
+    const myGen = generation;
+    flashTimer = setTimer(() => {
+      flashTimer = null;
+      if (myGen === generation) clearFlash();
+    }, FLASH_MS);
+  }
+  function start(plan) {
+    clear();
+    const ownerDoc = resolveDoc();
+    const highlights = registry();
+    if (!ownerDoc || !highlights || !highlightCtor()) return;
+    const uids = (plan?.evidenceUids || []).filter((uid) => typeof uid === "string" && uid.length > 0);
+    const terms = (plan?.terms || []).filter((term) => typeof term === "string" || isPatternTerm(term));
+    if (uids.length === 0 || terms.length === 0) return;
+    const normalized = { resultUid: plan.resultUid, evidenceUids: uids, terms };
+    const myGen = generation;
+    const attempt = () => {
+      if (myGen !== generation) return true;
+      const article = ownerDoc.querySelector(".roam-article");
+      if (!article) return false;
+      let firstEl = null;
+      for (const uid of uids) {
+        firstEl = article.querySelector(blockSelector(uid));
+        if (firstEl) break;
+      }
+      if (!firstEl) return false;
+      stopWaiting();
+      flash(article, normalized, firstEl);
+      return true;
+    };
+    if (attempt()) return;
+    const Observer = MutationObserverCtor || resolveWin()?.MutationObserver || globalThis.MutationObserver;
+    if (typeof Observer === "function") {
+      const target = ownerDoc.querySelector(".roam-article") || ownerDoc.body;
+      if (target) {
+        observer = new Observer(() => {
+          attempt();
+        });
+        observer.observe(target, { childList: true, subtree: true });
+      }
+    }
+    waitTimer = setTimer(() => {
+      waitTimer = null;
+      if (myGen === generation) stopWaiting();
+    }, REVEAL_WAIT_MS);
+  }
+  return {
+    start,
+    clear,
+    get active() {
+      return waitTimer !== null || flashTimer !== null;
+    }
+  };
+}
+
+// src/roam-data.js
+var EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
+var REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
+var PAGE_REFS_QUERY = "[:find ?r ?p :where [?r :block/refs ?p] [?p :node/title]]";
+var BLOCK_TERM_QUERY = "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
+var BLOCK_TERM_TEXT_QUERY = "[:find ?b ?s ?t :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?b :edit/time 0) ?t]]";
+var PAGE_TERM_TEXT_QUERY = "[:find ?p ?s ?t :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?p :edit/time 0) ?e] [(get-else $ ?p :create/time 0) ?c] [(max ?e ?c) ?t]]";
+var PAGE_TITLES_QUERY = "[:find ?p ?title :where [?p :node/title ?title]]";
+var PAGE_COUNT_QUERY = "[:find (count ?p) :where [?p :node/title]]";
+var REF_BLOCKS_QUERY = "[:find ?b ?t :in $ ?p :where [?b :block/refs ?p] [(get-else $ ?b :edit/time 0) ?t]]";
+var UIDS_TO_IDS_QUERY = "[:find ?u ?e :in $ [?u ...] :where [?e :block/uid ?u]]";
+var ALL_BLOCK_STRINGS_QUERY = "[:find ?b ?s :where [?b :block/string ?s]]";
+var PAGE_TIME_PATTERN = "[:db/id :edit/time :create/time]";
+var UID_PATTERN = "[:db/id :block/uid]";
+var OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
+var CODE_BLOCKS_PATTERN = "^\\s*```";
+var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title :edit/time :create/time {:block/page [:node/title :block/uid]}]";
+function isSemanticSearchEnabled(roamApi) {
+  const data = roamApi?.data;
+  if (!data || typeof data.async?.semanticSearch !== "function") return false;
+  const flag = data.semanticSearchEnabled;
+  if (typeof flag === "function") {
+    try {
+      return Boolean(flag.call(data));
+    } catch {
+      return false;
+    }
+  }
+  return Boolean(flag);
+}
+function escapeTermPattern(term) {
+  if (isPatternTerm(term)) {
+    return `(?i)${term.pattern}`;
+  }
+  return `(?i)${String(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
+}
+function resolveQueryFn(roamApi) {
+  const asyncFastQ = roamApi?.data?.async?.fast?.q;
+  if (typeof asyncFastQ === "function") {
+    return (query, ...inputs) => asyncFastQ.call(roamApi.data.async.fast, query, ...inputs);
+  }
+  const syncFastQ = roamApi?.data?.fast?.q;
+  if (typeof syncFastQ === "function") {
+    return (query, ...inputs) => Promise.resolve(syncFastQ.call(roamApi.data.fast, query, ...inputs));
+  }
+  throw new Error("Roam fast.q API is unavailable");
+}
+function resolvePullManyFn(roamApi) {
+  const asyncPull = roamApi?.data?.async?.pull_many;
+  if (typeof asyncPull === "function") {
+    return (pattern, ids) => asyncPull.call(roamApi.data.async, pattern, ids);
+  }
+  const syncPull = roamApi?.data?.pull_many;
+  if (typeof syncPull === "function") {
+    return (pattern, ids) => Promise.resolve(syncPull.call(roamApi.data, pattern, ids));
+  }
+  throw new Error("Roam pull_many API is unavailable");
+}
+function copyColumnZero(rows) {
+  const out = [];
+  if (!rows) return out;
+  for (let i = 0; i < rows.length; i += 1) {
+    out.push(rows[i][0]);
+  }
+  return out;
+}
+function splitRows(rows) {
+  const ids = [];
+  const texts = [];
+  const times = [];
+  if (rows) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      ids.push(row[0]);
+      texts.push(row[1]);
+      times.push(Number(row[2]) || 0);
+    }
+  }
+  return { ids, texts, times };
+}
+function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
+  if (!roamApi?.data) {
+    throw new TypeError("A roamAlphaAPI object with data methods is required");
+  }
+  const runQuery = resolveQueryFn(roamApi);
+  const runPullMany = resolvePullManyFn(roamApi);
+  const pause = yieldTurn || (() => new Promise((resolve) => globalThis.setTimeout(resolve, 0)));
+  return {
+    async buildIndex() {
+      const edgeRows = await runQuery(EDGES_QUERY);
+      const parents = /* @__PURE__ */ new Map();
+      const hasChild = /* @__PURE__ */ new Set();
+      if (edgeRows) {
+        for (let i = 0; i < edgeRows.length; i += 1) {
+          const row = edgeRows[i];
+          parents.set(row[0], row[1]);
+          hasChild.add(row[1]);
+        }
+      }
+      await pause();
+      const refRows = await runQuery(REFS_QUERY);
+      const referrers = /* @__PURE__ */ new Map();
+      if (refRows) {
+        for (let i = 0; i < refRows.length; i += 1) {
+          const row = refRows[i];
+          const referrer = row[0];
+          const target = row[1];
+          let list = referrers.get(target);
+          if (!list) {
+            list = [];
+            referrers.set(target, list);
+          }
+          list.push(referrer);
+        }
+      }
+      await pause();
+      const pageRefRows = await runQuery(PAGE_REFS_QUERY);
+      const pageReferrers = /* @__PURE__ */ new Map();
+      const overCapPages = /* @__PURE__ */ new Set();
+      if (pageRefRows) {
+        for (let i = 0; i < pageRefRows.length; i += 1) {
+          const row = pageRefRows[i];
+          const referrer = row[0];
+          const pageId = row[1];
+          if (!hasChild.has(pageId) || overCapPages.has(pageId)) continue;
+          let list = pageReferrers.get(pageId);
+          if (!list) {
+            list = [referrer];
+            pageReferrers.set(pageId, list);
+          } else if (list.length >= LINK_FAN_IN) {
+            overCapPages.add(pageId);
+            pageReferrers.delete(pageId);
+          } else {
+            list.push(referrer);
+          }
+        }
+      }
+      await pause();
+      const codeRows = await runQuery(BLOCK_TERM_QUERY, CODE_BLOCKS_PATTERN);
+      const codeBlocks = new Set(copyColumnZero(codeRows));
+      return { parents, referrers, pageReferrers, codeBlocks };
+    },
+    async scanTerm(term) {
+      const pattern = escapeTermPattern(term);
+      const blockRows = await runQuery(BLOCK_TERM_TEXT_QUERY, pattern);
+      const blockCols = splitRows(blockRows);
+      const pageRows = await runQuery(PAGE_TERM_TEXT_QUERY, pattern);
+      const pageCols = splitRows(pageRows);
+      return {
+        blocks: blockCols.ids,
+        blockTexts: blockCols.texts,
+        blockTimes: blockCols.times,
+        pages: pageCols.ids,
+        pageTexts: pageCols.texts,
+        pageTimes: pageCols.times
+      };
+    },
+    // Blocks that reference page `pageId`, plus the page itself as a page hit.
+    async scanRefs(pageId) {
+      const rows = await runQuery(REF_BLOCKS_QUERY, pageId);
+      const blocks = [];
+      const blockTimes = [];
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          blocks.push(rows[i][0]);
+          blockTimes.push(Number(rows[i][1]) || 0);
+        }
+      }
+      let pageTime = 0;
+      const pulled = await runPullMany(PAGE_TIME_PATTERN, [pageId]);
+      const raw = pulled?.[0];
+      if (raw) {
+        pageTime = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
+      }
+      return { blocks, blockTimes, pages: [pageId], pageTimes: [pageTime] };
+    },
+    async pageTitles() {
+      const rows = await runQuery(PAGE_TITLES_QUERY);
+      const exact = /* @__PURE__ */ new Map();
+      const seenLower = /* @__PURE__ */ new Map();
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          const id = rows[i][0];
+          const title = rows[i][1];
+          if (typeof title !== "string") continue;
+          exact.set(title, id);
+          const lower2 = title.toLowerCase();
+          seenLower.set(lower2, seenLower.has(lower2) ? null : id);
+        }
+      }
+      const lower = /* @__PURE__ */ new Map();
+      for (const [key, id] of seenLower) {
+        if (id !== null) lower.set(key, id);
+      }
+      return { exact, lower };
+    },
+    async pageCount() {
+      const rows = await runQuery(PAGE_COUNT_QUERY);
+      return Number(rows?.[0]?.[0]) || 0;
+    },
+    async allBlockStrings() {
+      const rows = await runQuery(ALL_BLOCK_STRINGS_QUERY);
+      const out = [];
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) {
+          if (typeof rows[i][1] === "string") out.push(rows[i][1]);
+        }
+      }
+      return out;
+    },
+    async uidsToIds(uids) {
+      const map = /* @__PURE__ */ new Map();
+      const unique = [...new Set((uids || []).filter((u) => typeof u === "string" && u.length > 0))];
+      if (unique.length === 0) return map;
+      const rows = await runQuery(UIDS_TO_IDS_QUERY, unique);
+      if (rows) {
+        for (let i = 0; i < rows.length; i += 1) map.set(rows[i][0], rows[i][1]);
+      }
+      return map;
+    },
+    async pullOpenState(ids) {
+      const map = /* @__PURE__ */ new Map();
+      const unique = [...new Set(ids || [])];
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(OPEN_STATE_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        if (!raw) continue;
+        const id = raw[":db/id"] ?? unique[i];
+        map.set(id, {
+          id,
+          uid: raw[":block/uid"],
+          open: raw[":block/open"],
+          isPage: typeof raw[":node/title"] === "string"
+        });
+      }
+      return map;
+    },
+    // Map of node id to uid for the given ids (saved-search refresh pulls nothing else).
+    async pullUids(ids) {
+      const map = /* @__PURE__ */ new Map();
+      const unique = [...new Set(ids || [])];
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(UID_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        const uid = raw?.[":block/uid"];
+        if (typeof uid !== "string" || uid.length === 0) continue;
+        map.set(raw[":db/id"] ?? unique[i], uid);
+      }
+      return map;
+    },
+    async expandBlock(uid) {
+      const block = roamApi.data?.block;
+      if (typeof block?.update !== "function") return false;
+      try {
+        await block.update({ block: { uid, open: true } });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async pullNodes(ids) {
+      const unique = [...new Set(ids)];
+      const map = /* @__PURE__ */ new Map();
+      if (unique.length === 0) return map;
+      const pulled = await runPullMany(PULL_PATTERN, unique);
+      if (!pulled) return map;
+      for (let i = 0; i < pulled.length; i += 1) {
+        const raw = pulled[i];
+        if (!raw) continue;
+        const rawUid = raw[":block/uid"];
+        if (typeof rawUid !== "string" || rawUid.trim().length === 0) continue;
+        const title = raw[":node/title"];
+        const str = raw[":block/string"];
+        const hasTitle = typeof title === "string";
+        const hasString = typeof str === "string";
+        if (!hasTitle && !hasString) continue;
+        const id = raw[":db/id"] ?? unique[i];
+        const isPage = hasTitle;
+        const pageObj = raw[":block/page"];
+        const time = Math.max(Number(raw[":edit/time"]) || 0, Number(raw[":create/time"]) || 0);
+        map.set(id, {
+          id,
+          uid: rawUid,
+          isPage,
+          text: isPage ? title : str,
+          pageTitle: isPage ? title : String(pageObj?.[":node/title"] ?? ""),
+          pageUid: isPage ? rawUid : String(pageObj?.[":block/uid"] ?? ""),
+          time
+        });
+      }
+      return map;
+    },
+    semanticSearchEnabled() {
+      return isSemanticSearchEnabled(roamApi);
+    },
+    async semanticSearch(searchStr, { k = 25 } = {}) {
+      if (!isSemanticSearchEnabled(roamApi)) {
+        return { available: false, hits: [] };
+      }
+      const query = String(searchStr ?? "").trim();
+      if (query.length === 0) {
+        return { available: true, hits: [] };
+      }
+      try {
+        const raw = await roamApi.data.async.semanticSearch({ "search-str": query, k });
+        return { available: true, hits: Array.isArray(raw) ? raw : [] };
+      } catch {
+        return { available: false, hits: [] };
       }
     }
   };
@@ -5198,6 +5444,8 @@ var PAGE_JUMP = 8;
 var MAX_EVIDENCE_LINES = 3;
 var TOP_STRATA_LIMIT = 10;
 var MEANING_INITIAL_LIMIT = 10;
+var NEAR_FIRST_TOP_LIMIT = 5;
+var MEANING_WEAK_INITIAL_LIMIT = 5;
 var MEANING_K2 = 25;
 var PLACEHOLDER = "Words in a block or in the blocks under it";
 var HINT_TEXT = '"phrase"  ·  -exclude  ·  [[page]]  ·  in:[[page]]  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match  ·  ⌥P pin';
@@ -5392,17 +5640,22 @@ function createSearchWindow({
   let inFlight = false;
   let searchRunId = 0;
   let loadingMore = false;
+  let likelyResults = [];
+  let likelyRowElements = [];
   let results = [];
   let rowElements = [];
   let groupResults = [];
   let groupRowElements = [];
-  let groupsSectionEl = null;
+  let firstGroupEl = null;
   let meaningAll = [];
   let meaningResults = [];
   let meaningRowElements = [];
   let meaningSectionEl = null;
   let meaningMoreRowEl = null;
-  let meaningFirst = false;
+  let isWeakSearch = false;
+  let nearFirst = false;
+  let selectableItems = [];
+  let selectableByEl = /* @__PURE__ */ new Map();
   let meaningTimer = null;
   let meaningToken = 0;
   let meaningOffNoted = false;
@@ -5634,77 +5887,103 @@ function createSearchWindow({
   function hasMoreMeaning() {
     return meaningResults.length > 0 && meaningResults.length < meaningAll.length;
   }
-  function meaningSlotCount() {
-    return meaningResults.length + (hasMoreMeaning() ? 1 : 0);
-  }
-  function meaningTopCount() {
-    return meaningFirst ? 0 : Math.min(results.length, TOP_STRATA_LIMIT);
-  }
-  function strataSelectableIndex(rIdx) {
-    return rIdx < meaningTopCount() ? rIdx : rIdx + meaningSlotCount();
-  }
-  function totalSelectableRows() {
-    return mode === "saved" ? savedRows.length : results.length + meaningSlotCount() + (hasMore ? 1 : 0) + groupResults.length;
-  }
-  function selectableAt(index) {
-    if (index < 0) return null;
+  function rebuildSelectableItems() {
+    selectableItems = [];
+    selectableByEl = /* @__PURE__ */ new Map();
     if (mode === "saved") {
-      return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
+      for (let i = 0; i < savedRows.length; i += 1) {
+        const item = { kind: "saved", el: rowElements[i], row: savedRows[i] };
+        selectableItems.push(item);
+        if (item.el) selectableByEl.set(item.el, { index: i, item });
+      }
+      return;
     }
-    const topCount = meaningTopCount();
-    const mCount = meaningResults.length;
-    const mMore = hasMoreMeaning();
-    const mSlots = mCount + (mMore ? 1 : 0);
-    if (index < topCount) {
-      return {
+    const base = [];
+    for (let i = 0; i < likelyResults.length; i += 1) {
+      base.push({
         kind: "result",
-        el: rowElements[index],
-        result: results[index],
-        rank: index + 1,
+        el: likelyRowElements[i],
+        result: likelyResults[i],
+        fromLikely: true,
         fromGroup: false,
         fromMeaning: false
-      };
+      });
     }
-    if (index < topCount + mCount) {
-      const mIdx = index - topCount;
-      return {
+    for (let i = 0; i < results.length; i += 1) {
+      base.push({
         kind: "result",
-        el: meaningRowElements[mIdx],
-        result: meaningResults[mIdx],
-        rank: index + 1,
-        fromGroup: false,
-        fromMeaning: true
-      };
-    }
-    if (mMore && index === topCount + mCount) {
-      return { kind: "more-meaning", el: meaningMoreRowEl };
-    }
-    if (index < results.length + mSlots) {
-      const rIdx = index - mSlots;
-      return {
-        kind: "result",
-        el: rowElements[rIdx],
-        result: results[rIdx],
-        rank: rIdx + 1,
+        el: rowElements[i],
+        result: results[i],
+        fromLikely: false,
         fromGroup: false,
         fromMeaning: false
-      };
+      });
     }
-    if (hasMore && index === results.length + mSlots) {
-      return { kind: "more", el: moreRowEl };
+    if (hasMore && moreRowEl) {
+      base.push({ kind: "more", el: moreRowEl });
     }
-    const groupIdx = index - results.length - mSlots - (hasMore ? 1 : 0);
-    if (groupIdx >= 0 && groupIdx < groupResults.length) {
-      return {
+    for (let i = 0; i < groupResults.length; i += 1) {
+      base.push({
         kind: "result",
-        el: groupRowElements[groupIdx],
-        result: groupResults[groupIdx],
-        rank: results.length + groupIdx + 1,
+        el: groupRowElements[i],
+        result: groupResults[i],
+        fromLikely: false,
         fromGroup: true,
         fromMeaning: false
-      };
+      });
     }
-    return null;
+    const meaningItems = [];
+    if (meaningSectionEl && meaningResults.length > 0) {
+      for (let i = 0; i < meaningResults.length; i += 1) {
+        meaningItems.push({
+          kind: "result",
+          el: meaningRowElements[i],
+          result: meaningResults[i],
+          fromLikely: false,
+          fromGroup: false,
+          fromMeaning: true
+        });
+      }
+      if (hasMoreMeaning() && meaningMoreRowEl) {
+        meaningItems.push({ kind: "more-meaning", el: meaningMoreRowEl });
+      }
+    }
+    let ordered;
+    if (meaningItems.length === 0) {
+      ordered = base;
+    } else if (isWeakSearch && !nearFirst) {
+      ordered = [...meaningItems, ...base];
+    } else {
+      const targetBefore = isWeakSearch ? NEAR_FIRST_TOP_LIMIT : TOP_STRATA_LIMIT;
+      let insertAt = 0;
+      let seenResults = 0;
+      for (let i = 0; i < base.length; i += 1) {
+        if (base[i].kind === "result") {
+          seenResults += 1;
+          insertAt = i + 1;
+          if (seenResults >= targetBefore) break;
+        }
+      }
+      if (seenResults === 0) insertAt = 0;
+      ordered = [...base.slice(0, insertAt), ...meaningItems, ...base.slice(insertAt)];
+    }
+    let resultRank = 0;
+    for (let i = 0; i < ordered.length; i += 1) {
+      const item = ordered[i];
+      if (item.kind === "result") {
+        resultRank += 1;
+        item.rank = resultRank;
+      }
+      selectableItems.push(item);
+      if (item.el) selectableByEl.set(item.el, { index: i, item });
+    }
+  }
+  function totalSelectableRows() {
+    return selectableItems.length;
+  }
+  function selectableAt(index) {
+    if (index < 0 || index >= selectableItems.length) return null;
+    return selectableItems[index];
   }
   function updateSelection(nextIndex, { scroll = false } = {}) {
     const count = totalSelectableRows();
@@ -5756,6 +6035,7 @@ function createSearchWindow({
       rank: meta.rank ?? null,
       sidebar: Boolean(sidebar),
       fromGroup: Boolean(meta.fromGroup),
+      fromLikely: Boolean(meta.fromLikely),
       fromMeaning: Boolean(meta.fromMeaning)
     });
     const terms = [...rowTerms];
@@ -5772,6 +6052,7 @@ function createSearchWindow({
       rank: meta.rank ?? null,
       sidebar: Boolean(sidebar),
       fromGroup: Boolean(meta.fromGroup),
+      fromLikely: Boolean(meta.fromLikely),
       fromMeaning: Boolean(meta.fromMeaning)
     });
     const plan = !sidebar && revealEnabled() ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...result.terms || activeTerms] } : null;
@@ -5791,13 +6072,20 @@ function createSearchWindow({
     close();
     if (plan) reveal.start(plan);
   }
-  function createRowElement(result, indexOrGetter, { fromGroup = false, fromMeaning = false, getRank = null } = {}) {
-    const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
-    const resolveRank = typeof getRank === "function" ? getRank : () => getIndex() + 1;
+  function createRowElement(result, { fromGroup = false, fromLikely = false, fromMeaning = false } = {}) {
     const row = doc.createElement("div");
     row.className = "strata-row";
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", "false");
+    const resolveMeta = () => {
+      const entry = selectableByEl.get(row);
+      return {
+        rank: entry?.item?.rank ?? null,
+        fromGroup,
+        fromLikely,
+        fromMeaning
+      };
+    };
     const pathMax = result.without ? Math.max(24, 76 - result.without.length - 11) : 76;
     const pathText = result.path && result.path.length > 0 ? truncatePath(result.path, pathMax) : "";
     if (pathText || result.without) {
@@ -5845,7 +6133,7 @@ function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openEvidence(ev, event.shiftKey, rowTerms, { rank: resolveRank(), fromGroup, fromMeaning });
+          openEvidence(ev, event.shiftKey, rowTerms, resolveMeta());
         });
         row.append(evEl);
       }
@@ -5857,11 +6145,12 @@ function createSearchWindow({
       }
     }
     row.addEventListener("mouseenter", () => {
-      updateSelection(getIndex(), { scroll: false });
+      const entry = selectableByEl.get(row);
+      if (entry) updateSelection(entry.index, { scroll: false });
     });
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      void openResult(result, event.shiftKey, { rank: resolveRank(), fromGroup, fromMeaning });
+      void openResult(result, event.shiftKey, resolveMeta());
     });
     return row;
   }
@@ -5877,19 +6166,13 @@ function createSearchWindow({
     heading.textContent = "Through page links:";
     return heading;
   }
-  function createMeaningRowElement(item, mIdx) {
-    return createRowElement(
-      item,
-      () => meaningTopCount() + mIdx,
-      {
-        fromMeaning: true,
-        getRank: () => meaningTopCount() + mIdx + 1
-      }
-    );
+  function createMeaningRowElement(item) {
+    return createRowElement(item, { fromMeaning: true });
   }
   function createMeaningSection(items) {
     meaningAll = [...items];
-    const initial = meaningAll.slice(0, MEANING_INITIAL_LIMIT);
+    const initialLimit = isWeakSearch ? MEANING_WEAK_INITIAL_LIMIT : MEANING_INITIAL_LIMIT;
+    const initial = meaningAll.slice(0, initialLimit);
     meaningResults = [...initial];
     meaningRowElements = [];
     meaningMoreRowEl = null;
@@ -5900,7 +6183,7 @@ function createSearchWindow({
     heading.textContent = "By meaning:";
     section.append(heading);
     for (let i = 0; i < meaningResults.length; i += 1) {
-      const rowEl = createMeaningRowElement(meaningResults[i], i);
+      const rowEl = createMeaningRowElement(meaningResults[i]);
       meaningRowElements.push(rowEl);
       section.append(rowEl);
     }
@@ -5910,7 +6193,8 @@ function createSearchWindow({
       btn.className = "strata-more-row";
       btn.textContent = "Show more by meaning";
       btn.addEventListener("mouseenter", () => {
-        updateSelection(meaningTopCount() + meaningResults.length, { scroll: false });
+        const entry = selectableByEl.get(btn);
+        if (entry) updateSelection(entry.index, { scroll: false });
       });
       btn.addEventListener("click", () => {
         handleLoadMoreMeaning();
@@ -5922,11 +6206,10 @@ function createSearchWindow({
   }
   function handleLoadMoreMeaning() {
     if (closed || !meaningSectionEl || !hasMoreMeaning()) return;
-    const topCount = meaningTopCount();
     const prevCount = meaningResults.length;
-    const prevMoreIdx = topCount + prevCount;
-    const onMoreMeaning = selectedIndex === prevMoreIdx;
-    const afterMoreMeaning = selectedIndex > prevMoreIdx;
+    const prevMoreIdx = meaningMoreRowEl ? selectableByEl.get(meaningMoreRowEl)?.index ?? -1 : -1;
+    const onMoreMeaning = prevMoreIdx >= 0 && selectedIndex === prevMoreIdx;
+    const prevSelectedEl = selectableAt(selectedIndex)?.el || null;
     const remaining = meaningAll.slice(prevCount);
     if (remaining.length === 0) return;
     if (meaningMoreRowEl) {
@@ -5935,18 +6218,19 @@ function createSearchWindow({
     }
     const fragment = doc.createDocumentFragment();
     for (let i = 0; i < remaining.length; i += 1) {
-      const mIdx = meaningResults.length;
       meaningResults.push(remaining[i]);
-      const rowEl = createMeaningRowElement(remaining[i], mIdx);
+      const rowEl = createMeaningRowElement(remaining[i]);
       meaningRowElements.push(rowEl);
       fragment.append(rowEl);
     }
     meaningSectionEl.append(fragment);
+    rebuildSelectableItems();
     if (onMoreMeaning) {
       selectedIndex = -1;
       updateSelection(prevMoreIdx, { scroll: true });
-    } else if (afterMoreMeaning) {
-      selectedIndex += remaining.length - 1;
+    } else if (prevSelectedEl) {
+      const found = selectableByEl.get(prevSelectedEl);
+      if (found) selectedIndex = found.index;
     }
     if (!closed) input.focus();
   }
@@ -5961,13 +6245,18 @@ function createSearchWindow({
     btn.className = "strata-more-row";
     btn.textContent = "Show 50 more";
     btn.addEventListener("mouseenter", () => {
-      updateSelection(results.length + meaningSlotCount(), { scroll: false });
+      const entry = selectableByEl.get(btn);
+      if (entry) updateSelection(entry.index, { scroll: false });
     });
     btn.addEventListener("click", () => {
       void handleLoadMore();
     });
     moreRowEl = btn;
-    listEl.append(btn);
+    if (firstGroupEl) {
+      insertBeforeNode(listEl, btn, firstGroupEl);
+    } else {
+      listEl.append(btn);
+    }
   }
   async function handleLoadMore() {
     if (!loadMoreFn || !hasMore || closed || loadingMore) return;
@@ -5977,24 +6266,20 @@ function createSearchWindow({
     try {
       const next = await loadMoreFn();
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
-      const mSlots = meaningSlotCount();
-      const prevMoreIdx = prevCount + mSlots;
-      const onMore = selectedIndex === prevMoreIdx;
-      const prevGroupIdx = selectedIndex > prevMoreIdx ? selectedIndex - prevMoreIdx - 1 : -1;
+      const prevMoreIdx = moreRowEl ? selectableByEl.get(moreRowEl)?.index ?? -1 : -1;
+      const onMore = prevMoreIdx >= 0 && selectedIndex === prevMoreIdx;
+      const prevSelectedEl = selectableAt(selectedIndex)?.el || null;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
       }
-      if (groupsSectionEl) {
-        groupsSectionEl.remove();
-      }
-      const fragment = doc.createDocumentFragment();
+      const tailNodes = [];
       for (const item of next.results) {
         const idx = results.length;
         results.push(item);
-        const rowEl = createRowElement(item, () => strataSelectableIndex(idx), { getRank: () => idx + 1 });
+        const rowEl = createRowElement(item);
         rowElements.push(rowEl);
-        if (meaningSectionEl && !meaningFirst && idx < TOP_STRATA_LIMIT) {
+        if (!isWeakSearch && meaningSectionEl && idx < TOP_STRATA_LIMIT) {
           if (item.wordForm && !formsHeadingShown) {
             formsHeadingShown = true;
             insertBeforeNode(listEl, createFormsHeading(), meaningSectionEl);
@@ -6007,33 +6292,46 @@ function createSearchWindow({
         } else {
           if (item.wordForm && !formsHeadingShown) {
             formsHeadingShown = true;
-            fragment.append(createFormsHeading());
+            tailNodes.push(createFormsHeading());
           }
           if (item.viaPageLink && !linksHeadingShown) {
             linksHeadingShown = true;
-            fragment.append(createLinksHeading());
+            tailNodes.push(createLinksHeading());
           }
-          fragment.append(rowEl);
+          tailNodes.push(rowEl);
         }
       }
-      listEl.append(fragment);
+      if (tailNodes.length > 0) {
+        if (firstGroupEl) {
+          for (let i = 0; i < tailNodes.length; i += 1) {
+            insertBeforeNode(listEl, tailNodes[i], firstGroupEl);
+          }
+        } else {
+          const fragment = doc.createDocumentFragment();
+          for (let i = 0; i < tailNodes.length; i += 1) fragment.append(tailNodes[i]);
+          listEl.append(fragment);
+        }
+      }
       hasMore = next.hasMore;
       if (typeof next.total === "number" && statusState.kind === "query") {
-        statusState.total = next.total;
+        statusState.total = statusState.closest ? next.total + likelyResults.length : next.total;
         if (typeof next.formTotal === "number") statusState.formTotal = next.formTotal;
         if (typeof next.linkTotal === "number") statusState.linkTotal = next.linkTotal;
         if (lastRendered) lastRendered.total = next.total;
         renderStatus();
       }
       renderMoreRow();
-      if (groupsSectionEl) {
-        listEl.append(groupsSectionEl);
-      }
+      rebuildSelectableItems();
       if (onMore) {
-        selectedIndex = -1;
-        updateSelection(strataSelectableIndex(prevCount), { scroll: true });
-      } else if (prevGroupIdx >= 0) {
-        selectedIndex = results.length + meaningSlotCount() + (hasMore ? 1 : 0) + prevGroupIdx;
+        const firstNewEl = rowElements[prevCount];
+        const firstNewIdx = firstNewEl ? selectableByEl.get(firstNewEl)?.index ?? -1 : -1;
+        if (firstNewIdx >= 0) {
+          selectedIndex = -1;
+          updateSelection(firstNewIdx, { scroll: true });
+        }
+      } else if (prevSelectedEl) {
+        const found = selectableByEl.get(prevSelectedEl);
+        if (found) selectedIndex = found.index;
       } else if (selectedIndex >= totalSelectableRows() && totalSelectableRows() > 0) {
         selectedIndex = -1;
         updateSelection(totalSelectableRows() - 1, { scroll: true });
@@ -6051,12 +6349,16 @@ function createSearchWindow({
   }
   function renderEmptyMessage(message) {
     listEl.replaceChildren();
+    likelyResults = [];
+    likelyRowElements = [];
     rowElements = [];
     groupResults = [];
     groupRowElements = [];
-    groupsSectionEl = null;
+    firstGroupEl = null;
     moreRowEl = null;
     emptyMessageEl = null;
+    selectableItems = [];
+    selectableByEl = /* @__PURE__ */ new Map();
     selectedIndex = -1;
     preview?.clear();
     if (message) {
@@ -6084,13 +6386,23 @@ function createSearchWindow({
       groupCount
     };
   }
-  function createGroupsSection(response, groups) {
-    const section = doc.createElement("div");
-    section.className = "strata-groups-section";
+  function createLikelyHeading(oddWord, fallbackTerm) {
+    const heading = doc.createElement("div");
+    heading.className = "strata-group-heading strata-likely-heading";
+    heading.append(doc.createTextNode('Likely without "'));
+    const dropped = doc.createElement("span");
+    const idx = oddWord && typeof oddWord.index === "number" && oddWord.index >= 0 ? oddWord.index : -1;
+    dropped.className = idx >= 0 ? `strata-mark strata-t${idx % 8} strata-dropped` : "strata-dropped";
+    dropped.textContent = oddWord?.term || fallbackTerm || "";
+    heading.append(dropped, doc.createTextNode('":'));
+    return heading;
+  }
+  function appendGroupsToFragment(fragment, response, groups) {
     const intro = doc.createElement("div");
     intro.className = "strata-groups-heading";
     intro.textContent = (response.missingTerms || []).length === 1 ? `${missingReason(response)} Without it:` : "One word may be off. Each without one word:";
-    section.append(intro);
+    firstGroupEl = intro;
+    fragment.append(intro);
     for (const group of groups) {
       const heading = doc.createElement("div");
       heading.className = "strata-group-heading";
@@ -6099,20 +6411,14 @@ function createSearchWindow({
       dropped.className = typeof group.termIndex === "number" && group.termIndex >= 0 ? `strata-mark strata-t${group.termIndex % 8} strata-dropped` : "strata-dropped";
       dropped.textContent = group.without;
       heading.append(dropped, doc.createTextNode('":'));
-      section.append(heading);
+      fragment.append(heading);
       for (const item of group.results || []) {
-        const gIdx = groupResults.length;
         groupResults.push(item);
-        const rowEl = createRowElement(
-          item,
-          () => results.length + meaningSlotCount() + (hasMore ? 1 : 0) + gIdx,
-          { fromGroup: true, getRank: () => results.length + gIdx + 1 }
-        );
+        const rowEl = createRowElement(item, { fromGroup: true });
         groupRowElements.push(rowEl);
-        section.append(rowEl);
+        fragment.append(rowEl);
       }
     }
-    return section;
   }
   function missingReason(response) {
     const first = (response.missing || [])[0];
@@ -6135,45 +6441,45 @@ function createSearchWindow({
       renderStatus();
     }
     if (!Array.isArray(items) || items.length === 0) return;
-    const topCount = meaningTopCount();
-    const prevSelected = selectableAt(selectedIndex);
-    const prevSelectedEl = prevSelected?.el || null;
-    const isBelowInsertion = selectedIndex >= topCount;
-    const beforeTop = isBelowInsertion && typeof prevSelectedEl?.getBoundingClientRect === "function" ? prevSelectedEl.getBoundingClientRect().top : null;
+    const prevIndex = selectedIndex;
+    const prevSelectedEl = selectableAt(selectedIndex)?.el || null;
+    const beforeTop = typeof prevSelectedEl?.getBoundingClientRect === "function" ? prevSelectedEl.getBoundingClientRect().top : null;
     const section = createMeaningSection(items);
     meaningSectionEl = section;
-    if (results.length === 0) {
+    const nearRowEls = [...likelyRowElements, ...rowElements, ...groupRowElements];
+    if (nearRowEls.length === 0) {
       if (emptyMessageEl) {
         emptyMessageEl.remove();
         emptyMessageEl = null;
       }
-      if (groupsSectionEl) {
-        insertBeforeNode(listEl, section, groupsSectionEl);
-      } else {
-        listEl.append(section);
-      }
-    } else if (meaningFirst) {
+      listEl.append(section);
+    } else if (isWeakSearch && !nearFirst) {
       const firstChild = listEl.firstChild ?? listEl.children?.[0] ?? null;
       if (firstChild) {
         insertBeforeNode(listEl, section, firstChild);
       } else {
         listEl.append(section);
       }
+    } else if (isWeakSearch && nearFirst) {
+      const anchor = nearRowEls[Math.min(nearRowEls.length, NEAR_FIRST_TOP_LIMIT) - 1];
+      insertAfter(listEl, section, anchor);
     } else {
-      const anchor = rowElements[topCount - 1];
+      const anchor = rowElements[Math.min(rowElements.length, TOP_STRATA_LIMIT) - 1];
       insertAfter(listEl, section, anchor);
     }
-    if (selectedIndex >= 0) {
-      if (isBelowInsertion) {
-        selectedIndex += meaningSlotCount();
-        if (beforeTop !== null && typeof prevSelectedEl?.getBoundingClientRect === "function") {
+    rebuildSelectableItems();
+    if (prevSelectedEl) {
+      const found = selectableByEl.get(prevSelectedEl);
+      if (found) {
+        selectedIndex = found.index;
+        if (found.index > prevIndex && beforeTop !== null && typeof prevSelectedEl.getBoundingClientRect === "function") {
           const afterTop = prevSelectedEl.getBoundingClientRect().top;
           if (Number.isFinite(afterTop) && afterTop !== beforeTop) {
             listEl.scrollTop = (Number(listEl.scrollTop) || 0) + (afterTop - beforeTop);
           }
         }
       }
-    } else if (meaningResults.length > 0) {
+    } else if (selectedIndex < 0 && meaningResults.length > 0) {
       updateSelection(0, { scroll: false });
     }
   }
@@ -6182,7 +6488,14 @@ function createSearchWindow({
     if (getSettings().searchByMeaning === false) return;
     if (typeof response?.searchMeaning !== "function") return;
     try {
-      const skipUids = meaningFirst ? [] : results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
+      let skipUids;
+      if (!isWeakSearch) {
+        skipUids = results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
+      } else if (nearFirst) {
+        skipUids = [...likelyResults, ...results, ...groupResults].slice(0, NEAR_FIRST_TOP_LIMIT).map((item) => item.uid);
+      } else {
+        skipUids = [];
+      }
       const out = await response.searchMeaning({
         k: MEANING_K2,
         skipUids,
@@ -6228,12 +6541,16 @@ function createSearchWindow({
     mode = "results";
     cancelRefresh();
     clearMeaningState();
-    meaningFirst = isWeakForMeaning(response);
+    isWeakSearch = isWeakForMeaning(response);
+    nearFirst = Boolean(isWeakSearch && response.nearFirst);
+    const responseLikely = Array.isArray(response.likely) ? response.likely : [];
+    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
+    likelyResults = [];
+    likelyRowElements = [];
     results = [...response.results];
     groupResults = [];
     groupRowElements = [];
-    groupsSectionEl = null;
-    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
+    firstGroupEl = null;
     activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
@@ -6257,13 +6574,14 @@ function createSearchWindow({
       renderEmptyMessage("");
       return;
     }
-    if (response.total === 0 && responseGroups.length === 0) {
+    if (response.total === 0 && responseGroups.length === 0 && responseLikely.length === 0) {
       logger.noteSearch({
         query: response.query,
         total: 0,
         exactTotal: 0,
         formTotal: 0,
         weak: Boolean(response.weak),
+        nearFirst: false,
         corrected: Boolean(applied)
       });
       setQueryStatus({ ...queryStatusFor(response, 0), autoApplied: applied });
@@ -6272,21 +6590,23 @@ function createSearchWindow({
       return;
     }
     const isClosest = Boolean(response.closest);
+    const isCloseOnly = isClosest || response.total === 0 && responseLikely.length > 0;
     logger.noteSearch({
       query: response.query,
-      total: isClosest ? 0 : response.total,
-      exactTotal: isClosest ? 0 : response.exactTotal,
-      formTotal: isClosest ? 0 : response.formTotal || 0,
+      total: isCloseOnly ? 0 : response.total,
+      exactTotal: isCloseOnly ? 0 : response.exactTotal,
+      formTotal: isCloseOnly ? 0 : response.formTotal || 0,
       weak: Boolean(response.weak),
+      nearFirst,
       corrected: Boolean(applied)
     });
     setQueryStatus({
-      ...queryStatusFor(response, response.total, {
-        closest: isClosest,
-        groupCount: isClosest ? 0 : responseGroups.length
+      ...queryStatusFor(response, isCloseOnly ? response.total + responseLikely.length : response.total, {
+        closest: isCloseOnly,
+        groupCount: isCloseOnly ? 0 : responseGroups.length
       }),
-      formTotal: response.formTotal || 0,
-      linkTotal: response.linkTotal || 0,
+      formTotal: isCloseOnly ? 0 : response.formTotal || 0,
+      linkTotal: isCloseOnly ? 0 : response.linkTotal || 0,
       autoApplied: applied
     });
     listEl.replaceChildren();
@@ -6297,6 +6617,15 @@ function createSearchWindow({
     linksHeadingShown = false;
     selectedIndex = -1;
     const fragment = doc.createDocumentFragment();
+    if (responseLikely.length > 0) {
+      fragment.append(createLikelyHeading(response.oddWord, responseLikely[0]?.without));
+      for (let i = 0; i < responseLikely.length; i += 1) {
+        likelyResults.push(responseLikely[i]);
+        const rowEl = createRowElement(responseLikely[i], { fromLikely: true });
+        likelyRowElements.push(rowEl);
+        fragment.append(rowEl);
+      }
+    }
     if (isClosest) {
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
@@ -6312,16 +6641,18 @@ function createSearchWindow({
         linksHeadingShown = true;
         fragment.append(createLinksHeading());
       }
-      const rowEl = createRowElement(results[i], () => strataSelectableIndex(i), { getRank: () => i + 1 });
+      const rowEl = createRowElement(results[i]);
       rowElements.push(rowEl);
       fragment.append(rowEl);
     }
     listEl.append(fragment);
     renderMoreRow();
     if (!isClosest && responseGroups.length > 0) {
-      groupsSectionEl = createGroupsSection(response, responseGroups);
-      listEl.append(groupsSectionEl);
+      const groupFrag = doc.createDocumentFragment();
+      appendGroupsToFragment(groupFrag, response, responseGroups);
+      listEl.append(groupFrag);
     }
+    rebuildSelectableItems();
     updateSelection(0, { scroll: false });
     scheduleMeaning(response, runId);
   }
@@ -6479,8 +6810,11 @@ function createSearchWindow({
   function showSaved(keepIndex = 0) {
     cancelRefresh();
     clearMeaningState();
-    meaningFirst = false;
+    isWeakSearch = false;
+    nearFirst = false;
     mode = "saved";
+    likelyResults = [];
+    likelyRowElements = [];
     results = [];
     hasMore = false;
     loadMoreFn = null;
@@ -6508,6 +6842,7 @@ function createSearchWindow({
       fragment.append(el);
     });
     listEl.append(fragment);
+    rebuildSelectableItems();
     updateSelection(Math.min(keepIndex, savedRows.length - 1), { scroll: false });
     scheduleRefresh();
   }
@@ -6696,6 +7031,7 @@ function createSearchWindow({
       void openResult(selected, event.shiftKey, {
         rank: chosen.rank,
         fromGroup: chosen.fromGroup,
+        fromLikely: chosen.fromLikely,
         fromMeaning: chosen.fromMeaning
       });
     }

@@ -1,4 +1,5 @@
 import { isPatternTerm } from "./query.js";
+import { isWeakForMeaning, LEAD_LIMIT } from "./search.js";
 import { LEVEL_MAX, LEVEL_MIN } from "./settings.js";
 
 export const EXTENSION_TOOLS_KEY = "roam-strata";
@@ -17,7 +18,7 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Zero total returns closest (3+ words); weak 3+ word matches (<50 pts) return groups. 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. by_meaning: true adds Roam semantic hits in meaning. levels 2-8; limit 1-25 (10).';
+  'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Weak searches (0 or <50 pts) return odd_word, likely (<=3), then closest (0 total) or groups (3+ words). 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. by_meaning: true adds Roam semantic hits in meaning. levels 2-8; limit 1-25 (10).';
 
 const ALLOWED_PARAMS = new Set(["query", "levels", "limit", "autocorrect", "by_meaning"]);
 
@@ -232,6 +233,14 @@ function createSearchTool(runtime) {
         if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
         if (response.missingScopes?.length > 0) {
           payload.missing_scopes = [...response.missingScopes];
+        }
+        const isWeak = total === 0 || Boolean(response.weak) || isWeakForMeaning(response);
+        if (isWeak) {
+          payload.odd_word = response.oddWord?.term ?? null;
+          payload.likely = (response.likely || []).slice(0, LEAD_LIMIT).map((item) => ({
+            ...formatResult(item),
+            ...(item.without ? { without: item.without } : {}),
+          }));
         }
         if (total === 0) {
           payload.closest = isClosest

@@ -20,6 +20,7 @@ export const SCENARIO_NAMES = Object.freeze([
   "title",
   "link",
   "gist-date",
+  "related",
 ]);
 
 const LINK_SCENARIO_MAX_FAN_IN = 200;
@@ -1049,6 +1050,90 @@ export function generateScenarioQueries(
     return out;
   }
 
+  if (scenario === "related") {
+    // related: one of the three words replaced by a word from a block on another page
+    // that contains one of the true words and that does not occur in the target's branch.
+    const maxDfRatio = Math.max(0.01, 3 / Math.max(1, snapshot.nodes.length));
+    const graph = buildSnapshotGraph(snapshot, { maxDfRatio });
+    const base = generateQueries(snapshot, {
+      count: count * 4,
+      seed,
+      maxLevels,
+      maxDfRatio,
+      kValues: [3],
+    });
+    const pageIdByNode = new Map();
+    const blocksByWord = new Map();
+    for (const node of graph.nodeById.values()) {
+      const page = pageOfNode(node.id, graph);
+      pageIdByNode.set(node.id, page ? page.id : null);
+      if (node.isPage || graph.codeBlocks.has(node.id)) continue;
+      const ws = graph.wordsById.get(node.id) || [];
+      for (let i = 0; i < ws.length; i += 1) {
+        let list = blocksByWord.get(ws[i]);
+        if (!list) {
+          list = [];
+          blocksByWord.set(ws[i], list);
+        }
+        list.push(node.id);
+      }
+    }
+
+    const out = [];
+    const seenKeys = new Set();
+    for (const item of base) {
+      if (out.length >= count) break;
+      const targetPageId = pageIdByNode.get(item.targetId);
+      const branchWords = wordsInSubtree(item.targetId, graph, Number.POSITIVE_INFINITY);
+      const existing = new Set(item.words);
+      const candidates = [];
+      for (let anchorIdx = 0; anchorIdx < item.words.length; anchorIdx += 1) {
+        const anchorWord = item.words[anchorIdx];
+        const donors = blocksByWord.get(anchorWord) || [];
+        for (let d = 0; d < donors.length; d += 1) {
+          const donorId = donors[d];
+          if (donorId === item.targetId) continue;
+          if (targetPageId !== null && pageIdByNode.get(donorId) === targetPageId) continue;
+          const eligible = (graph.eligibleWordsById.get(donorId) || []).filter(
+            (w) => !branchWords.has(w) && !existing.has(w),
+          );
+          const usable = eligible.length > 0
+            ? eligible
+            : (graph.wordsById.get(donorId) || []).filter((w) => !branchWords.has(w) && !existing.has(w));
+          if (usable.length > 0) {
+            candidates.push({ anchorIdx, anchorWord, usable });
+          }
+        }
+      }
+      if (candidates.length === 0) continue;
+
+      const pick = candidates[Math.floor(rng() * candidates.length)];
+      const relatedWord = pick.usable[Math.floor(rng() * pick.usable.length)];
+      const otherIndexes = item.words.map((_, i) => i).filter((i) => i !== pick.anchorIdx);
+      const replaceIdx = otherIndexes[Math.floor(rng() * otherIndexes.length)];
+      const replacedWord = item.words[replaceIdx];
+      const nextWords = [...item.words];
+      nextWords[replaceIdx] = relatedWord;
+
+      const dedupeKey = `${item.targetId}|${[...nextWords].sort().join("\0")}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      out.push({
+        ...item,
+        scenario,
+        words: nextWords,
+        query: nextWords.join(" "),
+        replacedWord,
+        intrusionWord: relatedWord,
+        relatedWord,
+        anchorWord: pick.anchorWord,
+        acceptUids: [item.targetUid],
+      });
+    }
+    return out;
+  }
+
   if (scenario === "title") {
     // title: 2 words plus one word of 4+ letters from the target's page title; the page or the target counts.
     const graph = buildSnapshotGraph(snapshot, { maxDfRatio: 0.01 });
@@ -1349,16 +1434,29 @@ export async function supportsOrderOption() {
   return baseFirst === "b2" && qualFirst === "b1";
 }
 
-async function findTargetRank(searchResponse, targetUidOrList, { includeGroups = false, includeClosest = true } = {}) {
+async function findTargetRank(
+  searchResponse,
+  targetUidOrList,
+  { includeGroups = false, includeClosest = true, includeLikely = false } = {},
+) {
   if (!searchResponse || searchResponse.cancelled) {
-    return null;
-  }
-  if (!includeClosest && searchResponse.closest) {
     return null;
   }
 
   const accepted = Array.isArray(targetUidOrList) ? new Set(targetUidOrList) : new Set([targetUidOrList]);
   let offset = 0;
+
+  if (includeLikely && Array.isArray(searchResponse.likely)) {
+    for (let i = 0; i < searchResponse.likely.length; i += 1) {
+      if (accepted.has(searchResponse.likely[i].uid)) return offset + i + 1;
+    }
+    offset += searchResponse.likely.length;
+  }
+
+  if (!includeClosest && searchResponse.closest) {
+    return null;
+  }
+
   let batch = searchResponse.results || [];
   let hasMore = Boolean(searchResponse.hasMore);
 
@@ -1485,8 +1583,10 @@ export async function evaluateScenarios(
         tzOffsetMinutes,
       });
     }
-    const includeGroups = name === "intrusion" || name === "title" || name === "paraphrase";
+    const includeNearSide = name === "intrusion" || name === "related" || name === "title" || name === "paraphrase";
+    const tracksOddWord = name === "intrusion" || name === "related";
     const outcomes = [];
+    let oddIdentified = 0;
     for (let i = 0; i < querySet.length; i += 1) {
       const item = querySet[i];
       const start = performance.now();
@@ -1496,7 +1596,13 @@ export async function evaluateScenarios(
         autocorrect: true,
       });
       const latencyMs = performance.now() - start;
-      const rank = await findTargetRank(response, item.acceptUids || item.targetUid, { includeGroups });
+      const rank = await findTargetRank(response, item.acceptUids || item.targetUid, {
+        includeGroups: includeNearSide,
+        includeLikely: includeNearSide,
+      });
+      if (tracksOddWord && response?.oddWord?.term === item.intrusionWord) {
+        oddIdentified += 1;
+      }
       outcomes.push({
         k: item.k,
         targetId: item.targetId,
@@ -1508,6 +1614,15 @@ export async function evaluateScenarios(
     scenarioResults.push({
       name,
       metrics: computeMetrics(outcomes),
+      ...(tracksOddWord
+        ? {
+          oddWordIdentified: {
+            identified: oddIdentified,
+            total: querySet.length,
+            rate: querySet.length > 0 ? oddIdentified / querySet.length : 0,
+          },
+        }
+        : {}),
     });
   }
 
@@ -1554,6 +1669,16 @@ export function formatScenarioTable(report) {
   for (let i = 0; i < rows.length; i += 1) {
     lines.push(formatRow(rows[i]));
   }
+
+  const oddEntries = report.scenarios.filter((s) => s.oddWordIdentified);
+  if (oddEntries.length > 0) {
+    const parts = oddEntries.map(
+      ({ name, oddWordIdentified: o }) => `${name} ${formatPct(o.rate)} (${o.identified}/${o.total})`,
+    );
+    lines.push("");
+    lines.push(`odd word identified: ${parts.join(" · ")}`);
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -1805,7 +1930,7 @@ export function parseArgs(argv) {
 function printUsage() {
   process.stderr.write(
     [
-      "Usage: node scripts/eval/run.mjs --snapshot <file> [--scenarios precise,gist,form,typo,intrusion,title,link,gist-date] [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]",
+      "Usage: node scripts/eval/run.mjs --snapshot <file> [--scenarios precise,gist,form,typo,intrusion,related,title,link,gist-date] [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]",
       "",
       "Runs known-item ranking evaluation or recall scenarios against an exported Roam graph snapshot.",
       "Always pass --delete when evaluating encrypted graphs (such as Svy).",

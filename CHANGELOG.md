@@ -4,6 +4,21 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-01
+
+### Added
+
+- Likely odd word detector (`src/engine.js`, `src/search.js`): on weak searches (no exact/forms/link results, or best `< 50` points) with 3 or more included terms that all have at least one hit, reuses `rank`'s exact-pass buckets to score mean pairwise association `ln((|bucket_i ∩ bucket_j| + 0.5) / (|bucket_i| · |bucket_j| / N + 0.5))` (with scoped `N` when scopes are present) and names the term with the uniquely lowest score as `oddWord: { index, term }` (or `null` on ties or missing terms). Promotes up to 3 top results of the drop-one run without the odd word as a lead group (`likely: true`, `without`, heading `Likely without "<word>":` with the word struck through) and removes those rows from the near-miss rows and groups that follow. Strong searches skip this computation.
+- Surprise gate for weak-search layout (`NEAR_FIRST_SURPRISE = 10`): computes `surprise(row) = -Σ ln(1 - (1 - p_i)^n)` over the terms each row has (using the existing `count(node, Levels)` memo and v0.3 §5.2 guards) across the first 3 near-side rows (`searchSurprise`, `nearFirst = searchSurprise >= 10`).
+- `strata_search` AI tool returns `odd_word` (string or `null`) and `likely` (up to 3 lead rows) before `closest` / `groups` on weak searches.
+- Private search log gains `openedFromLikely` and `nearFirst` booleans (and `shareOpenedFromLikely` / `shareNearFirst` in summary output; still no text).
+- Eval harness (`scripts/eval/run.mjs`) adds the `related` scenario (a word replaced by a word from a block on another page containing one of the true words and absent from the target's branch), counts the lead group first for `intrusion`/`related`/`title`, and reports `odd word identified` under the scenario table.
+
+### Changed
+
+- Weak-search `By meaning:` layout: shows 5 meaning rows initially (with **Show more by meaning**) instead of 10, placed after near-side rows 1–5 when `nearFirst` (skipping top-5 near-side hits; split blocks do not repeat their heading) or at the top otherwise. By meaning off/unavailable/empty shows the near side alone with the lead group first. Arrival still preserves selection and scroll without reordering the near side. Non-weak search layout is unchanged (10 Strata rows, then 10 meaning rows, then the rest).
+- `scripts/eval/live.mjs` layout mode mirrors the §2 weak-search layout (lead group first on the near side, 5+5+rest when `nearFirst`, 5+near otherwise, 10+10+rest on strong searches).
+
 ## [0.6.0] - 2026-12-01
 
 ### Added

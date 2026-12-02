@@ -7,9 +7,11 @@ import {
   createSearchSession,
   DEFAULT_WORD_COUNTS_TTL_MS,
   isWeakForMeaning,
+  LEAD_LIMIT,
   LINK_FAN_IN,
   matchQuality,
   mergeNearMissRuns,
+  NEAR_FIRST_SURPRISE,
   WEAK_POINTS,
 } from "../src/search.js";
 
@@ -958,7 +960,7 @@ test("v0.4 weak groups: best exact result < 50 points triggers groups, skips exa
     { id: 6, uid: "b6", text: "branch c", parentId: 1 },
     { id: 7, uid: "b7", text: "gamma hit", parentId: 6 },
     // Strong 2-term matches on other pages
-    // Without alpha: 6 rows at 2000 pts (capped at 5)
+    // Without alpha: 9 rows at 2000 pts (top 3 promoted to likely, remaining capped at 5 in group)
     { id: 10, uid: "pg2", text: "Pair BG", isPage: true },
     { id: 11, uid: "bg0", text: "beta gamma 0", parentId: 10 },
     { id: 12, uid: "bg1", text: "beta gamma 1", parentId: 10 },
@@ -966,6 +968,9 @@ test("v0.4 weak groups: best exact result < 50 points triggers groups, skips exa
     { id: 14, uid: "bg3", text: "beta gamma 3", parentId: 10 },
     { id: 15, uid: "bg4", text: "beta gamma 4", parentId: 10 },
     { id: 16, uid: "bg5", text: "beta gamma 5", parentId: 10 },
+    { id: 17, uid: "bg6", text: "beta gamma 6", parentId: 10 },
+    { id: 18, uid: "bg7", text: "beta gamma 7", parentId: 10 },
+    { id: 19, uid: "bg8", text: "beta gamma 8", parentId: 10 },
     // Without beta: 1100 pts
     { id: 20, uid: "pg3", text: "Pair AG", isPage: true },
     { id: 21, uid: "ag0", text: "alpha root", parentId: 20 },
@@ -1111,6 +1116,9 @@ test("v0.4 weak groups: loadMore pages weak exact results only; groups are built
     { id: 1, uid: "pg1", text: "Root", isPage: true },
     { id: 2, uid: "pg2", text: "Pair", isPage: true },
     { id: 3, uid: "b3", text: "alpha beta", parentId: 2 },
+    { id: 4, uid: "b4", text: "alpha beta 2", parentId: 2 },
+    { id: 5, uid: "b5", text: "alpha beta 3", parentId: 2 },
+    { id: 6, uid: "b6", text: "alpha beta 4", parentId: 2 },
   ];
   // 4 weak exact results (each at marks [2, 2, 2] -> 30 pts < 50)
   for (let i = 0; i < 4; i += 1) {
@@ -1131,6 +1139,7 @@ test("v0.4 weak groups: loadMore pages weak exact results only; groups are built
   assert.equal(page1.total, 4);
   assert.equal(page1.results.length, 2);
   assert.equal(page1.hasMore, true);
+  assert.equal(page1.likely.length, 3);
   assert.equal(page1.groups.length, 1);
   assert.equal(page1.groups[0].without, "gamma");
   assert.deepEqual(page1.groups[0].results.map((r) => r.uid), ["b3"]);
@@ -2714,11 +2723,14 @@ test("v0.5 time filters: local timezone pinning, newest evidence time, daily not
   assert.deepEqual(uids(closeNov), ["b-grp-nov", "b-weak-root"]);
   assert.equal(uids(closeNov).includes("b-grp-oct"), false);
 
-  // 4. Time filter applies to weak-match groups too.
+  // 4. Time filter applies to weak-match lead group and groups too.
   const weakNov = await session.search("quartz basalt obsidian during:2026-11", { autocorrect: false });
   assert.equal(weakNov.weak, true);
   assert.deepEqual(uids(weakNov), ["b-weak-root"]);
-  const groupUids = weakNov.groups.flatMap((g) => g.results.map((r) => r.uid));
+  const groupUids = [
+    ...weakNov.likely.map((r) => r.uid),
+    ...weakNov.groups.flatMap((g) => g.results.map((r) => r.uid)),
+  ];
   assert.equal(groupUids.includes("b-grp-nov"), true, "Nov group candidate passes during:2026-11");
   assert.equal(groupUids.includes("b-grp-oct"), false, "Oct group candidate is filtered out of weak groups");
 
@@ -3011,4 +3023,191 @@ test("v0.6 §1.1: isWeakForMeaning and bestPoints evaluate exact, word-forms, pa
   assert.equal(withLink.results[0].points < WEAK_POINTS, true, "first exact row is weak");
   assert.equal(withLink.bestPoints >= WEAK_POINTS, true, "page-link part lifts bestPoints >= 50");
   assert.equal(isWeakForMeaning(withLink), false);
+});
+
+test("v0.6.1 §1: weak search identifies likely odd word, promotes top 3 lead rows with likely:true/without, and removes them from near-miss rows and groups", async () => {
+  assert.equal(LEAD_LIMIT, 3);
+  assert.equal(NEAR_FIRST_SURPRISE, 10);
+
+  // Zero-result weak search: alpha+beta meet 5 times on separate blocks; sauna is on a totally separate page.
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Cardio", isPage: true },
+    { id: 2, uid: "ab1", text: "alpha beta one", parentId: 1, time: 10 },
+    { id: 3, uid: "ab2", text: "alpha beta two", parentId: 1, time: 20 },
+    { id: 4, uid: "ab3", text: "alpha beta three", parentId: 1, time: 30 },
+    { id: 5, uid: "ab4", text: "alpha beta four", parentId: 1, time: 40 },
+    { id: 6, uid: "ab5", text: "alpha beta five", parentId: 1, time: 50 },
+    { id: 10, uid: "pg2", text: "Wellness", isPage: true },
+    { id: 11, uid: "s1", text: "sauna session", parentId: 10, time: 5 },
+    { id: 12, uid: "pg3", text: "Misc", isPage: true },
+    { id: 13, uid: "as1", text: "alpha sauna note", parentId: 12, time: 1 },
+  ];
+  // Pad with filler nodes so N is large enough for strong positive association between alpha and beta
+  for (let i = 100; i < 260; i += 1) {
+    nodes.push({ id: i, uid: `f${i}`, text: `filler node ${i}`, parentId: 12 });
+  }
+  const outline = createFakeOutline(nodes);
+  const session = newSession(outline);
+
+  const zeroWeak = await session.search("alpha beta sauna");
+  assert.deepEqual(zeroWeak.oddWord, { index: 2, term: "sauna" });
+  assert.equal(zeroWeak.likely.length, 3);
+  assert.deepEqual(zeroWeak.likely.map((r) => r.uid), ["ab5", "ab4", "ab3"]);
+  for (const row of zeroWeak.likely) {
+    assert.equal(row.likely, true);
+    assert.equal(row.without, "sauna");
+    assert.deepEqual(row.terms, ["alpha", "beta", "sauna"]);
+  }
+  // Lead rows must be removed from the remaining closest near-miss rows
+  assert.equal(zeroWeak.closest, true);
+  const remainingUids = zeroWeak.results.map((r) => r.uid);
+  for (const leadUid of ["ab5", "ab4", "ab3"]) {
+    assert.equal(remainingUids.includes(leadUid), false, `lead row ${leadUid} removed from closest`);
+  }
+  assert.equal(remainingUids.includes("ab2"), true);
+  assert.equal(remainingUids.includes("ab1"), true);
+  assert.equal(remainingUids.includes("as1"), true);
+
+  // Weak-with-results (< 50 pts): lead rows are removed from the per-word groups that follow
+  outline.addNode({ id: 30, uid: "pgWeak", text: "Weak All Three", isPage: true });
+  outline.addNode({ id: 31, uid: "wa1", text: "mid a", parentId: 30 });
+  outline.addNode({ id: 32, uid: "wa2", text: "alpha deep", parentId: 31 });
+  outline.addNode({ id: 33, uid: "wb1", text: "mid b", parentId: 30 });
+  outline.addNode({ id: 34, uid: "wb2", text: "beta deep", parentId: 33 });
+  outline.addNode({ id: 35, uid: "wc1", text: "mid c", parentId: 30 });
+  outline.addNode({ id: 36, uid: "wc2", text: "sauna deep", parentId: 35 });
+  session.clearAllCaches();
+
+  const weakWithRes = await session.search("alpha beta sauna");
+  assert.equal(weakWithRes.weak, true);
+  assert.equal(weakWithRes.closest, false);
+  assert.deepEqual(weakWithRes.results.map((r) => r.uid), ["pgWeak"]);
+  assert.deepEqual(weakWithRes.oddWord, { index: 2, term: "sauna" });
+  assert.deepEqual(weakWithRes.likely.map((r) => r.uid), ["ab5", "ab4", "ab3"]);
+  assert.equal(weakWithRes.likely.every((r) => r.likely === true && r.without === "sauna"), true);
+  const saunaGroup = weakWithRes.groups.find((g) => g.without === "sauna");
+  assert.ok(saunaGroup, "remaining 2 rows still form the without-sauna group");
+  assert.deepEqual(saunaGroup.results.map((r) => r.uid), ["ab2", "ab1"]);
+  for (const g of weakWithRes.groups) {
+    for (const leadUid of ["ab5", "ab4", "ab3"]) {
+      assert.equal(g.results.some((r) => r.uid === leadUid), false, `lead row ${leadUid} deduped from groups`);
+    }
+  }
+
+  // Strong search (>= 50 pts): pays nothing, oddWord is null, likely is [], searchSurprise is 0, nearFirst is false
+  outline.addNode({ id: 40, uid: "pgStrong", text: "Strong Page", isPage: true });
+  outline.addNode({ id: 41, uid: "bStrong", text: "alpha beta sauna together", parentId: 40 });
+  session.clearAllCaches();
+  const strong = await session.search("alpha beta sauna");
+  assert.equal(strong.bestPoints >= WEAK_POINTS, true);
+  assert.equal(strong.oddWord, null);
+  assert.deepEqual(strong.likely, []);
+  assert.equal(strong.searchSurprise, 0);
+  assert.equal(strong.nearFirst, false);
+});
+
+test("v0.6.1 §1: no odd word on ties, when a term has zero hits, or on <3 terms; scopes change N", async () => {
+  // Symmetric disjoint pages -> exact tie -> oddWord is null, likely is []
+  const tieOutline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "P1", isPage: true },
+    { id: 2, uid: "b2", text: "alpha one", parentId: 1 },
+    { id: 3, uid: "pg2", text: "P2", isPage: true },
+    { id: 4, uid: "b4", text: "beta one", parentId: 3 },
+    { id: 5, uid: "pg3", text: "P3", isPage: true },
+    { id: 6, uid: "b6", text: "gamma one", parentId: 5 },
+  ]);
+  const tieSession = newSession(tieOutline);
+  const tieRes = await tieSession.search("alpha beta gamma");
+  assert.equal(tieRes.oddWord, null);
+  assert.deepEqual(tieRes.likely, []);
+
+  // Term with zero hits -> existing missing-word rule names it, oddWord is null
+  const missOutline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "P1", isPage: true },
+    { id: 2, uid: "b2", text: "alpha beta pair", parentId: 1 },
+  ]);
+  const missSession = newSession(missOutline);
+  const missRes = await missSession.search("alpha beta nonexistentword", { autocorrect: false });
+  assert.equal(missRes.oddWord, null);
+  assert.deepEqual(missRes.likely, []);
+  assert.equal(missRes.closest, true);
+  assert.deepEqual(missRes.results.map((r) => r.uid), ["b2"]);
+
+  // Scope changes N: inside small scope [[Scoped]], alpha (size 10) and beta (size 10) share 3 nodes
+  // while gamma (size 3) shares 1 with each. Unscoped (large N) calls gamma odd; scoped (N=19) flips assoc!
+  const weakScopeNodes = [
+    { id: 1, uid: "pgS", text: "Scoped", isPage: true },
+    { id: 2, uid: "br1", text: "branch 1", parentId: 1 },
+    { id: 3, uid: "ab1", text: "alpha beta", parentId: 2 },
+    { id: 4, uid: "br2", text: "branch 2", parentId: 1 },
+    { id: 5, uid: "a1", text: "alpha 1", parentId: 4 },
+    { id: 6, uid: "a2", text: "alpha 2", parentId: 4 },
+    { id: 7, uid: "a3", text: "alpha 3", parentId: 4 },
+    { id: 8, uid: "a4", text: "alpha 4", parentId: 4 },
+    { id: 16, uid: "a5", text: "alpha 5", parentId: 4 },
+    { id: 17, uid: "a6", text: "alpha 6", parentId: 4 },
+    { id: 9, uid: "br3", text: "branch 3", parentId: 1 },
+    { id: 10, uid: "b1", text: "beta 1", parentId: 9 },
+    { id: 11, uid: "b2", text: "beta 2", parentId: 9 },
+    { id: 12, uid: "b3", text: "beta 3", parentId: 9 },
+    { id: 13, uid: "b4", text: "beta 4", parentId: 9 },
+    { id: 18, uid: "b5", text: "beta 5", parentId: 9 },
+    { id: 19, uid: "b6", text: "beta 6", parentId: 9 },
+    { id: 14, uid: "br4", text: "branch 4", parentId: 1 },
+    { id: 15, uid: "g1", text: "gamma 1", parentId: 14 },
+    { id: 20, uid: "pgOther", text: "Outside", isPage: true },
+  ];
+  for (let i = 100; i < 400; i += 1) {
+    weakScopeNodes.push({ id: i, uid: `pad${i}`, text: `padding ${i}`, parentId: 20 });
+  }
+  const scopeOutline = createFakeOutline(weakScopeNodes);
+  const scopeSession = newSession(scopeOutline);
+  const unscoped = await scopeSession.search("alpha beta gamma");
+  const scoped = await scopeSession.search("alpha beta gamma in:[[Scoped]]");
+  assert.equal(unscoped.weak, true);
+  assert.equal(scoped.weak, true);
+  assert.deepEqual(unscoped.oddWord, { index: 2, term: "gamma" });
+  assert.equal(scoped.oddWord, null, "scoped N=19 changes pairwise association");
+});
+
+test("v0.6.1 §2: searchSurprise and nearFirst gate at 10, and searchMeaning skips top 5 near-side uids when nearFirst", async () => {
+  // Large graph so rare 2-word leaf block has surprise >= 10, while huge hub page has surprise < 10
+  const nodes = [
+    { id: 1, uid: "pgRare", text: "Rare Page", isPage: true },
+    { id: 2, uid: "bRare", text: "quartz basalt together", parentId: 1 },
+    { id: 3, uid: "pgOther", text: "Other Page", isPage: true },
+    { id: 4, uid: "bSauna", text: "sauna solo", parentId: 3 },
+  ];
+  // 250 filler nodes -> p(quartz) = 1/254, p(basalt) = 1/254 -> n=1 -> surprise = -2*ln(1/254) ≈ 11.07 >= 10!
+  for (let i = 100; i < 350; i += 1) {
+    nodes.push({ id: i, uid: `pad${i}`, text: `filler ${i}`, parentId: 3 });
+  }
+  const baseAdapter = createFakeOutline(nodes).adapter;
+  const semHits = [
+    { type: "block", uid: "bRare", topUids: ["bRare"] },
+    { type: "block", uid: "bSauna", topUids: ["bSauna"] },
+  ];
+  const adapter = {
+    ...baseAdapter,
+    semanticSearchEnabled: () => true,
+    async semanticSearch() {
+      return { available: true, hits: semHits };
+    },
+  };
+  const session = createSearchSession({ adapter, yieldTurn: () => Promise.resolve() });
+
+  const highSurprise = await session.search("quartz basalt sauna");
+  assert.equal(highSurprise.nearFirst, true);
+  assert.ok(highSurprise.searchSurprise >= NEAR_FIRST_SURPRISE);
+  assert.deepEqual(highSurprise.likely.map((r) => r.uid), ["bRare"]);
+  // Default searchMeaning when nearFirst skips top 5 near-side uids (which includes bRare!)
+  const meaningNearFirst = await highSurprise.searchMeaning();
+  assert.deepEqual(meaningNearFirst.results.map((r) => r.uid), ["bSauna"]);
+
+  // Low-surprise weak search: 0 near-side rows -> searchSurprise = 0, nearFirst = false -> skips nothing
+  const lowSurprise = await session.search("nohit1 nohit2", { autocorrect: false });
+  assert.equal(lowSurprise.searchSurprise, 0);
+  assert.equal(lowSurprise.nearFirst, false);
+  const meaningFirst = await lowSurprise.searchMeaning();
+  assert.deepEqual(meaningFirst.results.map((r) => r.uid), ["bRare", "bSauna"]);
 });
