@@ -1,4 +1,4 @@
-/* Strata v0.4.1 | MIT | generated; edit src/ */
+/* Strata v0.5.0 | MIT | generated; edit src/ */
 
 // src/time.js
 var FULL_MONTHS = Object.freeze([
@@ -6303,7 +6303,7 @@ function createLifecycle() {
 }
 
 // src/extension.js
-var BUILD_VERSION = true ? "0.4.1" : null;
+var BUILD_VERSION = true ? "0.5.0" : null;
 var activeLifecycle = null;
 function resolveVersion(extension) {
   return BUILD_VERSION || extension?.version || "development";
