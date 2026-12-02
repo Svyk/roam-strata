@@ -26,12 +26,52 @@ import {
 import { highlightSegments, snippetWindow, truncatePath } from "./view.js";
 
 const DEBOUNCE_MS = 200;
+const MEANING_DELAY_MS = 600;
 const REFRESH_DELAY_MS = 450;
 const FLASH_STATUS_MS = 1500;
 const PAGE_JUMP = 8;
 const MAX_EVIDENCE_LINES = 3;
+const TOP_STRATA_LIMIT = 10;
+const MEANING_INITIAL_LIMIT = 10;
+const MEANING_K = 25;
 const PLACEHOLDER = "Words in a block or in the blocks under it";
 const HINT_TEXT = '"phrase"  ·  -exclude  ·  [[page]]  ·  in:[[page]]  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match  ·  ⌥P pin';
+
+function insertAfter(parent, node, refEl) {
+  if (refEl && typeof refEl.after === "function") {
+    refEl.after(node);
+    return;
+  }
+  if (refEl && typeof parent.insertBefore === "function") {
+    parent.insertBefore(node, refEl.nextSibling ?? null);
+    return;
+  }
+  if (refEl && Array.isArray(parent.children)) {
+    const idx = parent.children.indexOf(refEl);
+    if (idx !== -1) {
+      node.parent = parent;
+      parent.children.splice(idx + 1, 0, node);
+      return;
+    }
+  }
+  parent.append(node);
+}
+
+function insertBeforeNode(parent, node, refEl) {
+  if (refEl && typeof parent.insertBefore === "function") {
+    parent.insertBefore(node, refEl);
+    return;
+  }
+  if (refEl && Array.isArray(parent.children)) {
+    const idx = parent.children.indexOf(refEl);
+    if (idx !== -1) {
+      node.parent = parent;
+      parent.children.splice(idx, 0, node);
+      return;
+    }
+  }
+  parent.append(node);
+}
 
 function isTransparent(color) {
   return !color || color === "transparent" || color === "rgba(0, 0, 0, 0)";
@@ -131,6 +171,7 @@ export function createSearchWindow({
   graphName = "",
   reveal = null,
   searchLogger = null,
+  meaningDelayMs = MEANING_DELAY_MS,
 }) {
   const settings = getSettings();
   const recentStorageKey = recentKey(graphName);
@@ -218,6 +259,16 @@ export function createSearchWindow({
   let groupResults = [];
   let groupRowElements = [];
   let groupsSectionEl = null;
+  let meaningAll = [];
+  let meaningResults = [];
+  let meaningRowElements = [];
+  let meaningSectionEl = null;
+  let meaningMoreRowEl = null;
+  let meaningTimer = null;
+  let meaningToken = 0;
+  let meaningOffNoted = false;
+  let lastInputAt = 0;
+  let emptyMessageEl = null;
   let activeTerms = [];
   let hasMore = false;
   let loadMoreFn = null;
@@ -259,6 +310,26 @@ export function createSearchWindow({
     refreshToken += 1;
   }
 
+  function cancelMeaning() {
+    if (meaningTimer !== null) {
+      globalThis.clearTimeout(meaningTimer);
+      meaningTimer = null;
+    }
+    meaningToken += 1;
+  }
+
+  function clearMeaningState() {
+    cancelMeaning();
+    if (meaningSectionEl) {
+      meaningSectionEl.remove();
+      meaningSectionEl = null;
+    }
+    meaningAll = [];
+    meaningResults = [];
+    meaningRowElements = [];
+    meaningMoreRowEl = null;
+  }
+
   function renderStatus() {
     statusEl.replaceChildren();
     if (statusState.kind === "hint") {
@@ -284,6 +355,8 @@ export function createSearchWindow({
       total,
       formTotal,
       linkTotal,
+      meaningTotal,
+      meaningOff,
       closest,
       groupCount,
       suggestions,
@@ -333,6 +406,8 @@ export function createSearchWindow({
     if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
     if (!closest && linkTotal > 0) countText += ` · ${linkTotal} via page ${linkTotal === 1 ? "link" : "links"}`;
     if (!closest && groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
+    if (meaningTotal > 0) countText += ` · ${meaningTotal} by meaning`;
+    else if (meaningOff) countText += " · by meaning: off";
     statusEl.append(doc.createTextNode(countText));
 
     if (suggestions.length > 0) {
@@ -387,6 +462,8 @@ export function createSearchWindow({
     total,
     formTotal = 0,
     linkTotal = 0,
+    meaningTotal = 0,
+    meaningOff = false,
     closest = false,
     groupCount = 0,
     autoApplied: applied = null,
@@ -403,6 +480,8 @@ export function createSearchWindow({
       total,
       formTotal,
       linkTotal,
+      meaningTotal,
+      meaningOff: Boolean(meaningOff),
       closest: Boolean(closest),
       groupCount,
       autoApplied: applied,
@@ -436,8 +515,22 @@ export function createSearchWindow({
     });
   }
 
+  function hasMoreMeaning() {
+    return meaningResults.length > 0 && meaningResults.length < meaningAll.length;
+  }
+
+  function meaningSlotCount() {
+    return meaningResults.length + (hasMoreMeaning() ? 1 : 0);
+  }
+
+  function strataSelectableIndex(rIdx) {
+    return rIdx < TOP_STRATA_LIMIT ? rIdx : rIdx + meaningSlotCount();
+  }
+
   function totalSelectableRows() {
-    return mode === "saved" ? savedRows.length : results.length + (hasMore ? 1 : 0) + groupResults.length;
+    return mode === "saved"
+      ? savedRows.length
+      : results.length + meaningSlotCount() + (hasMore ? 1 : 0) + groupResults.length;
   }
 
   function selectableAt(index) {
@@ -445,13 +538,50 @@ export function createSearchWindow({
     if (mode === "saved") {
       return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
     }
-    if (index < results.length) {
-      return { kind: "result", el: rowElements[index], result: results[index], rank: index + 1, fromGroup: false };
+    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const mCount = meaningResults.length;
+    const mMore = hasMoreMeaning();
+    const mSlots = mCount + (mMore ? 1 : 0);
+
+    if (index < topCount) {
+      return {
+        kind: "result",
+        el: rowElements[index],
+        result: results[index],
+        rank: index + 1,
+        fromGroup: false,
+        fromMeaning: false,
+      };
     }
-    if (hasMore && index === results.length) {
+    if (index < topCount + mCount) {
+      const mIdx = index - topCount;
+      return {
+        kind: "result",
+        el: meaningRowElements[mIdx],
+        result: meaningResults[mIdx],
+        rank: index + 1,
+        fromGroup: false,
+        fromMeaning: true,
+      };
+    }
+    if (mMore && index === topCount + mCount) {
+      return { kind: "more-meaning", el: meaningMoreRowEl };
+    }
+    if (index < results.length + mSlots) {
+      const rIdx = index - mSlots;
+      return {
+        kind: "result",
+        el: rowElements[rIdx],
+        result: results[rIdx],
+        rank: rIdx + 1,
+        fromGroup: false,
+        fromMeaning: false,
+      };
+    }
+    if (hasMore && index === results.length + mSlots) {
       return { kind: "more", el: moreRowEl };
     }
-    const groupIdx = index - results.length - (hasMore ? 1 : 0);
+    const groupIdx = index - results.length - mSlots - (hasMore ? 1 : 0);
     if (groupIdx >= 0 && groupIdx < groupResults.length) {
       return {
         kind: "result",
@@ -459,6 +589,7 @@ export function createSearchWindow({
         result: groupResults[groupIdx],
         rank: results.length + groupIdx + 1,
         fromGroup: true,
+        fromMeaning: false,
       };
     }
     return null;
@@ -504,7 +635,9 @@ export function createSearchWindow({
 
   function evidenceUidsOf(result) {
     const uids = [];
-    if (!result.isPage && Array.isArray(result.marks) && result.marks.includes(0)) uids.push(result.uid);
+    if (!result.isPage && (result.byMeaning || (Array.isArray(result.marks) && result.marks.includes(0)))) {
+      uids.push(result.uid);
+    }
     const real = (result.evidence || []).filter((ev) => ev?.uid && !ev.viaRef && !ev.viaPageLink);
     real.sort((a, b) => (a.mark ?? 0) - (b.mark ?? 0));
     for (const ev of real) uids.push(ev.uid);
@@ -514,7 +647,12 @@ export function createSearchWindow({
   function openEvidence(ev, sidebar, rowTerms = activeTerms, meta = {}) {
     noteOpen(ev.uid);
     noteRecent();
-    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
+    logger.noteOpen({
+      rank: meta.rank ?? null,
+      sidebar: Boolean(sidebar),
+      fromGroup: Boolean(meta.fromGroup),
+      fromMeaning: Boolean(meta.fromMeaning),
+    });
     const terms = [...rowTerms];
     openTarget(roamApi, { uid: ev.uid, isPage: false }, sidebar);
     const flash = !sidebar && revealEnabled();
@@ -528,7 +666,12 @@ export function createSearchWindow({
     if (opening) return;
     noteOpen(result.uid);
     noteRecent();
-    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
+    logger.noteOpen({
+      rank: meta.rank ?? null,
+      sidebar: Boolean(sidebar),
+      fromGroup: Boolean(meta.fromGroup),
+      fromMeaning: Boolean(meta.fromMeaning),
+    });
     const plan = !sidebar && revealEnabled()
       ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...(result.terms || activeTerms)] }
       : null;
@@ -552,7 +695,7 @@ export function createSearchWindow({
     if (plan) reveal.start(plan);
   }
 
-  function createRowElement(result, indexOrGetter, { fromGroup = false, getRank = null } = {}) {
+  function createRowElement(result, indexOrGetter, { fromGroup = false, fromMeaning = false, getRank = null } = {}) {
     const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
     const resolveRank = typeof getRank === "function" ? getRank : () => getIndex() + 1;
     const row = doc.createElement("div");
@@ -583,6 +726,12 @@ export function createSearchWindow({
 
     const lineEl = doc.createElement("div");
     lineEl.className = "strata-line";
+    if (result.byMeaning) {
+      const marker = doc.createElement("span");
+      marker.className = "strata-meaning-mark";
+      marker.textContent = "≈";
+      lineEl.append(marker);
+    }
     const snippet = snippetWindow(result.text, rowTerms, lineMaxLen);
     appendHighlighted(doc, lineEl, snippet, rowTerms);
     row.append(lineEl);
@@ -607,7 +756,7 @@ export function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openEvidence(ev, event.shiftKey, rowTerms, { rank: resolveRank(), fromGroup });
+          openEvidence(ev, event.shiftKey, rowTerms, { rank: resolveRank(), fromGroup, fromMeaning });
         });
         row.append(evEl);
       }
@@ -626,7 +775,7 @@ export function createSearchWindow({
 
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      void openResult(result, event.shiftKey, { rank: resolveRank(), fromGroup });
+      void openResult(result, event.shiftKey, { rank: resolveRank(), fromGroup, fromMeaning });
     });
 
     return row;
@@ -646,6 +795,91 @@ export function createSearchWindow({
     return heading;
   }
 
+  function createMeaningRowElement(item, mIdx) {
+    return createRowElement(
+      item,
+      () => Math.min(results.length, TOP_STRATA_LIMIT) + mIdx,
+      {
+        fromMeaning: true,
+        getRank: () => Math.min(results.length, TOP_STRATA_LIMIT) + mIdx + 1,
+      },
+    );
+  }
+
+  function createMeaningSection(items) {
+    meaningAll = [...items];
+    const initial = meaningAll.slice(0, MEANING_INITIAL_LIMIT);
+    meaningResults = [...initial];
+    meaningRowElements = [];
+    meaningMoreRowEl = null;
+
+    const section = doc.createElement("div");
+    section.className = "strata-meaning-section";
+
+    const heading = doc.createElement("div");
+    heading.className = "strata-meaning-heading";
+    heading.textContent = "By meaning:";
+    section.append(heading);
+
+    for (let i = 0; i < meaningResults.length; i += 1) {
+      const rowEl = createMeaningRowElement(meaningResults[i], i);
+      meaningRowElements.push(rowEl);
+      section.append(rowEl);
+    }
+
+    if (meaningAll.length > meaningResults.length) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "strata-more-row";
+      btn.textContent = "Show more by meaning";
+      btn.addEventListener("mouseenter", () => {
+        updateSelection(Math.min(results.length, TOP_STRATA_LIMIT) + meaningResults.length, { scroll: false });
+      });
+      btn.addEventListener("click", () => {
+        handleLoadMoreMeaning();
+      });
+      meaningMoreRowEl = btn;
+      section.append(btn);
+    }
+
+    return section;
+  }
+
+  function handleLoadMoreMeaning() {
+    if (closed || !meaningSectionEl || !hasMoreMeaning()) return;
+    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const prevCount = meaningResults.length;
+    const prevMoreIdx = topCount + prevCount;
+    const onMoreMeaning = selectedIndex === prevMoreIdx;
+    const afterMoreMeaning = selectedIndex > prevMoreIdx;
+    const remaining = meaningAll.slice(prevCount);
+    if (remaining.length === 0) return;
+
+    if (meaningMoreRowEl) {
+      meaningMoreRowEl.remove();
+      meaningMoreRowEl = null;
+    }
+
+    const fragment = doc.createDocumentFragment();
+    for (let i = 0; i < remaining.length; i += 1) {
+      const mIdx = meaningResults.length;
+      meaningResults.push(remaining[i]);
+      const rowEl = createMeaningRowElement(remaining[i], mIdx);
+      meaningRowElements.push(rowEl);
+      fragment.append(rowEl);
+    }
+    meaningSectionEl.append(fragment);
+
+    if (onMoreMeaning) {
+      selectedIndex = -1;
+      updateSelection(prevMoreIdx, { scroll: true });
+    } else if (afterMoreMeaning) {
+      selectedIndex += remaining.length - 1;
+    }
+
+    if (!closed) input.focus();
+  }
+
   function renderMoreRow() {
     if (moreRowEl) {
       moreRowEl.remove();
@@ -658,7 +892,7 @@ export function createSearchWindow({
     btn.className = "strata-more-row";
     btn.textContent = "Show 50 more";
     btn.addEventListener("mouseenter", () => {
-      updateSelection(results.length, { scroll: false });
+      updateSelection(results.length + meaningSlotCount(), { scroll: false });
     });
     btn.addEventListener("click", () => {
       void handleLoadMore();
@@ -676,8 +910,10 @@ export function createSearchWindow({
       const next = await loadMoreFn();
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
 
-      const onMore = selectedIndex === prevCount;
-      const prevGroupIdx = selectedIndex > prevCount ? selectedIndex - prevCount - 1 : -1;
+      const mSlots = meaningSlotCount();
+      const prevMoreIdx = prevCount + mSlots;
+      const onMore = selectedIndex === prevMoreIdx;
+      const prevGroupIdx = selectedIndex > prevMoreIdx ? selectedIndex - prevMoreIdx - 1 : -1;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
@@ -688,19 +924,32 @@ export function createSearchWindow({
 
       const fragment = doc.createDocumentFragment();
       for (const item of next.results) {
-        if (item.wordForm && !formsHeadingShown) {
-          formsHeadingShown = true;
-          fragment.append(createFormsHeading());
-        }
-        if (item.viaPageLink && !linksHeadingShown) {
-          linksHeadingShown = true;
-          fragment.append(createLinksHeading());
-        }
         const idx = results.length;
         results.push(item);
-        const rowEl = createRowElement(item, idx);
+        const rowEl = createRowElement(item, () => strataSelectableIndex(idx), { getRank: () => idx + 1 });
         rowElements.push(rowEl);
-        fragment.append(rowEl);
+
+        if (meaningSectionEl && idx < TOP_STRATA_LIMIT) {
+          if (item.wordForm && !formsHeadingShown) {
+            formsHeadingShown = true;
+            insertBeforeNode(listEl, createFormsHeading(), meaningSectionEl);
+          }
+          if (item.viaPageLink && !linksHeadingShown) {
+            linksHeadingShown = true;
+            insertBeforeNode(listEl, createLinksHeading(), meaningSectionEl);
+          }
+          insertBeforeNode(listEl, rowEl, meaningSectionEl);
+        } else {
+          if (item.wordForm && !formsHeadingShown) {
+            formsHeadingShown = true;
+            fragment.append(createFormsHeading());
+          }
+          if (item.viaPageLink && !linksHeadingShown) {
+            linksHeadingShown = true;
+            fragment.append(createLinksHeading());
+          }
+          fragment.append(rowEl);
+        }
       }
       listEl.append(fragment);
       hasMore = next.hasMore;
@@ -718,9 +967,9 @@ export function createSearchWindow({
 
       if (onMore) {
         selectedIndex = -1;
-        updateSelection(prevCount, { scroll: true });
+        updateSelection(strataSelectableIndex(prevCount), { scroll: true });
       } else if (prevGroupIdx >= 0) {
-        selectedIndex = results.length + (hasMore ? 1 : 0) + prevGroupIdx;
+        selectedIndex = results.length + meaningSlotCount() + (hasMore ? 1 : 0) + prevGroupIdx;
       } else if (selectedIndex >= totalSelectableRows() && totalSelectableRows() > 0) {
         selectedIndex = -1;
         updateSelection(totalSelectableRows() - 1, { scroll: true });
@@ -744,12 +993,14 @@ export function createSearchWindow({
     groupRowElements = [];
     groupsSectionEl = null;
     moreRowEl = null;
+    emptyMessageEl = null;
     selectedIndex = -1;
     preview?.clear();
     if (message) {
       const emptyEl = doc.createElement("div");
       emptyEl.className = "strata-empty";
       emptyEl.textContent = message;
+      emptyMessageEl = emptyEl;
       listEl.append(emptyEl);
     }
   }
@@ -800,7 +1051,7 @@ export function createSearchWindow({
         groupResults.push(item);
         const rowEl = createRowElement(
           item,
-          () => results.length + (hasMore ? 1 : 0) + gIdx,
+          () => results.length + meaningSlotCount() + (hasMore ? 1 : 0) + gIdx,
           { fromGroup: true, getRank: () => results.length + gIdx + 1 },
         );
         groupRowElements.push(rowEl);
@@ -828,9 +1079,108 @@ export function createSearchWindow({
     return `These words never meet within ${response.levels} levels.`;
   }
 
-  function renderResults(response, queryText, { autoApplied: applied = null } = {}) {
+  function insertMeaningResults(items, total) {
+    if (closed || mode !== "results") return;
+    if (statusState.kind === "query") {
+      statusState.meaningTotal = total;
+      renderStatus();
+    }
+    if (!Array.isArray(items) || items.length === 0) return;
+
+    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const prevSelected = selectableAt(selectedIndex);
+    const prevSelectedEl = prevSelected?.el || null;
+    const isBelowInsertion = selectedIndex >= topCount;
+    const beforeTop = isBelowInsertion && typeof prevSelectedEl?.getBoundingClientRect === "function"
+      ? prevSelectedEl.getBoundingClientRect().top
+      : null;
+
+    const section = createMeaningSection(items);
+    meaningSectionEl = section;
+
+    if (results.length === 0) {
+      if (emptyMessageEl) {
+        emptyMessageEl.remove();
+        emptyMessageEl = null;
+      }
+      if (groupsSectionEl) {
+        insertBeforeNode(listEl, section, groupsSectionEl);
+      } else {
+        listEl.append(section);
+      }
+    } else {
+      const anchor = rowElements[topCount - 1];
+      insertAfter(listEl, section, anchor);
+    }
+
+    if (selectedIndex >= 0) {
+      if (isBelowInsertion) {
+        selectedIndex += meaningSlotCount();
+        if (beforeTop !== null && typeof prevSelectedEl?.getBoundingClientRect === "function") {
+          const afterTop = prevSelectedEl.getBoundingClientRect().top;
+          if (Number.isFinite(afterTop) && afterTop !== beforeTop) {
+            listEl.scrollTop = (Number(listEl.scrollTop) || 0) + (afterTop - beforeTop);
+          }
+        }
+      }
+    } else if (meaningResults.length > 0) {
+      updateSelection(0, { scroll: false });
+    }
+  }
+
+  async function runMeaning(response, myRunId, myToken) {
+    if (closed || myRunId !== searchRunId || myToken !== meaningToken) return;
+    if (getSettings().searchByMeaning === false) return;
+    if (typeof response?.searchMeaning !== "function") return;
+    try {
+      const skipUids = results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
+      const out = await response.searchMeaning({
+        k: MEANING_K,
+        skipUids,
+        isCancelled: () => closed || myRunId !== searchRunId || myToken !== meaningToken,
+      });
+      if (closed || myRunId !== searchRunId || myToken !== meaningToken || !out || out.cancelled) return;
+      if (!out.available) {
+        if (!meaningOffNoted) {
+          meaningOffNoted = true;
+          if (statusState.kind === "query") {
+            statusState.meaningOff = true;
+            renderStatus();
+          }
+        }
+        return;
+      }
+      logger.noteMeaning(out.total);
+      insertMeaningResults(out.results, out.total);
+    } catch {
+      if (closed || myRunId !== searchRunId || myToken !== meaningToken) return;
+      if (!meaningOffNoted) {
+        meaningOffNoted = true;
+        if (statusState.kind === "query") {
+          statusState.meaningOff = true;
+          renderStatus();
+        }
+      }
+    }
+  }
+
+  function scheduleMeaning(response, myRunId) {
+    clearMeaningState();
+    if (closed || getSettings().searchByMeaning === false) return;
+    if (typeof response?.searchMeaning !== "function") return;
+    const myToken = meaningToken;
+    const elapsed = lastInputAt > 0 ? Date.now() - lastInputAt : 0;
+    const delay = Math.max(0, meaningDelayMs - elapsed);
+    meaningTimer = globalThis.setTimeout(() => {
+      meaningTimer = null;
+      void runMeaning(response, myRunId, myToken);
+    }, delay);
+  }
+
+  function renderResults(response, queryText, { autoApplied: applied = null, runId = searchRunId } = {}) {
     mode = "results";
     cancelRefresh();
+    clearMeaningState();
     results = [...response.results];
     groupResults = [];
     groupRowElements = [];
@@ -881,6 +1231,7 @@ export function createSearchWindow({
       });
       setQueryStatus({ ...queryStatusFor(response, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
+      scheduleMeaning(response, runId);
       return;
     }
 
@@ -907,6 +1258,7 @@ export function createSearchWindow({
     listEl.replaceChildren();
     rowElements = [];
     moreRowEl = null;
+    emptyMessageEl = null;
     formsHeadingShown = false;
     linksHeadingShown = false;
     selectedIndex = -1;
@@ -930,7 +1282,7 @@ export function createSearchWindow({
         linksHeadingShown = true;
         fragment.append(createLinksHeading());
       }
-      const rowEl = createRowElement(results[i], i);
+      const rowEl = createRowElement(results[i], () => strataSelectableIndex(i), { getRank: () => i + 1 });
       rowElements.push(rowEl);
       fragment.append(rowEl);
     }
@@ -943,6 +1295,7 @@ export function createSearchWindow({
     }
 
     updateSelection(0, { scroll: false });
+    scheduleMeaning(response, runId);
   }
 
   function searchOptions(currentSettings) {
@@ -977,7 +1330,7 @@ export function createSearchWindow({
           const fixed = await searchSession.search(correctedQuery, searchOptions(currentSettings));
           if (closed || myRunId !== searchRunId || !fixed || fixed.cancelled) return;
           const applied = { items: autoItems, typedText: queryText.trim(), correctedQuery };
-          renderResults(fixed, queryText.trim(), { autoApplied: applied });
+          renderResults(fixed, queryText.trim(), { autoApplied: applied, runId: myRunId });
           if ((fixed.missing || []).length > 0) {
             void loadSuggestions(fixed, myRunId, correctedQuery, { allowAutoApply: false });
           }
@@ -1001,6 +1354,7 @@ export function createSearchWindow({
     autoApplied = null;
     suppressAutoFix = false;
     if (next === input.value) return true;
+    lastInputAt = Date.now();
     input.value = next;
     void runSearch(next);
     input.focus();
@@ -1011,6 +1365,7 @@ export function createSearchWindow({
     if (!autoApplied) return false;
     autoApplied = null;
     suppressAutoFix = true;
+    lastInputAt = Date.now();
     void runSearch(input.value);
     input.focus();
     return true;
@@ -1051,6 +1406,7 @@ export function createSearchWindow({
   async function runSearch(queryText) {
     clearDebounce();
     cancelRefresh();
+    cancelMeaning();
     const myRunId = ++searchRunId;
     loadingMore = false;
     suggestionItems = [];
@@ -1069,7 +1425,7 @@ export function createSearchWindow({
       const response = await searchSession.search(queryText, searchOptions(currentSettings));
       if (closed || myRunId !== searchRunId || response.cancelled) return;
       inFlight = false;
-      renderResults(response, trimmed);
+      renderResults(response, trimmed, { runId: myRunId });
       void completePinnedOpen(trimmed, response);
       if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId, queryText);
     } catch (error) {
@@ -1114,6 +1470,7 @@ export function createSearchWindow({
   // Empty input: pinned rows, then recent rows, with last-known counts. Pinned counts refresh later.
   function showSaved(keepIndex = 0) {
     cancelRefresh();
+    clearMeaningState();
     mode = "saved";
     results = [];
     hasMore = false;
@@ -1187,6 +1544,7 @@ export function createSearchWindow({
     if (!row) return;
     pendingPinnedOpen = row.kind === "pinned" ? row.query : null;
     suppressAutoFix = false;
+    lastInputAt = Date.now();
     input.value = row.query;
     void runSearch(row.query);
     input.focus();
@@ -1236,6 +1594,8 @@ export function createSearchWindow({
   function scheduleSearch() {
     clearDebounce();
     cancelRefresh();
+    cancelMeaning();
+    lastInputAt = Date.now();
     pendingPinnedOpen = null;
     suppressAutoFix = false;
     const text = input.value;
@@ -1327,6 +1687,10 @@ export function createSearchWindow({
         void handleLoadMore();
         return;
       }
+      if (chosen?.kind === "more-meaning") {
+        handleLoadMoreMeaning();
+        return;
+      }
 
       const selected = chosen?.kind === "result" ? chosen.result : null;
       if (!selected || !selected.uid) return;
@@ -1342,7 +1706,11 @@ export function createSearchWindow({
         return;
       }
 
-      void openResult(selected, event.shiftKey, { rank: chosen.rank, fromGroup: chosen.fromGroup });
+      void openResult(selected, event.shiftKey, {
+        rank: chosen.rank,
+        fromGroup: chosen.fromGroup,
+        fromMeaning: chosen.fromMeaning,
+      });
     }
   }
 
@@ -1353,6 +1721,7 @@ export function createSearchWindow({
     clearDebounce();
     clearCopyTimer();
     cancelRefresh();
+    cancelMeaning();
     logger.flush();
     searchSession.clearAllCaches();
     preview?.destroy();

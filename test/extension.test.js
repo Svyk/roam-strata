@@ -312,5 +312,34 @@ test("v0.4.1 unload clears the pending standalone word-count eviction timer", as
   }
 });
 
+test("v0.6 test hook: window.__STRATA_TEST__ is set only when extensionAPI.__test === true and cleaned up on unload", async () => {
+  const previousWindow = globalThis.window;
+  const fakeWindow = {};
+  globalThis.window = fakeWindow;
+
+  try {
+    // Normal load: no __STRATA_TEST__
+    const normalApi = fakeExtensionApi();
+    const cleanup1 = await extension.onload({ extensionAPI: normalApi, extension: { version: "0.5.0" } });
+    assert.equal("__STRATA_TEST__" in fakeWindow, false);
+    await cleanup1();
+
+    // Test load: __test: true exposes __STRATA_TEST__ and removes it on unload
+    const testApi = { ...fakeExtensionApi(), __test: true };
+    const cleanup2 = await extension.onload({ extensionAPI: testApi, extension: { version: "0.5.0" } });
+    assert.equal(typeof fakeWindow.__STRATA_TEST__?.getSession, "function");
+    assert.equal(typeof fakeWindow.__STRATA_TEST__?.getSettings, "function");
+    assert.equal(typeof fakeWindow.__STRATA_TEST__?.openWindow, "function");
+    assert.equal(typeof fakeWindow.__STRATA_TEST__?.closeWindow, "function");
+
+    await cleanup2();
+    await extension.onunload();
+    assert.equal("__STRATA_TEST__" in fakeWindow, false);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
 
 

@@ -2125,3 +2125,503 @@ test("v0.5 UI: Through page links heading across loadMore, ⇢ evidence arrow, m
   assert.equal(revealStarts.length, 1);
   assert.deepEqual(revealStarts[0].evidenceUids, ["b-link-1"]);
 });
+
+test("v0.6 UI: By meaning inserts after first 10 Strata rows, preserves selection & scroll, supports Show more by meaning, ≈, reveal, copy, and log", async () => {
+  const { doc, win } = createStubDom();
+  const openedMain = [];
+  const openedSidebar = [];
+  const copied = [];
+  win.navigator = {
+    clipboard: {
+      async writeText(text) { copied.push(text); },
+    },
+  };
+  const roamApi = {
+    ui: {
+      mainWindow: {
+        openBlock: (arg) => openedMain.push(arg),
+        openPage: (arg) => openedMain.push(arg),
+      },
+      rightSidebar: {
+        addWindow: (arg) => openedSidebar.push(arg),
+      },
+    },
+  };
+  const revealStarts = [];
+  const reveal = { clear() {}, start(plan) { revealStarts.push(plan); } };
+  const logEvents = { searches: [], meanings: [], opens: [], copies: [] };
+  const fakeLogger = {
+    noteSearch(arg) { logEvents.searches.push(arg); },
+    noteMeaning(n) { logEvents.meanings.push(n); },
+    noteOpen(arg) { logEvents.opens.push(arg); },
+    noteCopy() { logEvents.copies.push(true); },
+    flush() {},
+    reset() {},
+  };
+
+  // 15 Strata rows: 1..10 exact, 11..15 word-form
+  const strataRows = Array.from({ length: 15 }, (_, i) => ({
+    uid: `s-${i + 1}`,
+    isPage: false,
+    pageTitle: "Notes",
+    pageUid: "pg1",
+    text: `sleep exact row ${i + 1}`,
+    path: [{ uid: "pg1", text: "Notes" }],
+    points: 1000 - i,
+    marks: [0],
+    evidence: [],
+    ...(i >= 10 ? { wordForm: true } : {}),
+  }));
+  // 13 semantic hits (first 10 shown, then Show more by meaning loads remaining 3)
+  const semRows = Array.from({ length: 13 }, (_, i) => ({
+    uid: `m-${i + 1}`,
+    isPage: i === 1,
+    pageTitle: i === 1 ? "Circadian" : "Health",
+    pageUid: i === 1 ? "m-2" : "pg-h",
+    text: i === 0 ? "sleep wind-down habit" : (i === 1 ? "Circadian" : `semantic hit ${i + 1}`),
+    path: i === 1 ? [] : [{ uid: "pg-h", text: "Health" }],
+    points: null,
+    marks: [],
+    evidence: [],
+    without: null,
+    byMeaning: true,
+  }));
+
+  let semDeferred = deferred();
+  const semSkipArgs = [];
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search(queryText) {
+      return {
+        cancelled: false,
+        query: {
+          include: ["sleep"],
+          exclude: [],
+          refInclude: [],
+          refExclude: [],
+          scopes: [],
+          timeFilters: [],
+          terms: [{ kind: "word", term: "sleep" }],
+          ignored: [],
+        },
+        levels: 4,
+        total: 15,
+        exactTotal: 10,
+        formTotal: 5,
+        linkTotal: 0,
+        window: null,
+        closest: false,
+        weak: false,
+        groups: [],
+        corrected: {},
+        missing: [],
+        missingTerms: [],
+        missingScopes: [],
+        missingFiltered: [],
+        unresolvedRefs: [],
+        scopes: [],
+        hidden: [],
+        terms: ["sleep"],
+        results: strataRows,
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        async searchMeaning(opts) {
+          semSkipArgs.push(opts.skipUids);
+          return semDeferred.promise;
+        },
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi,
+    searchSession,
+    getSettings: () => ({
+      levels: 4,
+      searchCode: false,
+      preview: false,
+      followRefs: true,
+      followPageLinks: true,
+      searchByMeaning: true,
+      reveal: true,
+    }),
+    reveal,
+    searchLogger: fakeLogger,
+    meaningDelayMs: 20,
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  const listEl = findByClass(handle.dialog, "strata-list")[0];
+  listEl.scrollTop = 200;
+
+  input.value = "sleep";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  await flush();
+
+  // Before semantic arrives: 15 Strata rows rendered, row 1 selected; move selection down to row 12 (index 11)
+  for (let i = 0; i < 11; i += 1) {
+    handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  }
+  const selectedBefore = findByClass(handle.dialog, "strata-row-selected")[0];
+  assert.ok(textOf(selectedBefore).includes("sleep exact row 12"), "row 12 selected before semantic arrives");
+
+  // Give row 12 a fake bounding rect that shifts down by 240 px when By meaning: is inserted above it
+  let rectCalls = 0;
+  selectedBefore.getBoundingClientRect = () => ({ top: rectCalls++ === 0 ? 100 : 340 });
+
+  // Wait for 20 ms settle delay so searchMeaning starts, then resolve it
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(semSkipArgs.length, 1);
+  assert.deepEqual(semSkipArgs[0], strataRows.slice(0, 10).map((r) => r.uid));
+
+  semDeferred.resolve({ cancelled: false, available: true, results: semRows, total: 13 });
+  await flush();
+  await flush();
+
+  // Status line updated with · 13 by meaning, log recorded meaningCount = 13
+  assert.ok(textOf(findByClass(handle.dialog, "strata-status")[0]).includes("13 by meaning"));
+  assert.deepEqual(logEvents.meanings, [13]);
+
+  // DOM order: first 10 Strata rows, then By meaning: section (10 rows + Show more by meaning), then Other word forms: + Strata rows 11..15!
+  const listChildren = listEl.children;
+  assert.equal(listChildren[9].classList.contains("strata-row"), true);
+  assert.ok(textOf(listChildren[9]).includes("sleep exact row 10"));
+  assert.equal(listChildren[10].classList.contains("strata-meaning-section"), true);
+  assert.equal(listChildren[11].classList.contains("strata-forms-heading"), true);
+  assert.ok(textOf(listChildren[12]).includes("sleep exact row 11"));
+
+  const meaningSection = listChildren[10];
+  assert.equal(findByClass(meaningSection, "strata-meaning-heading")[0].textContent, "By meaning:");
+  const meaningRows = findByClass(meaningSection, "strata-row");
+  assert.equal(meaningRows.length, 10);
+  // Rows are marked ≈ and highlight query word where it occurs
+  assert.equal(findByClass(meaningRows[0], "strata-meaning-mark")[0].textContent, "≈");
+  assert.equal(findByClass(meaningRows[0], "strata-mark")[0].textContent, "sleep");
+  assert.equal(findByClass(meaningRows[2], "strata-mark").length, 0, "no highlight when query word absent");
+  assert.equal(findByClass(meaningSection, "strata-more-row")[0].textContent, "Show more by meaning");
+
+  // Selection stayed on row 12 without moving, and scrollTop compensated by +240 px!
+  assert.equal(findByClass(handle.dialog, "strata-row-selected")[0], selectedBefore);
+  assert.equal(listEl.scrollTop, 440);
+
+  // Click Show more by meaning -> remaining 3 meaning rows load, button disappears, row 12 STILL selected!
+  findByClass(meaningSection, "strata-more-row")[0].dispatchEvent({ type: "click" });
+  await flush();
+  assert.equal(findByClass(meaningSection, "strata-row").length, 13);
+  assert.equal(findByClass(meaningSection, "strata-more-row").length, 0);
+  assert.equal(findByClass(handle.dialog, "strata-row-selected")[0], selectedBefore);
+
+  // Move up to meaning row 2 (page Circadian) and Alt+Enter copies [[Circadian]]
+  for (let i = 0; i < 13; i += 1) {
+    handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowUp" });
+  }
+  assert.ok(textOf(findByClass(handle.dialog, "strata-row-selected")[0]).includes("Circadian"));
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter", altKey: true });
+  await flush();
+  assert.deepEqual(copied, ["[[Circadian]]"]);
+
+  // Move up to meaning row 1 (block m-1) and Enter opens in main window, starts reveal, and logs openedFromMeaning: true
+  handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowUp" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  assert.deepEqual(openedMain, [{ block: { uid: "m-1" } }]);
+  assert.equal(revealStarts.length, 1);
+  assert.deepEqual(revealStarts[0].evidenceUids, ["m-1"]);
+  assert.equal(logEvents.opens.at(-1).fromMeaning, true);
+  assert.equal(logEvents.opens.at(-1).rank, 11);
+});
+
+test("v0.6 UI: 0 Strata rows shows By meaning, unavailable notes 'by meaning: off' once per window, setting off skips it, and input/close cancels", async () => {
+  const { doc, win } = createStubDom();
+  let semCalls = 0;
+  let mode = "unavailable";
+  let inflight = null;
+  let searchByMeaning = true;
+
+  const makeSession = () => ({
+    cancel() {},
+    clearAllCaches() {},
+    async search(queryText) {
+      return {
+        cancelled: false,
+        query: {
+          include: [queryText.trim()],
+          exclude: [],
+          refInclude: [],
+          refExclude: [],
+          scopes: [],
+          timeFilters: [],
+          terms: [{ kind: "word", term: queryText.trim() }],
+          ignored: [],
+        },
+        levels: 4,
+        total: 0,
+        exactTotal: 0,
+        formTotal: 0,
+        linkTotal: 0,
+        window: null,
+        closest: false,
+        weak: false,
+        groups: [],
+        corrected: {},
+        missing: [0],
+        missingTerms: [queryText.trim()],
+        missingScopes: [],
+        missingFiltered: [],
+        unresolvedRefs: [],
+        scopes: [],
+        hidden: [],
+        terms: [queryText.trim()],
+        results: [],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        async searchMeaning() {
+          semCalls += 1;
+          if (mode === "unavailable") return { cancelled: false, available: false, results: [], total: 0 };
+          if (mode === "pending") {
+            inflight = deferred();
+            return inflight.promise;
+          }
+          return {
+            cancelled: false,
+            available: true,
+            total: 1,
+            results: [{
+              uid: "m-zero-1",
+              isPage: false,
+              pageTitle: "P",
+              pageUid: "pg",
+              text: "paraphrase match",
+              path: [{ uid: "pg", text: "P" }],
+              points: null,
+              marks: [],
+              evidence: [],
+              without: null,
+              byMeaning: true,
+            }],
+          };
+        },
+      };
+    },
+  });
+
+  // 1. Unavailable shows muted 'by meaning: off' ONCE per window (not on 2nd search in same window)
+  const h1 = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession: makeSession(),
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, searchByMeaning }),
+    meaningDelayMs: 15,
+  });
+  const input1 = findByClass(h1.dialog, "strata-input")[0];
+  input1.value = "first";
+  input1.dispatchEvent({ type: "input" });
+  h1.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(textOf(findByClass(h1.dialog, "strata-status")[0]).includes("by meaning: off"));
+  assert.equal(findByClass(h1.dialog, "strata-meaning-section").length, 0);
+
+  // Second search in same window -> NO second 'by meaning: off'
+  input1.value = "second";
+  input1.dispatchEvent({ type: "input" });
+  h1.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(textOf(findByClass(h1.dialog, "strata-status")[0]).includes("by meaning: off"), false);
+
+  // 2. 0 Strata rows -> By meaning replaces empty message and selects row 0
+  mode = "hit";
+  input1.value = "third";
+  input1.dispatchEvent({ type: "input" });
+  h1.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(findByClass(h1.dialog, "strata-empty").length, 0);
+  assert.equal(findByClass(h1.dialog, "strata-meaning-section").length, 1);
+  assert.ok(textOf(findByClass(h1.dialog, "strata-status")[0]).includes("0 results · 1 by meaning"));
+  assert.equal(findByClass(h1.dialog, "strata-row-selected").length, 1);
+
+  // 3. In-flight semantic search cancelled by next input
+  mode = "pending";
+  input1.value = "fourth";
+  input1.dispatchEvent({ type: "input" });
+  h1.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(inflight, "semantic search started");
+  const stale = inflight;
+  input1.value = "fourthx";
+  input1.dispatchEvent({ type: "input" });
+  stale.resolve({
+    cancelled: false,
+    available: true,
+    total: 1,
+    results: [{ uid: "stale", isPage: false, pageTitle: "P", pageUid: "pg", text: "stale", path: [], points: null, marks: [], evidence: [], byMeaning: true }],
+  });
+  await flush();
+  assert.equal(findByClass(h1.dialog, "strata-meaning-section").length, 0, "cancelled by new input");
+  h1.close();
+
+  // 4. Setting searchByMeaning: false skips semantic completely and never shows 'by meaning: off'
+  searchByMeaning = false;
+  mode = "unavailable";
+  const callsBefore = semCalls;
+  const h2 = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession: makeSession(),
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, searchByMeaning }),
+    meaningDelayMs: 15,
+  });
+  const input2 = findByClass(h2.dialog, "strata-input")[0];
+  input2.value = "disabled";
+  input2.dispatchEvent({ type: "input" });
+  h2.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(semCalls, callsBefore);
+  assert.equal(textOf(findByClass(h2.dialog, "strata-status")[0]).includes("by meaning: off"), false);
+  h2.close();
+
+  // 5. Closing window before settle delay cancels pending semantic timer
+  searchByMeaning = true;
+  mode = "hit";
+  const callsBeforeClose = semCalls;
+  const h3 = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession: makeSession(),
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, searchByMeaning }),
+    meaningDelayMs: 40,
+  });
+  const input3 = findByClass(h3.dialog, "strata-input")[0];
+  input3.value = "closing";
+  input3.dispatchEvent({ type: "input" });
+  h3.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  h3.close();
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(semCalls, callsBeforeClose, "closing window cancelled pending semantic timer");
+});
+
+test("v0.6 UI: By meaning sits between < 10 Strata rows and weak groups, supports Enter on Show more by meaning, Shift+Enter sidebar, and loadMore", async () => {
+  const { doc, win } = createStubDom();
+  const openedSidebar = [];
+  const roamApi = {
+    ui: {
+      rightSidebar: {
+        addWindow: (arg) => openedSidebar.push(arg),
+      },
+    },
+  };
+
+  const strataBatch1 = [
+    { uid: "s-1", isPage: false, pageTitle: "P", pageUid: "pg", text: "alpha beta gamma 1", path: [], points: 20, marks: [2], evidence: [] },
+    { uid: "s-2", isPage: false, pageTitle: "P", pageUid: "pg", text: "alpha beta gamma 2", path: [], points: 10, marks: [2], evidence: [] },
+  ];
+  const groupRow = { uid: "g-1", isPage: false, pageTitle: "P", pageUid: "pg", text: "alpha beta only", path: [], points: 2000, marks: [0], evidence: [], without: "gamma" };
+  const semRows = Array.from({ length: 12 }, (_, i) => ({
+    uid: `m-${i + 1}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `meaning item ${i + 1}`,
+    path: [{ uid: "pg", text: "P" }],
+    points: null,
+    marks: [],
+    evidence: [],
+    byMeaning: true,
+  }));
+
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: {
+          include: ["alpha", "beta", "gamma"],
+          exclude: [],
+          refInclude: [],
+          refExclude: [],
+          scopes: [],
+          timeFilters: [],
+          terms: [
+            { kind: "word", term: "alpha" },
+            { kind: "word", term: "beta" },
+            { kind: "word", term: "gamma" },
+          ],
+          ignored: [],
+        },
+        levels: 4,
+        total: 2,
+        exactTotal: 2,
+        formTotal: 0,
+        linkTotal: 0,
+        window: null,
+        closest: false,
+        weak: true,
+        groups: [{ without: "gamma", termIndex: 2, results: [groupRow] }],
+        corrected: {},
+        missing: [],
+        missingTerms: [],
+        missingScopes: [],
+        missingFiltered: [],
+        unresolvedRefs: [],
+        scopes: [],
+        hidden: [],
+        terms: ["alpha", "beta", "gamma"],
+        results: strataBatch1,
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        async searchMeaning() {
+          return { cancelled: false, available: true, results: semRows, total: semRows.length };
+        },
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi,
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, searchByMeaning: true }),
+    meaningDelayMs: 15,
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  const listEl = findByClass(handle.dialog, "strata-list")[0];
+  input.value = "alpha beta gamma";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Order in listEl: s-1, s-2, By meaning section (10 rows + Show more by meaning), groups section
+  assert.equal(listEl.children.length, 4);
+  assert.ok(textOf(listEl.children[0]).includes("alpha beta gamma 1"));
+  assert.ok(textOf(listEl.children[1]).includes("alpha beta gamma 2"));
+  assert.equal(listEl.children[2].classList.contains("strata-meaning-section"), true);
+  assert.equal(listEl.children[3].classList.contains("strata-groups-section"), true);
+
+  // Move from index 0 (s-1) down 12 steps to Show more by meaning (index 12: 2 strata + 10 meaning)
+  for (let i = 0; i < 12; i += 1) {
+    handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  }
+  assert.equal(findByClass(handle.dialog, "strata-row-selected")[0]?.textContent, "Show more by meaning");
+
+  // Press Enter on Show more by meaning -> expands to 12 meaning rows and selects newly loaded meaning item 11!
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  assert.equal(findByClass(listEl.children[2], "strata-row").length, 12);
+  assert.ok(textOf(findByClass(handle.dialog, "strata-row-selected")[0]).includes("meaning item 11"));
+
+  // Shift+Enter opens meaning item 11 in right sidebar
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: true });
+  await flush();
+  assert.deepEqual(openedSidebar, [{ window: { type: "block", "block-uid": "m-11" } }]);
+});
