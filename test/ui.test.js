@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createSearchWindow, applySuggestions } from "../src/ui.js";
+import { createSearchSession } from "../src/search.js";
 import { SAVED_SETTING } from "../src/saved.js";
 
 function deferred() {
@@ -1807,4 +1808,105 @@ test("v0.4 private log: UI records open rank, openedFromGroup, sidebar, copy and
   assert.equal(entries[0].sidebar, true);
   assert.equal(entries[0].weak, true);
   env.handle.close();
+});
+
+test("v0.4.1 UI + session: scoped miss keeps 'No \"statin\" inside the scope.' with no auto-apply or suggestion; unscoped typo still auto-applies", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Peter Attia", isPage: true },
+    { id: 2, uid: "b2", text: "podcast notes", parentId: 1 },
+    { id: 10, uid: "pg2", text: "Health", isPage: true },
+    { id: 11, uid: "b11", text: "statin therapy and stain remover", parentId: 10 },
+    { id: 12, uid: "b12", text: "ezetimibe lowers cholesterol", parentId: 10 },
+  ];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const parents = new Map(nodes.filter((n) => n.parentId !== undefined).map((n) => [n.id, n.parentId]));
+  const adapter = {
+    async buildIndex() {
+      return { parents: new Map(parents), referrers: new Map(), codeBlocks: new Set() };
+    },
+    async scanTerm(term) {
+      const needle = String(term).toLowerCase();
+      const out = { blocks: [], blockTexts: [], blockTimes: [], pages: [], pageTexts: [], pageTimes: [] };
+      for (const n of nodes) {
+        if (!n.text.toLowerCase().includes(needle)) continue;
+        const side = n.isPage ? "page" : "block";
+        out[`${side}s`].push(n.id);
+        out[`${side}Texts`].push(n.text);
+        out[`${side}Times`].push(0);
+      }
+      return out;
+    },
+    async scanRefs(pageId) {
+      return { blocks: [], blockTimes: [], pages: [pageId], pageTimes: [0] };
+    },
+    async pageTitles() {
+      const exact = new Map();
+      const lower = new Map();
+      for (const n of nodes) {
+        if (!n.isPage) continue;
+        exact.set(n.text, n.id);
+        lower.set(n.text.toLowerCase(), n.id);
+      }
+      return { exact, lower };
+    },
+    async pageCount() {
+      return nodes.filter((n) => n.isPage).length;
+    },
+    async allBlockStrings() {
+      return nodes.filter((n) => !n.isPage).map((n) => n.text);
+    },
+    async pullNodes(ids) {
+      const map = new Map();
+      for (const id of ids) {
+        const n = byId.get(id);
+        if (!n) continue;
+        let cur = id;
+        while (parents.has(cur)) cur = parents.get(cur);
+        const page = byId.get(cur);
+        map.set(id, {
+          id: n.id,
+          uid: n.uid,
+          isPage: Boolean(n.isPage),
+          text: n.text,
+          pageTitle: page?.text || "",
+          pageUid: page?.uid || "",
+        });
+      }
+      return map;
+    },
+  };
+
+  let windowOpen = true;
+  const searchSession = createSearchSession({
+    adapter,
+    yieldTurn: () => Promise.resolve(),
+    isWindowOpen: () => windowOpen,
+  });
+  const { doc, win } = createStubDom();
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, hiddenBranches: [], wordForms: true }),
+    onClose: () => { windowOpen = false; },
+  });
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  const triggerSearch = async (text) => {
+    input.value = text;
+    input.dispatchEvent({ type: "input" });
+    handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+    for (let i = 0; i < 6; i += 1) await flush();
+  };
+
+  await triggerSearch("statin in:[[Peter Attia]]");
+  assert.equal(findByClass(handle.dialog, "strata-empty")[0]?.textContent, 'No "statin" inside the scope.');
+  assert.equal(findByClass(handle.dialog, "strata-revert").length, 0, "no auto-apply on scoped miss");
+  assert.equal(findByClass(handle.dialog, "strata-suggest").length, 0, "no did-you-mean offer on scoped miss");
+
+  await triggerSearch("ezetimbe");
+  assert.equal(findByClass(handle.dialog, "strata-revert").length, 1, "unscoped typo still auto-applies");
+  assert.equal(findByClass(handle.dialog, "strata-row").length, 1);
+  assert.match(textOf(findByClass(handle.dialog, "strata-status")[0]), /^Showing results for ezetimibe/);
+  handle.close();
 });

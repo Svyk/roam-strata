@@ -13,11 +13,17 @@ import {
 import { isPatternTerm } from "../src/query.js";
 import { createSearchSession } from "../src/search.js";
 
-function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, followRefs: true }, refPairs = []) {
+function makeRuntime(
+  nodesList,
+  settings = { levels: 4, searchCode: false, followRefs: true },
+  refPairs = [],
+  sessionOptions = {},
+) {
   const nodes = new Map();
   const parents = new Map();
   const referrers = new Map();
   const codeBlocks = new Set();
+  const stats = { wordFetchCalls: 0 };
   for (const n of nodesList) {
     nodes.set(n.id, n);
     if (n.parentId !== undefined) parents.set(n.id, n.parentId);
@@ -80,6 +86,7 @@ function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, follo
       return [...nodes.values()].filter((n) => n.isPage).length;
     },
     async allBlockStrings() {
+      stats.wordFetchCalls += 1;
       return [...nodes.values()].filter((n) => !n.isPage).map((n) => n.text);
     },
     async pullNodes(ids) {
@@ -101,8 +108,13 @@ function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, follo
     },
   };
 
-  const session = createSearchSession({ adapter, yieldTurn: () => Promise.resolve() });
+  const session = createSearchSession({
+    adapter,
+    yieldTurn: () => Promise.resolve(),
+    ...sessionOptions,
+  });
   return {
+    stats,
     getSession: () => session,
     getSettings: () => settings,
   };
@@ -592,4 +604,86 @@ test("v0.3.1 the guide mentions word_form and form_total and stays within its li
   assert.ok(guide.length <= MAX_GUIDE_LENGTH);
   assert.match(guide, /word_form/);
   assert.match(guide, /form_total/);
+});
+
+test("v0.4.1 strata_search: scoped miss returns no corrected/suggestions; standalone typo calls reuse word map for 60 s and rebuild after 61 s", async () => {
+  let clock = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const fakeClock = {
+    now: () => clock,
+    setTimer(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { fn, due: clock + ms });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    advance(ms) {
+      const target = clock + ms;
+      for (;;) {
+        let earliestId = null;
+        let earliest = null;
+        for (const [id, entry] of timers) {
+          if (entry.due <= target && (!earliest || entry.due < earliest.due)) {
+            earliestId = id;
+            earliest = entry;
+          }
+        }
+        if (!earliest) break;
+        clock = earliest.due;
+        timers.delete(earliestId);
+        earliest.fn();
+      }
+      clock = target;
+    },
+  };
+
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Peter Attia", isPage: true },
+    { id: 2, uid: "b2", text: "podcast notes", parentId: 1 },
+    { id: 10, uid: "pg2", text: "Health", isPage: true },
+    { id: 11, uid: "b11", text: "statin therapy and stain remover", parentId: 10 },
+    { id: 12, uid: "b12", text: "ezetimibe lowers cholesterol", parentId: 10 },
+  ];
+  const runtime = makeRuntime(nodes, { levels: 4, searchCode: false, followRefs: true }, [], {
+    now: fakeClock.now,
+    setTimer: fakeClock.setTimer,
+    clearTimer: fakeClock.clearTimer,
+  });
+  const [tool] = createStrataExtensionTools({ runtime, version: "0.4.0" }).tools;
+
+  // Scoped miss: "statin" exists outside Peter Attia (with 1-edit neighbor "stain") -> no corrected, no suggestion, no word map build
+  const scoped = await tool.execute({ query: "statin in:[[Peter Attia]]" });
+  assert.equal(scoped.ok, true);
+  assert.equal(scoped.total, 0);
+  assert.deepEqual(scoped.missing, ["statin"]);
+  assert.deepEqual(scoped.corrected, {});
+  assert.deepEqual(scoped.suggestions, {});
+  assert.equal(runtime.stats.wordFetchCalls, 0);
+
+  // Two standalone typo calls 10 s apart build the word map once
+  const firstTypo = await tool.execute({ query: "ezetimbe" });
+  assert.equal(firstTypo.ok, true);
+  assert.equal(firstTypo.total, 1);
+  assert.deepEqual(firstTypo.corrected, { ezetimbe: "ezetimibe" });
+  assert.equal(runtime.stats.wordFetchCalls, 1);
+  assert.equal(timers.size, 1);
+
+  fakeClock.advance(10_000);
+  const secondTypo = await tool.execute({ query: "cholestrol" });
+  assert.equal(secondTypo.ok, true);
+  assert.equal(secondTypo.total, 1);
+  assert.deepEqual(secondTypo.corrected, { cholestrol: "cholesterol" });
+  assert.equal(runtime.stats.wordFetchCalls, 1, "reused word map 10 s later");
+  assert.equal(timers.size, 1);
+
+  // 61 s later: evicted and rebuilt
+  fakeClock.advance(61_000);
+  assert.equal(timers.size, 0);
+  const thirdTypo = await tool.execute({ query: "ezetimbe" });
+  assert.equal(thirdTypo.ok, true);
+  assert.deepEqual(thirdTypo.corrected, { ezetimbe: "ezetimibe" });
+  assert.equal(runtime.stats.wordFetchCalls, 2, "rebuilt word map 61 s later");
 });
