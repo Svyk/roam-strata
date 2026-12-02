@@ -445,19 +445,23 @@ test("near misses render the muted heading, · without word on path lines, and 0
 
   const input = findByClass(handle.dialog, "strata-input")[0];
 
-  // Variant 1: all words exist, none gathers all 4
+  // Variant 1: zero exact results -> v0.3.1 merged near misses (closest: true)
   nextResponse = {
     cancelled: false,
     query: makeQuery({ include: ["pepper", "salt", "steak", "garlic"], exclude: [], ignored: [] }),
     levels: 4,
     total: 2,
+    exactTotal: 2,
+    formTotal: 0,
     closest: true,
+    weak: false,
     missing: [],
     missingTerms: [],
     results: [
       { ...makeItem("b1", "pepper salt garlic"), without: "steak" },
       { ...makeItem("b2", "pepper steak garlic"), path: [], without: "salt" },
     ],
+    groups: [],
     hasMore: false,
     loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 2 }),
   };
@@ -471,22 +475,27 @@ test("near misses render the muted heading, · without word on path lines, and 0
   assert.equal(textOf(status1), "pepper salt steak garlic · 0 results · 2 close");
   const heading1 = findByClass(handle.dialog, "strata-closest-heading")[0];
   assert.equal(heading1.textContent, "No block gathers all 4 words. Closest, each missing one:");
+  assert.equal(findByClass(handle.dialog, "strata-groups-heading").length, 0);
   const paths1 = findByClass(handle.dialog, "strata-path");
   assert.equal(textOf(paths1[0]), "Notes · without steak");
   assert.equal(textOf(paths1[1]), "without salt");
 
-  // Variant 2: one word absent everywhere
+  // Variant 2: one word absent everywhere -> v0.3.1 closest with missing-word sentence
   nextResponse = {
     cancelled: false,
     query: makeQuery({ include: ["pepper", "salt", "zzq"], exclude: [], ignored: [] }),
     levels: 4,
     total: 1,
+    exactTotal: 1,
+    formTotal: 0,
     closest: true,
+    weak: false,
     missing: [2],
     missingTerms: ["zzq"],
     results: [
       { ...makeItem("b3", "pepper salt"), without: "zzq" },
     ],
+    groups: [],
     hasMore: false,
     loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 1 }),
   };
@@ -521,6 +530,59 @@ test("near misses render the muted heading, · without word on path lines, and 0
 
   const heading3 = findByClass(handle.dialog, "strata-closest-heading")[0];
   assert.equal(heading3.textContent, 'No "statin" inside the scope. Without it:');
+
+  // Variant 4: weak exact results (< 50 pts) + loadMore + per-word groups -> status shows both, loadMore pages exact before groups
+  nextResponse = {
+    cancelled: false,
+    query: makeQuery({ include: ["alpha", "beta", "sauna"], exclude: [], ignored: [] }),
+    levels: 4,
+    total: 2,
+    exactTotal: 2,
+    formTotal: 0,
+    closest: false,
+    weak: true,
+    missing: [],
+    missingTerms: [],
+    results: [makeItem("ex1", "alpha beta sauna weak 1", { points: 20 })],
+    groups: [
+      {
+        without: "sauna",
+        termIndex: 2,
+        results: [{ ...makeItem("gr1", "alpha beta strong", { points: 2000 }), without: "sauna", terms: ["alpha", "beta", "sauna"] }],
+      },
+    ],
+    hasMore: true,
+    loadMore: async () => ({
+      cancelled: false,
+      results: [makeItem("ex2", "alpha beta sauna weak 2", { points: 10 })],
+      hasMore: false,
+      total: 2,
+      exactTotal: 2,
+      formTotal: 0,
+    }),
+  };
+
+  input.value = "alpha beta sauna";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  const status4 = findByClass(handle.dialog, "strata-status")[0];
+  assert.equal(textOf(status4), "alpha beta sauna · 2 results · 1 group");
+  const groupsHeading4 = findByClass(handle.dialog, "strata-groups-heading")[0];
+  assert.equal(groupsHeading4.textContent, "One word may be off. Each without one word:");
+  const groupHeadings4 = findByClass(handle.dialog, "strata-group-heading");
+  assert.deepEqual(groupHeadings4.map((h) => textOf(h)), ['Without "sauna":']);
+  const dropped4 = findByClass(handle.dialog, "strata-dropped");
+  assert.deepEqual(dropped4.map((d) => d.textContent), ["sauna"]);
+  // ArrowDown moves to Show 50 more, Enter loads ex2 before the group row
+  handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  const rowsAfterLoad = findByClass(handle.dialog, "strata-row");
+  assert.equal(rowsAfterLoad.length, 3);
+  assert.ok(textOf(rowsAfterLoad[1]).includes("weak 2"), "loaded exact row sits before the groups section");
+  assert.ok(textOf(rowsAfterLoad[2]).includes("without sauna"));
 
   handle.close();
 });
@@ -1575,4 +1637,174 @@ test("v0.3.1 the word-forms setting reaches the search options, the pinned refre
   assert.equal(pinned.searches[0].options.uidsOnly, true);
   assert.equal(pinned.searches[0].options.wordForms, false);
   pinned.handle.close();
+});
+
+test("v0.4 auto-apply: distance-1 typo shows first response at once, replaces with corrected results without changing input, supports revert link/Shift+Tab, Tab, and records typed query", async () => {
+  const storage = fakeStorage();
+  const suggestGate = deferred();
+  let suggestCount = 0;
+  const env = openWindow({
+    storage,
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("lowers", "ezetimibe"), { results: [makeItem("b2", "ezetimibe lowers cholesterol")], total: 1, exactTotal: 1 })
+      : { ...makeResponse(words("lowers", "ezetimbe")), total: 0, exactTotal: 0, results: [], missing: [1], missingTerms: ["ezetimbe"] }),
+    session: {
+      async suggest() {
+        suggestCount += 1;
+        if (suggestCount === 1) await suggestGate.promise;
+        return {
+          cancelled: false,
+          suggestions: { ezetimbe: "ezetimibe" },
+          items: [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word", distance: 1, index: 1 }],
+        };
+      },
+    },
+  });
+
+  // First response is shown at once while word map / suggest is pending
+  await runQuery(env, "lowers ezetimbe");
+  assert.equal(env.searches[0].options.autocorrect, false, "UI runs first pass without blocking on word map");
+  assert.equal(env.statusText(), "lowers ezetimbe · 0 results");
+  assert.equal(env.input.value, "lowers ezetimbe");
+
+  // Resolve suggest -> auto-apply re-runs with ezetimibe without modifying input
+  suggestGate.resolve();
+  await flush();
+  await flush();
+  assert.equal(env.input.value, "lowers ezetimbe", "input text is unchanged");
+  assert.equal(env.searches.at(-1).text, "lowers ezetimibe");
+  assert.equal(findByClass(env.handle.dialog, "strata-row").length, 1);
+  assert.equal(
+    env.statusText(),
+    'Showing results for ezetimibe · search "ezetimbe" as typed · 1 result',
+  );
+  const replacedMark = findByClass(findByClass(env.handle.dialog, "strata-status")[0], "strata-mark")[0];
+  assert.equal(replacedMark.textContent, "ezetimibe");
+  assert.ok(replacedMark.classList.contains("strata-t1"), "replaced word uses its color index");
+
+  // Copying ref records the typed query, not the corrected one
+  env.key({ key: "Enter", altKey: true });
+  await flush();
+  const recentRaw = JSON.parse(storage.getItem("strata:recent:G") || "[]");
+  assert.equal(recentRaw[0].query, "lowers ezetimbe");
+
+  // Shift+Tab reverts to original query with auto-fix off until input changes
+  const shiftTab = env.key({ key: "Tab", shiftKey: true });
+  assert.equal(shiftTab.prevented, true);
+  await flush();
+  await flush();
+  assert.equal(env.input.value, "lowers ezetimbe");
+  assert.equal(env.searches.at(-1).text, "lowers ezetimbe");
+  assert.equal(findByClass(env.handle.dialog, "strata-row").length, 0);
+  assert.equal(findByClass(env.handle.dialog, "strata-revert").length, 0);
+
+  // Editing input re-enables auto-fix; clicking revert link also reverts; Tab writes corrected into input
+  env.input.value = "lowers ezetimbe ";
+  env.input.dispatchEvent({ type: "input" });
+  env.key({ key: "Enter" });
+  await flush();
+  await flush();
+  assert.equal(findByClass(env.handle.dialog, "strata-revert").length, 1);
+
+  const tab = env.key({ key: "Tab" });
+  assert.equal(tab.prevented, true);
+  assert.equal(env.input.value.trim(), "lowers ezetimibe");
+  await flush();
+  assert.equal(findByClass(env.handle.dialog, "strata-revert").length, 0);
+  env.handle.close();
+});
+
+test("v0.4 auto-apply: distance-2 suggestions keep offer behavior and click on revert link restores as-typed search", async () => {
+  const dist2 = openWindow({
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("ezetimibe"))
+      : { ...makeResponse(words("ezetmbe")), total: 0, exactTotal: 0, results: [], missing: [0], missingTerms: ["ezetmbe"] }),
+    session: {
+      suggest: async () => ({
+        cancelled: false,
+        suggestions: { ezetmbe: "ezetimibe" },
+        items: [{ term: "ezetmbe", suggestion: "ezetimibe", kind: "word", distance: 2, index: 0 }],
+      }),
+    },
+  });
+  await runQuery(dist2, "ezetmbe");
+  await flush();
+  await flush();
+  assert.equal(dist2.searches.length, 1, "distance-2 never auto-runs");
+  assert.equal(dist2.statusText(), 'ezetmbe · 0 results · no "ezetmbe" · did you mean ezetimibe?');
+  dist2.handle.close();
+
+  // Click on revert link
+  const clickRevert = openWindow({
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("ezetimibe"))
+      : { ...makeResponse(words("ezetimbe")), total: 0, exactTotal: 0, results: [], missing: [0], missingTerms: ["ezetimbe"] }),
+    session: {
+      suggest: async () => ({
+        cancelled: false,
+        suggestions: { ezetimbe: "ezetimibe" },
+        items: [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word", distance: 1, index: 0 }],
+      }),
+    },
+  });
+  await runQuery(clickRevert, "ezetimbe");
+  await flush();
+  await flush();
+  const link = findByClass(clickRevert.handle.dialog, "strata-revert")[0];
+  assert.equal(link.textContent, 'search "ezetimbe" as typed');
+  link.dispatchEvent({ type: "click" });
+  await flush();
+  await flush();
+  assert.equal(clickRevert.searches.at(-1).text, "ezetimbe");
+  assert.equal(findByClass(clickRevert.handle.dialog, "strata-revert").length, 0);
+  clickRevert.handle.close();
+});
+
+test("v0.4 private log: UI records open rank, openedFromGroup, sidebar, copy and close without storing query text", async () => {
+  const storage = fakeStorage();
+  const env = openWindow({
+    storage,
+    settings: { searchLog: true },
+    respond: () => ({
+      cancelled: false,
+      query: makeQuery({ include: ["alpha", "beta", "sauna"], exclude: [], ignored: [] }),
+      levels: 4,
+      total: 1,
+      exactTotal: 1,
+      formTotal: 0,
+      weak: true,
+      missing: [],
+      missingTerms: [],
+      results: [makeItem("ex1", "alpha beta sauna weak", { points: 20 })],
+      groups: [
+        {
+          without: "sauna",
+          termIndex: 2,
+          results: [{ ...makeItem("gr1", "alpha beta strong", { points: 2000 }), without: "sauna", terms: ["alpha", "beta", "sauna"] }],
+        },
+      ],
+      hasMore: false,
+      loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 1 }),
+    }),
+  });
+
+  await runQuery(env, "alpha beta sauna");
+  // Move to rank 2 (the group row) and open in sidebar
+  env.key({ key: "ArrowDown" });
+  env.key({ key: "Enter", shiftKey: true });
+  await flush();
+
+  const raw = storage.getItem("strata:log:G");
+  assert.ok(raw, "log written on open");
+  assert.equal(raw.includes("alpha"), false);
+  assert.equal(raw.includes("sauna"), false);
+  assert.equal(raw.includes("gr1"), false);
+  const entries = JSON.parse(raw);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].opened, true);
+  assert.equal(entries[0].openedRank, 2);
+  assert.equal(entries[0].openedFromGroup, true);
+  assert.equal(entries[0].sidebar, true);
+  assert.equal(entries[0].weak, true);
+  env.handle.close();
 });

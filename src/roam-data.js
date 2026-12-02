@@ -1,3 +1,5 @@
+import { isPatternTerm } from "./query.js";
+
 const EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
 
 const REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
@@ -35,6 +37,9 @@ const PULL_PATTERN =
   "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
 
 export function escapeTermPattern(term) {
+  if (isPatternTerm(term)) {
+    return `(?i)${term.pattern}`;
+  }
   return `(?i)${String(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
 }
 

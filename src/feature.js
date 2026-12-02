@@ -1,4 +1,5 @@
 import { frecencyKey, frecencyScores, loadFrecency } from "./frecency.js";
+import { clearLog, createSearchLogger, loadLog, logKey, summarizeLog } from "./log.js";
 import { createRevealController } from "./reveal.js";
 import { createRoamDataAdapter } from "./roam-data.js";
 import { createSearchSession } from "./search.js";
@@ -6,6 +7,35 @@ import { readSettings } from "./settings.js";
 import { createSearchWindow } from "./ui.js";
 
 export const SEARCH_COMMAND_LABEL = "Strata: Search across blocks";
+export const COPY_STATS_COMMAND_LABEL = "Strata: Copy search stats";
+export const CLEAR_LOG_COMMAND_LABEL = "Strata: Clear search log";
+
+async function copyStatsText(text) {
+  const win = globalThis.window;
+  if (win?.navigator?.clipboard?.writeText) {
+    try {
+      await win.navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy execCommand copy.
+    }
+  }
+  const doc = globalThis.document;
+  if (!doc?.createElement || !doc.body) return false;
+  let area = null;
+  try {
+    area = doc.createElement("textarea");
+    area.value = text;
+    area.className = "strata-clipboard";
+    doc.body.append(area);
+    area.select();
+    return typeof doc.execCommand === "function" ? doc.execCommand("copy") : false;
+  } catch {
+    return false;
+  } finally {
+    area?.remove();
+  }
+}
 
 export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaAPI } = {}) {
   let activeWindow = null;
@@ -31,6 +61,12 @@ export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaA
       return null;
     }
   }
+
+  const searchLogger = createSearchLogger({
+    getStorage,
+    getKey: () => logKey(graphName()),
+    isEnabled: () => Boolean(readSettings(extensionAPI).searchLog),
+  });
 
   function getFrecency() {
     const storage = getStorage();
@@ -75,6 +111,7 @@ export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaA
       settingsApi: extensionAPI.settings,
       graphName: graphName(),
       reveal,
+      searchLogger,
       onClose: () => {
         activeWindow = null;
       },
@@ -89,8 +126,26 @@ export async function installStrataFeature({ extensionAPI, lifecycle, roamAlphaA
     },
   });
 
+  await lifecycle.command(extensionAPI.ui.commandPalette, {
+    label: COPY_STATS_COMMAND_LABEL,
+    callback: async () => {
+      searchLogger.flush();
+      const entries = loadLog(getStorage(), logKey(graphName()));
+      await copyStatsText(JSON.stringify(summarizeLog(entries), null, 2));
+    },
+  });
+
+  await lifecycle.command(extensionAPI.ui.commandPalette, {
+    label: CLEAR_LOG_COMMAND_LABEL,
+    callback: () => {
+      searchLogger.reset();
+      clearLog(getStorage(), logKey(graphName()));
+    },
+  });
+
   lifecycle.add(() => {
     closeWindow();
+    searchLogger.reset();
     reveal.clear();
     if (session) {
       session.clearAllCaches();

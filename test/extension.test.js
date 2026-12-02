@@ -42,9 +42,9 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
   await extension.onunload();
   await extension.onunload();
 
-  assert.equal(api.calls.filter(([name]) => name === "command:add").length, 1);
-  assert.equal(api.calls.filter(([name]) => name === "command:remove").length, 1);
-  assert.deepEqual(api.calls.slice(0, 9), [
+  assert.equal(api.calls.filter(([name]) => name === "command:add").length, 3);
+  assert.equal(api.calls.filter(([name]) => name === "command:remove").length, 3);
+  assert.deepEqual(api.calls.slice(0, 12), [
     ["setting:set", "levels", "4"],
     ["setting:set", "search-code", false],
     ["setting:set", "preview", true],
@@ -52,8 +52,11 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
     ["setting:set", "hidden-branches", ""],
     ["setting:set", "reveal", true],
     ["setting:set", "word-forms", true],
+    ["setting:set", "search-log", false],
     ["panel:create", "Strata"],
     ["command:add", "Strata: Search across blocks"],
+    ["command:add", "Strata: Copy search stats"],
+    ["command:add", "Strata: Clear search log"],
   ]);
 });
 
@@ -64,8 +67,8 @@ test("a second load disposes the previous runtime before registering again", asy
   await extension.onload({ extensionAPI: firstApi, extension: { version: "one" } });
   const cleanup = await extension.onload({ extensionAPI: secondApi, extension: { version: "two" } });
 
-  assert.equal(firstApi.calls.filter(([name]) => name === "command:remove").length, 1);
-  assert.equal(secondApi.calls.filter(([name]) => name === "command:add").length, 1);
+  assert.equal(firstApi.calls.filter(([name]) => name === "command:remove").length, 3);
+  assert.equal(secondApi.calls.filter(([name]) => name === "command:add").length, 3);
   await cleanup();
 });
 
@@ -79,6 +82,7 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
     hiddenBranches: [],
     reveal: true,
     wordForms: true,
+    searchLog: false,
   });
 
   const offApi = {
@@ -111,6 +115,7 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
     "hidden-branches",
     "reveal",
     "word-forms",
+    "search-log",
   ]);
   assert.equal(panel.settings[3].name, "Follow block references");
   assert.equal(panel.settings[3].action.type, "switch");
@@ -121,8 +126,11 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
   assert.equal(panel.settings[6].name, "Match other word forms");
   assert.equal(panel.settings[6].description, "When a word is typed in another form, also show results with its stem, after the exact ones.");
   assert.equal(panel.settings[6].action.type, "switch");
+  assert.equal(panel.settings[7].name, "Keep a private search log");
+  assert.equal(panel.settings[7].action.type, "switch");
   assert.deepEqual(panel.settings[0].action.items, ["2", "3", "4", "5", "6", "7", "8"]);
   assert.equal(readSettings({ settings: { get: (id) => (id === "word-forms" ? false : null) } }).wordForms, false);
+  assert.equal(readSettings({ settings: { get: (id) => (id === "search-log" ? true : null) } }).searchLog, true);
 });
 
 test("hidden branches parse commas, bracketed titles with commas, blanks and repeats", () => {
@@ -155,6 +163,72 @@ test("load publishes the registry entry and version flag, and unload removes bot
 
     assert.equal("__ROAM_STRATA_VERSION" in fakeWindow, false);
     assert.equal("roam-strata" in fakeWindow.RoamExtensionTools, false);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+test("v0.4 commands: Copy search stats copies JSON summary + entries and Clear search log empties it", async () => {
+  const previousWindow = globalThis.window;
+  const store = new Map();
+  let copiedText = null;
+  const fakeWindow = {
+    roamAlphaAPI: { graph: { name: "TestGraph" } },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    navigator: {
+      clipboard: {
+        writeText: async (text) => { copiedText = text; },
+      },
+    },
+  };
+  globalThis.window = fakeWindow;
+
+  const commands = new Map();
+  const api = fakeExtensionApi();
+  api.ui.commandPalette.addCommand = async ({ label, callback }) => {
+    commands.set(label, callback);
+    api.calls.push(["command:add", label]);
+    return null;
+  };
+
+  store.set("strata:log:TestGraph", JSON.stringify([
+    {
+      at: 100,
+      words: 2,
+      phrases: 0,
+      refs: 0,
+      scopes: 0,
+      excludes: 0,
+      total: 3,
+      exactTotal: 3,
+      formTotal: 0,
+      weak: false,
+      corrected: false,
+      opened: true,
+      openedRank: 1,
+      openedFromGroup: false,
+      sidebar: false,
+      copied: false,
+      rephrased: false,
+    },
+  ]));
+
+  try {
+    const cleanup = await extension.onload({ extensionAPI: api, extension: { version: "0.4.0" } });
+    await commands.get("Strata: Copy search stats")();
+    const parsed = JSON.parse(copiedText);
+    assert.equal(parsed.summary.entries, 1);
+    assert.equal(parsed.summary.shareOpened, 1);
+    assert.equal(parsed.entries.length, 1);
+
+    await commands.get("Strata: Clear search log")();
+    assert.equal(store.has("strata:log:TestGraph"), false);
+    await cleanup();
   } finally {
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { makePatternStem } from "../src/query.js";
 import {
   buildPath,
   findTextMatches,
@@ -354,4 +355,27 @@ test("findTextMatches finds case-insensitive matches across nodes, applies clean
   assert.equal(term1.length, 400);
   assert.equal(term0[399].node, 399);
   assert.equal(term1[399].node, 399);
+});
+
+test("v0.4: highlightSegments, snippetWindow and findTextMatches match pattern needles case-insensitively and keep user regex literal", () => {
+  const stud = makePatternStem("stud");
+  const segments = highlightSegments("Study of studies, studied by student in studio", ["sleep", stud]);
+  assert.deepEqual(
+    segments.filter((s) => s.match).map((s) => [s.text, s.term]),
+    [["Study", 1], ["studie", 1], ["studie", 1]],
+  );
+
+  // User-typed literal string with regex syntax is NEVER evaluated as regex
+  const literal = highlightSegments("Study of studies", ["stud(?:y|ie)"]);
+  assert.deepEqual(literal, [{ text: "Study of studies", match: false }]);
+
+  const longText = `${"alpha ".repeat(30)}Case Study results${" omega".repeat(30)}`;
+  const snippet = snippetWindow(longText, [stud], 50);
+  assert.ok(snippet.includes("Study"), `expected Study in "${snippet}"`);
+
+  const matches = findTextMatches(["Case Study", "Two studies", "A student"], ["other", stud]);
+  assert.deepEqual(matches, [
+    { node: 0, start: 5, end: 10, term: 1 },
+    { node: 1, start: 4, end: 10, term: 1 },
+  ]);
 });

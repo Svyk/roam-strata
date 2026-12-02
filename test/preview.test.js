@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { makePatternStem } from "../src/query.js";
 import { createPreviewController } from "../src/preview.js";
 
 function deferred() {
@@ -755,5 +756,53 @@ test("mounted preview with zero findings leaves counter strip empty and register
   assert.equal(controller.nextFinding(), false);
   assert.equal(controller.prevFinding(), false);
 
+  controller.destroy();
+});
+
+test("v0.4: preview highlights pattern stems and mounts extra evidence matching a pattern stem", async () => {
+  const env = createHighlightTestEnv();
+  const stud = makePatternStem("stud");
+  const rendered = [];
+
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ uid, el }) {
+          rendered.push(uid);
+          if (uid === "b1") {
+            el.append(createTextNode("Sleep protocol", 100));
+          } else if (uid === "ev2") {
+            el.append(createTextNode("Cohort study findings", 200));
+          }
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  controller.show(
+    {
+      uid: "b1",
+      isPage: false,
+      evidence: [{ uid: "ev2", mark: 1, terms: [stud], viaRef: false }],
+    },
+    ["sleep", stud],
+  );
+  await wait(30);
+
+  assert.deepEqual(rendered, ["b1", "ev2"]);
+  assert.equal(env.highlights.get("strata-t0").ranges.length, 1);
+  assert.equal(env.highlights.get("strata-t1").ranges.length, 1);
   controller.destroy();
 });
