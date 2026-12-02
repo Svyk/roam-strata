@@ -1,5 +1,5 @@
 import { createComparator, DEFAULT_ORDER, LINK_FAN_IN, rank } from "./engine.js";
-import { applySuggestions, isPatternTerm, parseQuery, termKey } from "./query.js";
+import { applySuggestions, buildSemanticQuery, isPatternTerm, parseQuery, termKey } from "./query.js";
 import {
   bestSuggestion,
   bestTitleSuggestion,
@@ -24,6 +24,23 @@ export const DEFAULT_ROW_BUDGET = 150_000;
 export const WEAK_POINTS = 50;
 export const GROUP_LIMIT = 5;
 export const SINGLE_MISSING_GROUP_LIMIT = 25;
+export const MEANING_K = 25;
+export const MEANING_TOP_STRATA = 10;
+
+// §1.1 gate: weak when there are no Strata rows (zero results or closest-only)
+// or the best Strata result across exact, word-forms and page-link parts scores < WEAK_POINTS.
+export function isWeakForMeaning(response) {
+  if (!response || response.closest) return true;
+  if (!Array.isArray(response.results) || response.results.length === 0) return true;
+  if (typeof response.bestPoints === "number") return response.bestPoints < WEAK_POINTS;
+  if (response.weak) return true;
+  let best = 0;
+  for (let i = 0; i < response.results.length; i += 1) {
+    const pts = response.results[i]?.points;
+    if (typeof pts === "number" && pts > best) best = pts;
+  }
+  return best < WEAK_POINTS;
+}
 
 const WORD_START = /^[\p{L}\p{N}]/u;
 const WORD_END = /[\p{L}\p{N}]$/u;
@@ -342,6 +359,89 @@ function rootPageOf(id, parents) {
     cur = p;
   }
   return cur;
+}
+
+function extractSemanticHitUids(hits) {
+  const out = [];
+  const seen = new Set();
+  if (!Array.isArray(hits)) return out;
+  for (let i = 0; i < hits.length; i += 1) {
+    const hit = hits[i];
+    if (!hit || typeof hit !== "object") continue;
+    let uid = null;
+    if (Array.isArray(hit.topUids) && hit.topUids.length > 0) {
+      if (typeof hit.topUids[0] === "string" && hit.topUids[0].length > 0) {
+        uid = hit.topUids[0];
+      }
+    }
+    if (!uid && typeof hit.uid === "string" && hit.uid.length > 0) {
+      uid = hit.uid;
+    }
+    if (!uid || seen.has(uid)) continue;
+    seen.add(uid);
+    out.push(uid);
+  }
+  return out;
+}
+
+function buildWordExcludedNodes(excludeHits, parentsOf, pageLinkParentsOf, maxLevels, { skip, excludedNodes, scopeNodes }) {
+  const out = new Set();
+  if (!Array.isArray(excludeHits) || excludeHits.length === 0) return out;
+  const hasSkip = skip && skip.size > 0;
+  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
+  const hasScope = Boolean(scopeNodes);
+  const dropHit = (id) => (
+    (hasSkip && skip.has(id))
+    || (hasExcludedNodes && excludedNodes.has(id))
+    || (hasScope && !scopeNodes.has(id))
+  );
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+
+  for (let i = 0; i < excludeHits.length; i += 1) {
+    const raw = excludeHits[i];
+    if (!raw || raw.length === 0) continue;
+    const best = new Map();
+    const queue = [];
+    for (let h = 0; h < raw.length; h += 1) {
+      const hit = raw[h];
+      if (dropHit(hit) || best.has(hit)) continue;
+      best.set(hit, 0);
+      out.add(hit);
+      if (maxLevels > 0) queue.push(hit, 0);
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const node = queue[head++];
+      const nextMark = queue[head++] + 1;
+      const parents = parentsOf(node);
+      if (parents && parents.length > 0) {
+        for (let p = 0; p < parents.length; p += 1) {
+          const parent = parents[p];
+          if (parent === undefined) continue;
+          const prev = best.get(parent);
+          if (prev !== undefined && prev <= nextMark) continue;
+          best.set(parent, nextMark);
+          out.add(parent);
+          if (nextMark < maxLevels) queue.push(parent, nextMark);
+        }
+      }
+      if (hasPageLinks) {
+        const linkParents = pageLinkParentsOf(node);
+        if (linkParents && linkParents.length > 0) {
+          for (let p = 0; p < linkParents.length; p += 1) {
+            const parent = linkParents[p];
+            if (parent === undefined) continue;
+            const prev = best.get(parent);
+            if (prev !== undefined && prev <= nextMark) continue;
+            best.set(parent, nextMark);
+            out.add(parent);
+            if (nextMark < maxLevels) queue.push(parent, nextMark);
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 export function createSearchSession({
@@ -685,6 +785,7 @@ export function createSearchSession({
       formTotal: 0,
       linkTotal: 0,
       window: null,
+      bestPoints: 0,
       closest: false,
       weak: false,
       groups: [],
@@ -707,6 +808,12 @@ export function createSearchSession({
         exactTotal: 0,
         formTotal: 0,
         linkTotal: 0,
+      }),
+      searchMeaning: async () => ({
+        cancelled: false,
+        available: true,
+        results: [],
+        total: 0,
       }),
       ...extra,
     };
@@ -841,6 +948,8 @@ export function createSearchSession({
         autocorrect = true,
         frecency = true,
         uidsOnly = false,
+        byMeaning = false,
+        meaningK = MEANING_K,
         order = DEFAULT_ORDER,
         tzOffsetMinutes: callTzOffset = tzOffsetMinutes,
         isCancelled: externalCancelled = null,
@@ -1151,6 +1260,7 @@ export function createSearchSession({
         let linkRaw = linkOnly.length;
         let isClosest = false;
         let isWeak = false;
+        const bestStrataPoints = activeResults.reduce((best, item) => (item.points > best ? item.points : best), 0);
 
         if (activeResults.length === 0) {
           if (terms.length >= 3 && effectiveMissing.length <= 1) {
@@ -1184,8 +1294,7 @@ export function createSearchSession({
             }
           }
         } else if (terms.length >= 3) {
-          const bestPoints = activeResults.reduce((best, item) => (item.points > best ? item.points : best), 0);
-          isWeak = bestPoints < WEAK_POINTS;
+          isWeak = bestStrataPoints < WEAK_POINTS;
         }
 
         const activeRawTotal = activeResults.length;
@@ -1393,6 +1502,7 @@ export function createSearchSession({
 
         const resolved = totals();
         const resolvedTotal = resolved.total;
+        const bestPoints = resolvedTotal === 0 || isClosest ? 0 : bestStrataPoints;
         const query = ignoredExtra.length > 0
           ? { ...parsed, ignored: [...parsed.ignored, ...ignoredExtra] }
           : parsed;
@@ -1422,6 +1532,125 @@ export function createSearchSession({
           .filter((t, i) => t.kind === "ref" && termIds[i] === null)
           .map((t) => t.title);
 
+        let wordExcludedCache = null;
+        const searchMeaning = async ({
+          k = MEANING_K,
+          skipUids = undefined,
+          isCancelled: callCancelled = null,
+        } = {}) => {
+          const stopped = () => isCancelled() || (typeof callCancelled === "function" && Boolean(callCancelled()));
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+          if (uidsOnly) return { cancelled: false, available: true, results: [], total: 0 };
+
+          const semanticStr = buildSemanticQuery(parsed);
+          if (semanticStr.length === 0) {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+          if (typeof adapter.semanticSearch !== "function") {
+            return { cancelled: false, available: false, results: [], total: 0 };
+          }
+          if (typeof adapter.semanticSearchEnabled === "function" && !adapter.semanticSearchEnabled()) {
+            return { cancelled: false, available: false, results: [], total: 0 };
+          }
+
+          let raw;
+          try {
+            raw = await adapter.semanticSearch(semanticStr, { k });
+          } catch {
+            return { cancelled: false, available: false, results: [], total: 0 };
+          }
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+
+          const available = Array.isArray(raw) ? true : raw?.available !== false;
+          if (!available) return { cancelled: false, available: false, results: [], total: 0 };
+
+          const hits = Array.isArray(raw) ? raw : (Array.isArray(raw?.hits) ? raw.hits : []);
+          const hitUids = extractSemanticHitUids(hits);
+          if (hitUids.length === 0) {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+
+          const skipUidSet = skipUids === undefined
+            ? new Set(
+              bestPoints < WEAK_POINTS || isClosest || resolvedTotal === 0
+                ? []
+                : firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid),
+            )
+            : new Set(skipUids || []);
+
+          const candidateUids = hitUids.filter((uid) => !skipUidSet.has(uid));
+          if (candidateUids.length === 0 || typeof adapter.uidsToIds !== "function") {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+
+          const uidToId = await adapter.uidsToIds(candidateUids);
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+
+          if (excludeHits.length > 0 && wordExcludedCache === null) {
+            wordExcludedCache = buildWordExcludedNodes(
+              excludeHits,
+              parentsOf,
+              pageLinkParentsOf,
+              maxLevels,
+              { skip, excludedNodes, scopeNodes },
+            );
+          }
+
+          const keptIds = [];
+          const seenIds = new Set();
+          for (let i = 0; i < candidateUids.length; i += 1) {
+            const id = uidToId.get(candidateUids[i]);
+            if (id === undefined || id === null || seenIds.has(id)) continue;
+            if (skip && skip.has(id)) continue;
+            if (scopeNodes && !scopeNodes.has(id)) continue;
+            if (excludedNodes.has(id)) continue;
+            if (wordExcludedCache && wordExcludedCache.has(id)) continue;
+            seenIds.add(id);
+            keptIds.push(id);
+          }
+
+          if (keptIds.length === 0) {
+            return { cancelled: false, available: true, results: [], total: 0 };
+          }
+
+          const idsToPull = collectIdsForSlice(
+            keptIds.map((id) => ({ id, evidence: [], marks: [] })),
+            parentsSnapshot,
+          );
+          const nodeById = await adapter.pullNodes(idsToPull);
+          if (stopped()) return { cancelled: true, available: true, results: [], total: 0 };
+
+          const models = [];
+          for (let i = 0; i < keptIds.length; i += 1) {
+            const id = keptIds[i];
+            const node = nodeById.get(id);
+            if (!node || !node.uid || skipUidSet.has(node.uid)) continue;
+            if (window) {
+              const nodeTime = Number(node.time) || 0;
+              const inTime = isTimeInWindow(nodeTime, window);
+              const dailyDate = dailyPageDates?.get(rootPageOf(id, parentsSnapshot));
+              const inDaily = dailyDate ? isDailyDateInWindow(dailyDate, window, callTzOffset) : false;
+              if (!inTime && !inDaily) continue;
+            }
+            const path = buildPath(id, parentOf, nodeById);
+            models.push({
+              uid: node.uid,
+              isPage: Boolean(node.isPage),
+              pageTitle: node.pageTitle || (path[0]?.text ?? ""),
+              pageUid: node.pageUid || (path[0]?.uid ?? ""),
+              text: node.text,
+              path,
+              points: null,
+              marks: [],
+              evidence: [],
+              without: null,
+              byMeaning: true,
+            });
+          }
+
+          return { cancelled: false, available: true, results: models, total: models.length };
+        };
+
         return {
           cancelled: false,
           query,
@@ -1431,6 +1660,7 @@ export function createSearchSession({
           formTotal: resolved.formTotal,
           linkTotal: resolved.linkTotal,
           window,
+          bestPoints,
           closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
           groups,
@@ -1447,6 +1677,7 @@ export function createSearchSession({
           ...(topUids ? { topUids } : {}),
           hasMore: !uidsOnly && cursor < activeResults.length,
           loadMore,
+          searchMeaning,
         };
       }
 
@@ -1454,6 +1685,7 @@ export function createSearchSession({
         const first = await runPass(queryText);
         if (!first || first.cancelled) return { cancelled: true };
 
+        let finalResponse = first;
         if (autocorrect && !uidsOnly && ownTargets && ownTargets.length > 0) {
           const wordTargets = ownTargets.filter(
             (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term),
@@ -1484,14 +1716,28 @@ export function createSearchSession({
                   ownTargets = null;
                   const fixed = await runPass(correctedQuery);
                   if (!fixed || fixed.cancelled) return { cancelled: true };
-                  return { ...fixed, corrected };
+                  finalResponse = { ...fixed, corrected };
                 }
               }
             }
           }
         }
 
-        return first;
+        if (byMeaning && !uidsOnly && typeof finalResponse.searchMeaning === "function") {
+          const skipUids = finalResponse.closest
+            ? []
+            : finalResponse.results.map((item) => item.uid);
+          const meaningOut = await finalResponse.searchMeaning({ k: meaningK, skipUids });
+          if (meaningOut.cancelled || isCancelled()) return { cancelled: true };
+          return {
+            ...finalResponse,
+            meaning: meaningOut.results,
+            meaningTotal: meaningOut.total,
+            meaningAvailable: meaningOut.available,
+          };
+        }
+
+        return finalResponse;
       } finally {
         if (standalone) {
           activeStandalone -= 1;

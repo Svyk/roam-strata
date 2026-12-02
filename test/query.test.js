@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   applySuggestions,
+  buildSemanticQuery,
   isPatternTerm,
   makePatternStem,
   parseQuery as parseFull,
@@ -422,4 +423,22 @@ test("v0.5: parseQuery parses after:, before:, during:, and last: time filters a
     applySuggestions("ezetimbe AFTER:2024-02-29 LAST:2W", [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word" }]),
     "ezetimibe AFTER:2024-02-29 LAST:2W",
   );
+});
+
+test("v0.6: buildSemanticQuery keeps plain words and phrases, strips ref brackets, and drops scopes, exclusions, and time tokens", () => {
+  assert.equal(buildSemanticQuery("how to calm down before sleep"), "how to calm down before sleep");
+  assert.equal(buildSemanticQuery('"black pepper" salt -garlic in:[[Recipes]] last:30d'), "black pepper salt");
+  assert.equal(buildSemanticQuery('[[Peter Attia]] longevity -statins -[[Drafts]] in:[[Health]] after:2026-01 before:2026-12 during:2026-11'), "Peter Attia longevity");
+  assert.equal(buildSemanticQuery("#sleep #[[Deep Work]] -\"bad habit\" in:#notes after:bad-date"), "sleep Deep Work");
+  assert.equal(buildSemanticQuery("[[Notes on [[Book]]]] review"), "Notes on Book review");
+  assert.equal(buildSemanticQuery("in:[[Recipes]] -salt -[[Private]] last:7d"), "");
+  assert.equal(buildSemanticQuery(""), "");
+  const parsed = parseFull("[[Sleep]] circadian -coffee in:[[Health]] during:2026-11");
+  const built = buildSemanticQuery(parsed);
+  assert.equal(built, "Sleep circadian");
+  assert.equal(built.includes("[["), false);
+  assert.equal(built.includes("]]"), false);
+  assert.equal(built.includes("in:"), false);
+  assert.equal(built.includes("-coffee"), false);
+  assert.equal(built.includes("during:"), false);
 });

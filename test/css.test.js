@@ -127,6 +127,8 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     ".strata-closest-heading",
     ".strata-groups-heading",
     ".strata-group-heading",
+    ".strata-meaning-heading",
+    ".strata-meaning-mark",
     ".strata-dropped",
   ]) {
     assert.ok(selectors.includes(name), `expected ${name}`);

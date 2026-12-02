@@ -4,6 +4,14 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+### Added
+
+- `By meaning:` section (v0.6): 600 ms after typing settles in the open search window (never for `uidsOnly` pinned refreshes), Strata queries `roamAlphaAPI.data.async.semanticSearch` (`k = 25`) with the query's plain words and phrases (stripping `[[...]]` brackets and never sending scopes, exclusions, or time tokens). Results arrive asynchronously without moving selection or scroll position (if a row below the insertion point is selected, it stays selected and stays in view). On a weak search — no Strata rows (zero results or near-miss/closest-only), or best Strata result `points < 50` across exact, word-forms, and page-link parts together — `By meaning:` is inserted at the top of the list (before Strata rows, any near-miss/closest heading, and weak groups, skipping no Strata rows above it); otherwise it is inserted after the first 10 Strata rows (or after all Strata rows when fewer), with Strata rows 11+ (exact, word forms, page links, groups) following below. Chunk hits use the first uid of `topUids`; hits already shown above are skipped; and scopes, exclusions, hidden branches, time windows, and code-block skip apply via the search's existing sets. Shows up to 10 rows with **Show more by meaning** for the rest of the 25, marks rows `≈` with no points, updates the status line with `· N by meaning`, and notes `by meaning: off` once per window when semantic search is unavailable (disabled, signed out, or throws; any truthy `roamAlphaAPI.data.semanticSearchEnabled` is treated as enabled and calls are try/caught).
+- Setting **Search by meaning** (`search-by-meaning`, switch, default on).
+- Private search log gains `meaningCount`, `openedFromMeaning`, and `shareOpenedFromMeaning` in summary output (still no query text, uids, or titles).
+- `strata_search` AI tool gains optional `by_meaning` (boolean, default `false`) returning `meaning: [{ uid, type, page, path, text }]`.
+- Live paraphrase evaluation script `scripts/eval/live.mjs` over CDP (injects built `extension.js` from a Blob URL with `__test: true` hook `window.__STRATA_TEST__`, scores Strata rows, semantic only, and the displayed layout matching the weak-first / else-after-10 rule with subtree-within-4-levels matching, unloads and restores replaced globals, prints only metrics) plus offline `--scenarios paraphrase --paraphrase <file>` support in `scripts/eval/run.mjs`.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

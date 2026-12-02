@@ -33,6 +33,32 @@ Adds to `docs/spec-v0.5.md`. Version `0.6.0`.
 - Setting **Search by meaning** (default on). Pinned refreshes and the private log ignore this section except
   `log.openedFromMeaning`.
 
+### §1.1 amendment after live eval
+
+Live evaluation of `scripts/eval/live.mjs` inside Roam on the user's graph (40 paraphrase queries, 60 exact-word
+queries) compared placement layouts per query:
+
+| layout | paraphrase S@10 / MRR | exact S@10 / MRR |
+|---|---|---|
+| Strata only | 3 % / 0.025 | 88 % / 0.594 |
+| meaning after row 10 | 28 % / 0.141 | 88 % / 0.593 |
+| meaning after row 3 | 35 % / 0.152 | 80 % / 0.584 |
+| **weak → meaning first, else after row 10** | **33 % / 0.187** | **88 % / 0.585** |
+
+A search is **weak** when it has no Strata rows (zero results, or near-miss/closest-only) or its best Strata
+result has `points < 50` (the v0.4 `WEAK_POINTS` gate across exact, word-forms, and page-link parts together; this
+held for 50 % of paraphrase queries and 3 % of exact ones).
+
+- For a weak search, the `By meaning:` section is inserted at the top of the list — before the Strata rows,
+  before any near-miss/closest heading and weak groups (with no Strata rows shown above it, none are skipped from
+  `By meaning:`).
+- Otherwise (best Strata result `points >= 50`), it is inserted after row 10 (or after all Strata rows when
+  fewer) as in §1.
+- Everything else is unchanged: arrival does not move the user's selection or view; if the user has already moved
+  the selection (or any row below the insertion point is selected) when it arrives, keep that row selected and
+  keep it in view.
+- `scripts/eval/live.mjs` layout mode follows the same rule so its `layout` line matches the window.
+
 ## 2. AI tool
 
 `strata_search` gains an optional parameter `by_meaning` (boolean, default false; costs one network call) and
