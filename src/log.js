@@ -23,10 +23,12 @@ function sanitizeEntry(raw) {
     formTotal: num(raw.formTotal),
     meaningCount: num(raw.meaningCount),
     weak: Boolean(raw.weak),
+    nearFirst: Boolean(raw.nearFirst),
     corrected: Boolean(raw.corrected),
     opened: Boolean(raw.opened),
     openedRank: rank,
     openedFromGroup: Boolean(raw.openedFromGroup),
+    openedFromLikely: Boolean(raw.openedFromLikely),
     openedFromMeaning: Boolean(raw.openedFromMeaning),
     sidebar: Boolean(raw.sidebar),
     copied: Boolean(raw.copied),
@@ -119,7 +121,9 @@ export function summarizeLog(entries) {
   let rephrased = 0;
   let corrected = 0;
   let weak = 0;
+  let nearFirst = 0;
   let openedFromGroup = 0;
+  let openedFromLikely = 0;
   let openedFromMeaning = 0;
   const openedRankHistogram = { "1": 0, "2-3": 0, "4-10": 0, "11+": 0 };
 
@@ -136,11 +140,13 @@ export function summarizeLog(entries) {
         else openedRankHistogram["11+"] += 1;
       }
       if (entry.openedFromGroup) openedFromGroup += 1;
+      if (entry.openedFromLikely) openedFromLikely += 1;
       if (entry.openedFromMeaning) openedFromMeaning += 1;
     }
     if (entry.rephrased) rephrased += 1;
     if (entry.corrected) corrected += 1;
     if (entry.weak) weak += 1;
+    if (entry.nearFirst) nearFirst += 1;
   }
 
   return {
@@ -152,7 +158,9 @@ export function summarizeLog(entries) {
       shareRephrased: share(rephrased),
       shareCorrected: share(corrected),
       shareWeak: share(weak),
+      shareNearFirst: share(nearFirst),
       shareOpenedFromGroup: share(openedFromGroup),
+      shareOpenedFromLikely: share(openedFromLikely),
       shareOpenedFromMeaning: share(openedFromMeaning),
     },
     entries: list,
@@ -216,7 +224,15 @@ export function createSearchLogger({
     }
   }
 
-  function noteSearch({ query, total = 0, exactTotal = null, formTotal = 0, weak = false, corrected = false } = {}) {
+  function noteSearch({
+    query,
+    total = 0,
+    exactTotal = null,
+    formTotal = 0,
+    weak = false,
+    nearFirst = false,
+    corrected = false,
+  } = {}) {
     cancelTimer();
     if (!isEnabled()) {
       pending = null;
@@ -244,10 +260,12 @@ export function createSearchLogger({
         formTotal: Math.max(0, Number(formTotal) || 0),
         meaningCount: 0,
         weak: Boolean(weak),
+        nearFirst: Boolean(nearFirst),
         corrected: Boolean(corrected),
         opened: false,
         openedRank: null,
         openedFromGroup: false,
+        openedFromLikely: false,
         openedFromMeaning: false,
         sidebar: false,
         copied: false,
@@ -265,11 +283,12 @@ export function createSearchLogger({
     pending.entry.meaningCount = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
   }
 
-  function noteOpen({ rank = null, sidebar = false, fromGroup = false, fromMeaning = false } = {}) {
+  function noteOpen({ rank = null, sidebar = false, fromGroup = false, fromLikely = false, fromMeaning = false } = {}) {
     if (!isEnabled() || !pending) return;
     pending.entry.opened = true;
     pending.entry.openedRank = typeof rank === "number" && rank >= 1 ? Math.trunc(rank) : null;
     pending.entry.openedFromGroup = Boolean(fromGroup);
+    pending.entry.openedFromLikely = Boolean(fromLikely);
     pending.entry.openedFromMeaning = Boolean(fromMeaning);
     pending.entry.sidebar = Boolean(sidebar);
     flush();

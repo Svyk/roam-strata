@@ -2624,33 +2624,36 @@ test("v0.6 UI §1.1: weak search inserts By meaning first (before Strata rows an
   await flush();
   await flush();
 
-  // Order in listEl: By meaning section FIRST, then s-1, s-2, then weak groups section
-  assert.equal(listEl.children.length, 4);
+  // Order in listEl: By meaning section FIRST (5 rows + Show more), then s-1, s-2, then flattened weak group headings & row
+  assert.equal(listEl.children.length, 6);
   assert.equal(listEl.children[0].classList.contains("strata-meaning-section"), true);
+  assert.equal(findByClass(listEl.children[0], "strata-row").length, 5);
   assert.ok(textOf(listEl.children[1]).includes("alpha beta gamma 1"));
   assert.ok(textOf(listEl.children[2]).includes("alpha beta gamma 2"));
-  assert.equal(listEl.children[3].classList.contains("strata-groups-section"), true);
+  assert.equal(listEl.children[3].classList.contains("strata-groups-heading"), true);
+  assert.equal(listEl.children[4].classList.contains("strata-group-heading"), true);
+  assert.ok(textOf(listEl.children[5]).includes("alpha beta only"));
 
   // Moved selection stayed on s-2 and scrollTop compensated by +340 px
   assert.equal(findByClass(handle.dialog, "strata-row-selected")[0], selectedBefore);
   assert.equal(listEl.scrollTop, 460);
 
-  // ArrowUp once -> s-1; ArrowUp again -> Show more by meaning (index 10)
+  // ArrowUp once -> s-1; ArrowUp again -> Show more by meaning (index 5)
   handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowUp" });
   assert.ok(textOf(findByClass(handle.dialog, "strata-row-selected")[0]).includes("alpha beta gamma 1"));
   handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowUp" });
   assert.equal(findByClass(handle.dialog, "strata-row-selected")[0]?.textContent, "Show more by meaning");
 
-  // Press Enter on Show more by meaning -> expands to 12 meaning rows and selects meaning item 11
+  // Press Enter on Show more by meaning -> expands to 12 meaning rows and selects meaning item 6
   handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
   await flush();
   assert.equal(findByClass(listEl.children[0], "strata-row").length, 12);
-  assert.ok(textOf(findByClass(handle.dialog, "strata-row-selected")[0]).includes("meaning item 11"));
+  assert.ok(textOf(findByClass(handle.dialog, "strata-row-selected")[0]).includes("meaning item 6"));
 
-  // Shift+Enter opens meaning item 11 in right sidebar
+  // Shift+Enter opens meaning item 6 in right sidebar
   handle.dialog.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: true });
   await flush();
-  assert.deepEqual(openedSidebar, [{ window: { type: "block", "block-uid": "m-11" } }]);
+  assert.deepEqual(openedSidebar, [{ window: { type: "block", "block-uid": "m-6" } }]);
   handle.close();
 });
 
@@ -2814,5 +2817,597 @@ test("v0.6 UI §1.1: near-miss (closest) inserts By meaning before closest headi
   assert.ok(textOf(listEl.children[0]).includes("strong one"));
   assert.ok(textOf(listEl.children[1]).includes("strong two"));
   assert.equal(listEl.children[2].classList.contains("strata-meaning-section"), true);
+  handle.close();
+});
+
+test("v0.6.1 §1 & §2 UI: weak search with nearFirst renders Likely without heading first, splits block at row 5 without repeating heading, shows 5 meaning rows, preserves selection/scroll and logs openedFromLikely/nearFirst", async () => {
+  const { doc, win } = createStubDom();
+  const storage = fakeStorage();
+  const openedMain = [];
+  const roamApi = {
+    ui: {
+      mainWindow: {
+        openBlock: (arg) => openedMain.push(arg),
+      },
+    },
+  };
+
+  const leadRows = [1, 2, 3].map((i) => ({
+    uid: `lead-${i}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `alpha beta lead ${i}`,
+    path: [{ uid: "pg", text: "P" }],
+    points: 2000 - i,
+    marks: [0, 0],
+    evidence: [],
+    without: "sauna",
+    likely: true,
+    terms: ["alpha", "beta", "sauna"],
+  }));
+  const weakResult = {
+    uid: "weak-1",
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: "alpha beta sauna weak match",
+    path: [],
+    points: 30,
+    marks: [2, 2, 2],
+    evidence: [],
+  };
+  const groupRowsA = [1, 2, 3].map((i) => ({
+    uid: `ga-${i}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `beta sauna group A ${i}`,
+    path: [],
+    points: 1000 - i,
+    marks: [0, 0],
+    evidence: [],
+    without: "alpha",
+    terms: ["alpha", "beta", "sauna"],
+  }));
+  const groupRowsB = [1, 2].map((i) => ({
+    uid: `gb-${i}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `alpha sauna group B ${i}`,
+    path: [],
+    points: 500 - i,
+    marks: [0, 0],
+    evidence: [],
+    without: "beta",
+    terms: ["alpha", "beta", "sauna"],
+  }));
+  const semRows = Array.from({ length: 8 }, (_, i) => ({
+    uid: `m-${i + 1}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `meaning item ${i + 1}`,
+    path: [{ uid: "pg", text: "P" }],
+    points: null,
+    marks: [],
+    evidence: [],
+    byMeaning: true,
+  }));
+
+  const semDeferred = deferred();
+  const skipArgs = [];
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: {
+          include: ["alpha", "beta", "sauna"],
+          exclude: [],
+          refInclude: [],
+          refExclude: [],
+          scopes: [],
+          timeFilters: [],
+          terms: [
+            { kind: "word", term: "alpha" },
+            { kind: "word", term: "beta" },
+            { kind: "word", term: "sauna" },
+          ],
+          ignored: [],
+        },
+        levels: 4,
+        total: 1,
+        exactTotal: 1,
+        formTotal: 0,
+        linkTotal: 0,
+        window: null,
+        bestPoints: 30,
+        closest: false,
+        weak: true,
+        oddWord: { index: 2, term: "sauna" },
+        likely: leadRows,
+        searchSurprise: 14.5,
+        nearFirst: true,
+        groups: [
+          { without: "alpha", termIndex: 0, results: groupRowsA },
+          { without: "beta", termIndex: 1, results: groupRowsB },
+        ],
+        corrected: {},
+        missing: [],
+        missingTerms: [],
+        missingScopes: [],
+        missingFiltered: [],
+        unresolvedRefs: [],
+        scopes: [],
+        hidden: [],
+        terms: ["alpha", "beta", "sauna"],
+        results: [weakResult],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        async searchMeaning(opts) {
+          skipArgs.push(opts.skipUids);
+          return semDeferred.promise;
+        },
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi,
+    searchSession,
+    storage,
+    graphName: "TestG",
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, searchByMeaning: true, searchLog: true }),
+    meaningDelayMs: 15,
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  const listEl = findByClass(handle.dialog, "strata-list")[0];
+  listEl.scrollTop = 100;
+
+  input.value = "alpha beta sauna";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  await flush();
+
+  // Before meaning arrives: lead heading + 3 lead rows + weak result + groups intro + group A heading + 3 rows + group B heading + 2 rows
+  const likelyHeading = listEl.children[0];
+  assert.equal(textOf(likelyHeading), 'Likely without "sauna":');
+  const droppedSpan = findByClass(likelyHeading, "strata-dropped")[0];
+  assert.ok(droppedSpan, "odd word in lead heading is struck through");
+  assert.equal(droppedSpan.textContent, "sauna");
+  assert.equal(droppedSpan.classList.contains("strata-t2"), true);
+
+  // Move selection to ga-2 (6th near-side row, index 5 — below the row-5 split point!)
+  for (let i = 0; i < 5; i += 1) {
+    handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  }
+  const selectedBefore = findByClass(handle.dialog, "strata-row-selected")[0];
+  assert.ok(textOf(selectedBefore).includes("beta sauna group A 2"));
+  let rectCalls = 0;
+  selectedBefore.getBoundingClientRect = () => ({ top: rectCalls++ === 0 ? 180 : 420 });
+
+  await new Promise((r) => setTimeout(r, 35));
+  assert.deepEqual(skipArgs, [["lead-1", "lead-2", "lead-3", "weak-1", "ga-1"]], "nearFirst skips top 5 near-side uids");
+
+  semDeferred.resolve({ cancelled: false, available: true, results: semRows, total: semRows.length });
+  await flush();
+  await flush();
+
+  // Check exact child order in listEl:
+  // 0: Likely without "sauna":
+  // 1..3: lead-1, lead-2, lead-3
+  // 4: weak-1
+  // 5: One word may be off. Each without one word:
+  // 6: Without "alpha":
+  // 7: ga-1   <-- 5th near-side row!
+  // 8: strata-meaning-section (5 rows + Show more by meaning)
+  // 9..10: ga-2, ga-3  <-- split block does NOT repeat Without "alpha":!
+  // 11: Without "beta":
+  // 12..13: gb-1, gb-2
+  assert.equal(listEl.children.length, 14);
+  assert.equal(textOf(listEl.children[0]), 'Likely without "sauna":');
+  assert.ok(textOf(listEl.children[1]).includes("alpha beta lead 1"));
+  assert.ok(textOf(listEl.children[4]).includes("alpha beta sauna weak match"));
+  assert.equal(listEl.children[5].classList.contains("strata-groups-heading"), true);
+  assert.equal(textOf(listEl.children[6]), 'Without "alpha":');
+  assert.ok(textOf(listEl.children[7]).includes("beta sauna group A 1"));
+  assert.equal(listEl.children[8].classList.contains("strata-meaning-section"), true);
+  assert.equal(findByClass(listEl.children[8], "strata-row").length, 5, "weak search shows 5 meaning rows initially");
+  assert.equal(findByClass(listEl.children[8], "strata-more-row")[0]?.textContent, "Show more by meaning");
+  assert.ok(textOf(listEl.children[9]).includes("beta sauna group A 2"), "split block continues without repeating heading");
+  assert.ok(textOf(listEl.children[10]).includes("beta sauna group A 3"));
+  assert.equal(textOf(listEl.children[11]), 'Without "beta":');
+  assert.ok(textOf(listEl.children[12]).includes("alpha sauna group B 1"));
+
+  // Without "alpha": appears exactly ONCE (not repeated after split)
+  const alphaHeadings = listEl.children.filter((el) => textOf(el) === 'Without "alpha":');
+  assert.equal(alphaHeadings.length, 1);
+
+  // Selection stayed on ga-2 and scrollTop compensated by +240 px
+  assert.equal(findByClass(handle.dialog, "strata-row-selected")[0], selectedBefore);
+  assert.equal(listEl.scrollTop, 340);
+
+  // Navigate back to lead-1 (top) and press Enter -> opens lead-1 and logs openedFromLikely: true, nearFirst: true
+  for (let i = 0; i < 11; i += 1) {
+    handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowUp" });
+  }
+  assert.ok(textOf(findByClass(handle.dialog, "strata-row-selected")[0]).includes("alpha beta lead 1"));
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+  assert.deepEqual(openedMain, [{ block: { uid: "lead-1" } }]);
+
+  const logEntries = JSON.parse(storage.getItem("strata:log:TestG") || "[]");
+  assert.equal(logEntries.length, 1);
+  assert.equal(logEntries[0].openedFromLikely, true);
+  assert.equal(logEntries[0].nearFirst, true);
+  assert.equal(logEntries[0].openedFromGroup, false);
+  assert.equal(logEntries[0].openedFromMeaning, false);
+  assert.equal(storage.getItem("strata:log:TestG").includes("sauna"), false);
+  handle.close();
+});
+
+test("v0.6.1 §2 UI: weak search with nearFirst:false puts 5 meaning rows first; non-weak layout stays byte-for-byte identical to 0.6.0", async () => {
+  const serializeDom = (el) => {
+    if (!el) return "";
+    if (el.nodeType === 3 || el.tag === undefined) return String(el.textContent ?? "");
+    const cls = el.className ? ` class="${el.className}"` : "";
+    const role = el.getAttribute?.("role") ? ` role="${el.getAttribute("role")}"` : "";
+    const sel = el.getAttribute?.("aria-selected") ? ` aria-selected="${el.getAttribute("aria-selected")}"` : "";
+    const kids = (el.children || []).map(serializeDom).join("");
+    const text = kids ? kids : String(el.textContent ?? "");
+    return `<${el.tag.toLowerCase()}${cls}${role}${sel}>${text}</${el.tag.toLowerCase()}>`;
+  };
+
+  const { doc, win } = createStubDom();
+  const strata12 = Array.from({ length: 12 }, (_, i) => ({
+    uid: `s-${i + 1}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `strong hit ${i + 1}`,
+    path: [{ uid: "pg", text: "P" }],
+    points: 2000 - i,
+    marks: [0],
+    evidence: [],
+  }));
+  const sem12 = Array.from({ length: 12 }, (_, i) => ({
+    uid: `m-${i + 1}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `meaning hit ${i + 1}`,
+    path: [{ uid: "pg", text: "P" }],
+    points: null,
+    marks: [],
+    evidence: [],
+    byMeaning: true,
+  }));
+
+  let mode = "strong";
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      if (mode === "strong") {
+        return {
+          cancelled: false,
+          query: {
+            include: ["strong"],
+            exclude: [],
+            refInclude: [],
+            refExclude: [],
+            scopes: [],
+            timeFilters: [],
+            terms: [{ kind: "word", term: "strong" }],
+            ignored: [],
+          },
+          levels: 4,
+          total: 12,
+          exactTotal: 12,
+          formTotal: 0,
+          linkTotal: 0,
+          window: null,
+          bestPoints: 2000,
+          closest: false,
+          weak: false,
+          oddWord: null,
+          likely: [],
+          searchSurprise: 0,
+          nearFirst: false,
+          groups: [],
+          corrected: {},
+          missing: [],
+          missingTerms: [],
+          missingScopes: [],
+          missingFiltered: [],
+          unresolvedRefs: [],
+          scopes: [],
+          hidden: [],
+          terms: ["strong"],
+          results: strata12,
+          hasMore: false,
+          loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+          async searchMeaning() {
+            return { cancelled: false, available: true, results: sem12, total: sem12.length };
+          },
+        };
+      }
+      return {
+        cancelled: false,
+        query: {
+          include: ["alpha", "beta", "gamma"],
+          exclude: [],
+          refInclude: [],
+          refExclude: [],
+          scopes: [],
+          timeFilters: [],
+          terms: [
+            { kind: "word", term: "alpha" },
+            { kind: "word", term: "beta" },
+            { kind: "word", term: "gamma" },
+          ],
+          ignored: [],
+        },
+        levels: 4,
+        total: 2,
+        exactTotal: 2,
+        formTotal: 0,
+        linkTotal: 0,
+        window: null,
+        bestPoints: 0,
+        closest: true,
+        weak: false,
+        oddWord: { index: 2, term: "gamma" },
+        likely: [{
+          uid: "l-1",
+          isPage: false,
+          pageTitle: "P",
+          pageUid: "pg",
+          text: "alpha beta lead",
+          path: [],
+          points: 2000,
+          marks: [0, 0],
+          evidence: [],
+          without: "gamma",
+          likely: true,
+          terms: ["alpha", "beta", "gamma"],
+        }],
+        searchSurprise: 4.2,
+        nearFirst: false,
+        groups: [],
+        corrected: {},
+        missing: [],
+        missingTerms: [],
+        missingScopes: [],
+        missingFiltered: [],
+        unresolvedRefs: [],
+        scopes: [],
+        hidden: [],
+        terms: ["alpha", "beta", "gamma"],
+        results: [{
+          uid: "c-1",
+          isPage: false,
+          pageTitle: "P",
+          pageUid: "pg",
+          text: "alpha gamma close",
+          path: [],
+          points: 1000,
+          marks: [0, 0],
+          evidence: [],
+          without: "beta",
+        }],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        async searchMeaning() {
+          return { cancelled: false, available: true, results: sem12, total: sem12.length };
+        },
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, searchByMeaning: true }),
+    meaningDelayMs: 15,
+  });
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  const listEl = findByClass(handle.dialog, "strata-list")[0];
+
+  // 1. Non-weak search: exact 0.6.0 layout (10 Strata rows, By meaning with 10 rows + Show more, Strata rows 11-12)
+  input.value = "strong";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const expectedNonWeak = [
+    ...strata12.slice(0, 10).map((r, i) =>
+      `<div class="strata-row${i === 0 ? " strata-row-selected" : ""}" role="option" aria-selected="${i === 0 ? "true" : "false"}"><div class="strata-path">P</div><div class="strata-line"><span class="strata-mark strata-t0">strong</span> hit ${i + 1}</div></div>`),
+    `<div class="strata-meaning-section"><div class="strata-meaning-heading">By meaning:</div>${
+      sem12.slice(0, 10).map((r, i) =>
+        `<div class="strata-row" role="option" aria-selected="false"><div class="strata-path">P</div><div class="strata-line"><span class="strata-meaning-mark">≈</span>meaning hit ${i + 1}</div></div>`).join("")
+    }<button class="strata-more-row">Show more by meaning</button></div>`,
+    ...strata12.slice(10).map((r, i) =>
+      `<div class="strata-row" role="option" aria-selected="false"><div class="strata-path">P</div><div class="strata-line"><span class="strata-mark strata-t0">strong</span> hit ${i + 11}</div></div>`),
+  ].join("");
+  assert.equal(listEl.children.map(serializeDom).join(""), expectedNonWeak, "non-weak layout is byte-for-byte identical to 0.6.0");
+
+  // 2. Weak search with nearFirst: false -> 5 meaning rows + Show more FIRST, then lead group, then closest
+  mode = "weakLow";
+  input.value = "alpha beta gamma";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(listEl.children.length, 5);
+  assert.equal(listEl.children[0].classList.contains("strata-meaning-section"), true);
+  assert.equal(findByClass(listEl.children[0], "strata-row").length, 5, "weak meaning shows 5 rows initially");
+  assert.equal(findByClass(listEl.children[0], "strata-more-row")[0]?.textContent, "Show more by meaning");
+  assert.equal(textOf(listEl.children[1]), 'Likely without "gamma":');
+  assert.ok(textOf(listEl.children[2]).includes("alpha beta lead"));
+  assert.equal(listEl.children[3].classList.contains("strata-closest-heading"), true);
+  assert.ok(textOf(listEl.children[4]).includes("alpha gamma close"));
+  handle.close();
+});
+
+test("v0.6.1 §2 UI: nearFirst splits closest block at row 5 without repeating heading, and meaning off/empty leaves near side intact without reordering", async () => {
+  const { doc, win } = createStubDom();
+  const leadRows = [1, 2, 3].map((i) => ({
+    uid: `l-${i}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `alpha beta lead ${i}`,
+    path: [],
+    points: 2000 - i,
+    marks: [0, 0],
+    evidence: [],
+    without: "sauna",
+    likely: true,
+    terms: ["alpha", "beta", "sauna"],
+  }));
+  const closestRows = [1, 2, 3, 4].map((i) => ({
+    uid: `c-${i}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `alpha sauna close ${i}`,
+    path: [],
+    points: 1000 - i,
+    marks: [0, 0],
+    evidence: [],
+    without: "beta",
+  }));
+  const semRows = [1, 2, 3, 4, 5, 6].map((i) => ({
+    uid: `m-${i}`,
+    isPage: false,
+    pageTitle: "P",
+    pageUid: "pg",
+    text: `meaning ${i}`,
+    path: [],
+    points: null,
+    marks: [],
+    evidence: [],
+    byMeaning: true,
+  }));
+
+  let semMode = "available";
+  let searchByMeaning = true;
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: {
+          include: ["alpha", "beta", "sauna"],
+          exclude: [],
+          refInclude: [],
+          refExclude: [],
+          scopes: [],
+          timeFilters: [],
+          terms: [
+            { kind: "word", term: "alpha" },
+            { kind: "word", term: "beta" },
+            { kind: "word", term: "sauna" },
+          ],
+          ignored: [],
+        },
+        levels: 4,
+        total: closestRows.length,
+        exactTotal: closestRows.length,
+        formTotal: 0,
+        linkTotal: 0,
+        window: null,
+        bestPoints: 0,
+        closest: true,
+        weak: false,
+        oddWord: { index: 2, term: "sauna" },
+        likely: leadRows,
+        searchSurprise: 13.5,
+        nearFirst: true,
+        groups: [],
+        corrected: {},
+        missing: [],
+        missingTerms: [],
+        missingScopes: [],
+        missingFiltered: [],
+        unresolvedRefs: [],
+        scopes: [],
+        hidden: [],
+        terms: ["alpha", "beta", "sauna"],
+        results: closestRows,
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        async searchMeaning() {
+          if (semMode === "empty") return { cancelled: false, available: true, results: [], total: 0 };
+          return { cancelled: false, available: true, results: semRows, total: semRows.length };
+        },
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, followRefs: true, searchByMeaning }),
+    meaningDelayMs: 15,
+  });
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  const listEl = findByClass(handle.dialog, "strata-list")[0];
+
+  // 1. Closest split at row 5 (l-1, l-2, l-3, c-1, c-2 -> By meaning -> c-3, c-4) without repeating closest heading
+  input.value = "alpha beta sauna";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const closestHeadings = listEl.children.filter((el) => el.classList.contains("strata-closest-heading"));
+  assert.equal(closestHeadings.length, 1, "closest heading not repeated after meaning split");
+  // Expected: [likelyH, l1, l2, l3, closestH, c1, c2, meaningSection, c3, c4]
+  assert.equal(listEl.children.length, 10);
+  assert.equal(listEl.children[4].classList.contains("strata-closest-heading"), true);
+  assert.ok(textOf(listEl.children[6]).includes("alpha sauna close 2"));
+  assert.equal(listEl.children[7].classList.contains("strata-meaning-section"), true);
+  assert.equal(findByClass(listEl.children[7], "strata-row").length, 5);
+  assert.ok(textOf(listEl.children[8]).includes("alpha sauna close 3"));
+  assert.ok(textOf(listEl.children[9]).includes("alpha sauna close 4"));
+  // Status shows total close count including lead rows (3 + 4 = 7)
+  assert.ok(textOf(findByClass(handle.dialog, "strata-status")[0]).includes("0 results · 7 close"));
+
+  // 2. Empty semantic response leaves near side in exact original order without meaning section
+  semMode = "empty";
+  input.value = "alpha beta sauna 2";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(findByClass(handle.dialog, "strata-meaning-section").length, 0);
+  const nearOrder = findByClass(listEl, "strata-row").map((r) => textOf(r));
+  assert.equal(nearOrder.length, 7);
+  assert.ok(nearOrder[0].includes("alpha beta lead 1"));
+  assert.ok(nearOrder[3].includes("alpha sauna close 1"));
+  assert.ok(nearOrder[6].includes("alpha sauna close 4"));
+
+  // 3. By meaning off -> near side alone, lead group first
+  searchByMeaning = false;
+  semMode = "available";
+  input.value = "alpha beta sauna 3";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(findByClass(handle.dialog, "strata-meaning-section").length, 0);
+  assert.equal(textOf(listEl.children[0]), 'Likely without "sauna":');
   handle.close();
 });

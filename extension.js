@@ -1228,10 +1228,12 @@ function sanitizeEntry(raw) {
     formTotal: num(raw.formTotal),
     meaningCount: num(raw.meaningCount),
     weak: Boolean(raw.weak),
+    nearFirst: Boolean(raw.nearFirst),
     corrected: Boolean(raw.corrected),
     opened: Boolean(raw.opened),
     openedRank: rank2,
     openedFromGroup: Boolean(raw.openedFromGroup),
+    openedFromLikely: Boolean(raw.openedFromLikely),
     openedFromMeaning: Boolean(raw.openedFromMeaning),
     sidebar: Boolean(raw.sidebar),
     copied: Boolean(raw.copied),
@@ -1313,7 +1315,9 @@ function summarizeLog(entries) {
   let rephrased = 0;
   let corrected = 0;
   let weak = 0;
+  let nearFirst = 0;
   let openedFromGroup = 0;
+  let openedFromLikely = 0;
   let openedFromMeaning = 0;
   const openedRankHistogram = { "1": 0, "2-3": 0, "4-10": 0, "11+": 0 };
   for (let i = 0; i < list.length; i += 1) {
@@ -1329,11 +1333,13 @@ function summarizeLog(entries) {
         else openedRankHistogram["11+"] += 1;
       }
       if (entry.openedFromGroup) openedFromGroup += 1;
+      if (entry.openedFromLikely) openedFromLikely += 1;
       if (entry.openedFromMeaning) openedFromMeaning += 1;
     }
     if (entry.rephrased) rephrased += 1;
     if (entry.corrected) corrected += 1;
     if (entry.weak) weak += 1;
+    if (entry.nearFirst) nearFirst += 1;
   }
   return {
     summary: {
@@ -1344,7 +1350,9 @@ function summarizeLog(entries) {
       shareRephrased: share(rephrased),
       shareCorrected: share(corrected),
       shareWeak: share(weak),
+      shareNearFirst: share(nearFirst),
       shareOpenedFromGroup: share(openedFromGroup),
+      shareOpenedFromLikely: share(openedFromLikely),
       shareOpenedFromMeaning: share(openedFromMeaning)
     },
     entries: list
@@ -1396,7 +1404,15 @@ function createSearchLogger({
       lastUnopened = { at: current.entry.at, words: current.words };
     }
   }
-  function noteSearch({ query, total = 0, exactTotal = null, formTotal = 0, weak = false, corrected = false } = {}) {
+  function noteSearch({
+    query,
+    total = 0,
+    exactTotal = null,
+    formTotal = 0,
+    weak = false,
+    nearFirst = false,
+    corrected = false
+  } = {}) {
     cancelTimer();
     if (!isEnabled()) {
       pending = null;
@@ -1422,10 +1438,12 @@ function createSearchLogger({
         formTotal: Math.max(0, Number(formTotal) || 0),
         meaningCount: 0,
         weak: Boolean(weak),
+        nearFirst: Boolean(nearFirst),
         corrected: Boolean(corrected),
         opened: false,
         openedRank: null,
         openedFromGroup: false,
+        openedFromLikely: false,
         openedFromMeaning: false,
         sidebar: false,
         copied: false,
@@ -1441,11 +1459,12 @@ function createSearchLogger({
     if (!isEnabled() || !pending) return;
     pending.entry.meaningCount = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
   }
-  function noteOpen({ rank: rank2 = null, sidebar = false, fromGroup = false, fromMeaning = false } = {}) {
+  function noteOpen({ rank: rank2 = null, sidebar = false, fromGroup = false, fromLikely = false, fromMeaning = false } = {}) {
     if (!isEnabled() || !pending) return;
     pending.entry.opened = true;
     pending.entry.openedRank = typeof rank2 === "number" && rank2 >= 1 ? Math.trunc(rank2) : null;
     pending.entry.openedFromGroup = Boolean(fromGroup);
+    pending.entry.openedFromLikely = Boolean(fromLikely);
     pending.entry.openedFromMeaning = Boolean(fromMeaning);
     pending.entry.sidebar = Boolean(sidebar);
     flush();
@@ -5417,6 +5436,8 @@ var PAGE_JUMP = 8;
 var MAX_EVIDENCE_LINES = 3;
 var TOP_STRATA_LIMIT = 10;
 var MEANING_INITIAL_LIMIT = 10;
+var NEAR_FIRST_TOP_LIMIT = 5;
+var MEANING_WEAK_INITIAL_LIMIT = 5;
 var MEANING_K2 = 25;
 var PLACEHOLDER = "Words in a block or in the blocks under it";
 var HINT_TEXT = '"phrase"  ·  -exclude  ·  [[page]]  ·  in:[[page]]  ·  ↵ open  ·  ⇧↵ sidebar  ·  ⌥↵ copy ref  ·  ⌥↓ next match  ·  ⌥P pin';
@@ -5611,17 +5632,22 @@ function createSearchWindow({
   let inFlight = false;
   let searchRunId = 0;
   let loadingMore = false;
+  let likelyResults = [];
+  let likelyRowElements = [];
   let results = [];
   let rowElements = [];
   let groupResults = [];
   let groupRowElements = [];
-  let groupsSectionEl = null;
+  let firstGroupEl = null;
   let meaningAll = [];
   let meaningResults = [];
   let meaningRowElements = [];
   let meaningSectionEl = null;
   let meaningMoreRowEl = null;
-  let meaningFirst = false;
+  let isWeakSearch = false;
+  let nearFirst = false;
+  let selectableItems = [];
+  let selectableByEl = /* @__PURE__ */ new Map();
   let meaningTimer = null;
   let meaningToken = 0;
   let meaningOffNoted = false;
@@ -5853,77 +5879,103 @@ function createSearchWindow({
   function hasMoreMeaning() {
     return meaningResults.length > 0 && meaningResults.length < meaningAll.length;
   }
-  function meaningSlotCount() {
-    return meaningResults.length + (hasMoreMeaning() ? 1 : 0);
-  }
-  function meaningTopCount() {
-    return meaningFirst ? 0 : Math.min(results.length, TOP_STRATA_LIMIT);
-  }
-  function strataSelectableIndex(rIdx) {
-    return rIdx < meaningTopCount() ? rIdx : rIdx + meaningSlotCount();
-  }
-  function totalSelectableRows() {
-    return mode === "saved" ? savedRows.length : results.length + meaningSlotCount() + (hasMore ? 1 : 0) + groupResults.length;
-  }
-  function selectableAt(index) {
-    if (index < 0) return null;
+  function rebuildSelectableItems() {
+    selectableItems = [];
+    selectableByEl = /* @__PURE__ */ new Map();
     if (mode === "saved") {
-      return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
+      for (let i = 0; i < savedRows.length; i += 1) {
+        const item = { kind: "saved", el: rowElements[i], row: savedRows[i] };
+        selectableItems.push(item);
+        if (item.el) selectableByEl.set(item.el, { index: i, item });
+      }
+      return;
     }
-    const topCount = meaningTopCount();
-    const mCount = meaningResults.length;
-    const mMore = hasMoreMeaning();
-    const mSlots = mCount + (mMore ? 1 : 0);
-    if (index < topCount) {
-      return {
+    const base = [];
+    for (let i = 0; i < likelyResults.length; i += 1) {
+      base.push({
         kind: "result",
-        el: rowElements[index],
-        result: results[index],
-        rank: index + 1,
+        el: likelyRowElements[i],
+        result: likelyResults[i],
+        fromLikely: true,
         fromGroup: false,
         fromMeaning: false
-      };
+      });
     }
-    if (index < topCount + mCount) {
-      const mIdx = index - topCount;
-      return {
+    for (let i = 0; i < results.length; i += 1) {
+      base.push({
         kind: "result",
-        el: meaningRowElements[mIdx],
-        result: meaningResults[mIdx],
-        rank: index + 1,
-        fromGroup: false,
-        fromMeaning: true
-      };
-    }
-    if (mMore && index === topCount + mCount) {
-      return { kind: "more-meaning", el: meaningMoreRowEl };
-    }
-    if (index < results.length + mSlots) {
-      const rIdx = index - mSlots;
-      return {
-        kind: "result",
-        el: rowElements[rIdx],
-        result: results[rIdx],
-        rank: rIdx + 1,
+        el: rowElements[i],
+        result: results[i],
+        fromLikely: false,
         fromGroup: false,
         fromMeaning: false
-      };
+      });
     }
-    if (hasMore && index === results.length + mSlots) {
-      return { kind: "more", el: moreRowEl };
+    if (hasMore && moreRowEl) {
+      base.push({ kind: "more", el: moreRowEl });
     }
-    const groupIdx = index - results.length - mSlots - (hasMore ? 1 : 0);
-    if (groupIdx >= 0 && groupIdx < groupResults.length) {
-      return {
+    for (let i = 0; i < groupResults.length; i += 1) {
+      base.push({
         kind: "result",
-        el: groupRowElements[groupIdx],
-        result: groupResults[groupIdx],
-        rank: results.length + groupIdx + 1,
+        el: groupRowElements[i],
+        result: groupResults[i],
+        fromLikely: false,
         fromGroup: true,
         fromMeaning: false
-      };
+      });
     }
-    return null;
+    const meaningItems = [];
+    if (meaningSectionEl && meaningResults.length > 0) {
+      for (let i = 0; i < meaningResults.length; i += 1) {
+        meaningItems.push({
+          kind: "result",
+          el: meaningRowElements[i],
+          result: meaningResults[i],
+          fromLikely: false,
+          fromGroup: false,
+          fromMeaning: true
+        });
+      }
+      if (hasMoreMeaning() && meaningMoreRowEl) {
+        meaningItems.push({ kind: "more-meaning", el: meaningMoreRowEl });
+      }
+    }
+    let ordered;
+    if (meaningItems.length === 0) {
+      ordered = base;
+    } else if (isWeakSearch && !nearFirst) {
+      ordered = [...meaningItems, ...base];
+    } else {
+      const targetBefore = isWeakSearch ? NEAR_FIRST_TOP_LIMIT : TOP_STRATA_LIMIT;
+      let insertAt = 0;
+      let seenResults = 0;
+      for (let i = 0; i < base.length; i += 1) {
+        if (base[i].kind === "result") {
+          seenResults += 1;
+          insertAt = i + 1;
+          if (seenResults >= targetBefore) break;
+        }
+      }
+      if (seenResults === 0) insertAt = 0;
+      ordered = [...base.slice(0, insertAt), ...meaningItems, ...base.slice(insertAt)];
+    }
+    let resultRank = 0;
+    for (let i = 0; i < ordered.length; i += 1) {
+      const item = ordered[i];
+      if (item.kind === "result") {
+        resultRank += 1;
+        item.rank = resultRank;
+      }
+      selectableItems.push(item);
+      if (item.el) selectableByEl.set(item.el, { index: i, item });
+    }
+  }
+  function totalSelectableRows() {
+    return selectableItems.length;
+  }
+  function selectableAt(index) {
+    if (index < 0 || index >= selectableItems.length) return null;
+    return selectableItems[index];
   }
   function updateSelection(nextIndex, { scroll = false } = {}) {
     const count = totalSelectableRows();
@@ -5975,6 +6027,7 @@ function createSearchWindow({
       rank: meta.rank ?? null,
       sidebar: Boolean(sidebar),
       fromGroup: Boolean(meta.fromGroup),
+      fromLikely: Boolean(meta.fromLikely),
       fromMeaning: Boolean(meta.fromMeaning)
     });
     const terms = [...rowTerms];
@@ -5991,6 +6044,7 @@ function createSearchWindow({
       rank: meta.rank ?? null,
       sidebar: Boolean(sidebar),
       fromGroup: Boolean(meta.fromGroup),
+      fromLikely: Boolean(meta.fromLikely),
       fromMeaning: Boolean(meta.fromMeaning)
     });
     const plan = !sidebar && revealEnabled() ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...result.terms || activeTerms] } : null;
@@ -6010,13 +6064,20 @@ function createSearchWindow({
     close();
     if (plan) reveal.start(plan);
   }
-  function createRowElement(result, indexOrGetter, { fromGroup = false, fromMeaning = false, getRank = null } = {}) {
-    const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
-    const resolveRank = typeof getRank === "function" ? getRank : () => getIndex() + 1;
+  function createRowElement(result, { fromGroup = false, fromLikely = false, fromMeaning = false } = {}) {
     const row = doc.createElement("div");
     row.className = "strata-row";
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", "false");
+    const resolveMeta = () => {
+      const entry = selectableByEl.get(row);
+      return {
+        rank: entry?.item?.rank ?? null,
+        fromGroup,
+        fromLikely,
+        fromMeaning
+      };
+    };
     const pathMax = result.without ? Math.max(24, 76 - result.without.length - 11) : 76;
     const pathText = result.path && result.path.length > 0 ? truncatePath(result.path, pathMax) : "";
     if (pathText || result.without) {
@@ -6064,7 +6125,7 @@ function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openEvidence(ev, event.shiftKey, rowTerms, { rank: resolveRank(), fromGroup, fromMeaning });
+          openEvidence(ev, event.shiftKey, rowTerms, resolveMeta());
         });
         row.append(evEl);
       }
@@ -6076,11 +6137,12 @@ function createSearchWindow({
       }
     }
     row.addEventListener("mouseenter", () => {
-      updateSelection(getIndex(), { scroll: false });
+      const entry = selectableByEl.get(row);
+      if (entry) updateSelection(entry.index, { scroll: false });
     });
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      void openResult(result, event.shiftKey, { rank: resolveRank(), fromGroup, fromMeaning });
+      void openResult(result, event.shiftKey, resolveMeta());
     });
     return row;
   }
@@ -6096,19 +6158,13 @@ function createSearchWindow({
     heading.textContent = "Through page links:";
     return heading;
   }
-  function createMeaningRowElement(item, mIdx) {
-    return createRowElement(
-      item,
-      () => meaningTopCount() + mIdx,
-      {
-        fromMeaning: true,
-        getRank: () => meaningTopCount() + mIdx + 1
-      }
-    );
+  function createMeaningRowElement(item) {
+    return createRowElement(item, { fromMeaning: true });
   }
   function createMeaningSection(items) {
     meaningAll = [...items];
-    const initial = meaningAll.slice(0, MEANING_INITIAL_LIMIT);
+    const initialLimit = isWeakSearch ? MEANING_WEAK_INITIAL_LIMIT : MEANING_INITIAL_LIMIT;
+    const initial = meaningAll.slice(0, initialLimit);
     meaningResults = [...initial];
     meaningRowElements = [];
     meaningMoreRowEl = null;
@@ -6119,7 +6175,7 @@ function createSearchWindow({
     heading.textContent = "By meaning:";
     section.append(heading);
     for (let i = 0; i < meaningResults.length; i += 1) {
-      const rowEl = createMeaningRowElement(meaningResults[i], i);
+      const rowEl = createMeaningRowElement(meaningResults[i]);
       meaningRowElements.push(rowEl);
       section.append(rowEl);
     }
@@ -6129,7 +6185,8 @@ function createSearchWindow({
       btn.className = "strata-more-row";
       btn.textContent = "Show more by meaning";
       btn.addEventListener("mouseenter", () => {
-        updateSelection(meaningTopCount() + meaningResults.length, { scroll: false });
+        const entry = selectableByEl.get(btn);
+        if (entry) updateSelection(entry.index, { scroll: false });
       });
       btn.addEventListener("click", () => {
         handleLoadMoreMeaning();
@@ -6141,11 +6198,10 @@ function createSearchWindow({
   }
   function handleLoadMoreMeaning() {
     if (closed || !meaningSectionEl || !hasMoreMeaning()) return;
-    const topCount = meaningTopCount();
     const prevCount = meaningResults.length;
-    const prevMoreIdx = topCount + prevCount;
-    const onMoreMeaning = selectedIndex === prevMoreIdx;
-    const afterMoreMeaning = selectedIndex > prevMoreIdx;
+    const prevMoreIdx = meaningMoreRowEl ? selectableByEl.get(meaningMoreRowEl)?.index ?? -1 : -1;
+    const onMoreMeaning = prevMoreIdx >= 0 && selectedIndex === prevMoreIdx;
+    const prevSelectedEl = selectableAt(selectedIndex)?.el || null;
     const remaining = meaningAll.slice(prevCount);
     if (remaining.length === 0) return;
     if (meaningMoreRowEl) {
@@ -6154,18 +6210,19 @@ function createSearchWindow({
     }
     const fragment = doc.createDocumentFragment();
     for (let i = 0; i < remaining.length; i += 1) {
-      const mIdx = meaningResults.length;
       meaningResults.push(remaining[i]);
-      const rowEl = createMeaningRowElement(remaining[i], mIdx);
+      const rowEl = createMeaningRowElement(remaining[i]);
       meaningRowElements.push(rowEl);
       fragment.append(rowEl);
     }
     meaningSectionEl.append(fragment);
+    rebuildSelectableItems();
     if (onMoreMeaning) {
       selectedIndex = -1;
       updateSelection(prevMoreIdx, { scroll: true });
-    } else if (afterMoreMeaning) {
-      selectedIndex += remaining.length - 1;
+    } else if (prevSelectedEl) {
+      const found = selectableByEl.get(prevSelectedEl);
+      if (found) selectedIndex = found.index;
     }
     if (!closed) input.focus();
   }
@@ -6180,13 +6237,18 @@ function createSearchWindow({
     btn.className = "strata-more-row";
     btn.textContent = "Show 50 more";
     btn.addEventListener("mouseenter", () => {
-      updateSelection(results.length + meaningSlotCount(), { scroll: false });
+      const entry = selectableByEl.get(btn);
+      if (entry) updateSelection(entry.index, { scroll: false });
     });
     btn.addEventListener("click", () => {
       void handleLoadMore();
     });
     moreRowEl = btn;
-    listEl.append(btn);
+    if (firstGroupEl) {
+      insertBeforeNode(listEl, btn, firstGroupEl);
+    } else {
+      listEl.append(btn);
+    }
   }
   async function handleLoadMore() {
     if (!loadMoreFn || !hasMore || closed || loadingMore) return;
@@ -6196,24 +6258,20 @@ function createSearchWindow({
     try {
       const next = await loadMoreFn();
       if (closed || myRunId !== searchRunId || next.cancelled || next.busy) return;
-      const mSlots = meaningSlotCount();
-      const prevMoreIdx = prevCount + mSlots;
-      const onMore = selectedIndex === prevMoreIdx;
-      const prevGroupIdx = selectedIndex > prevMoreIdx ? selectedIndex - prevMoreIdx - 1 : -1;
+      const prevMoreIdx = moreRowEl ? selectableByEl.get(moreRowEl)?.index ?? -1 : -1;
+      const onMore = prevMoreIdx >= 0 && selectedIndex === prevMoreIdx;
+      const prevSelectedEl = selectableAt(selectedIndex)?.el || null;
       if (moreRowEl) {
         moreRowEl.remove();
         moreRowEl = null;
       }
-      if (groupsSectionEl) {
-        groupsSectionEl.remove();
-      }
-      const fragment = doc.createDocumentFragment();
+      const tailNodes = [];
       for (const item of next.results) {
         const idx = results.length;
         results.push(item);
-        const rowEl = createRowElement(item, () => strataSelectableIndex(idx), { getRank: () => idx + 1 });
+        const rowEl = createRowElement(item);
         rowElements.push(rowEl);
-        if (meaningSectionEl && !meaningFirst && idx < TOP_STRATA_LIMIT) {
+        if (!isWeakSearch && meaningSectionEl && idx < TOP_STRATA_LIMIT) {
           if (item.wordForm && !formsHeadingShown) {
             formsHeadingShown = true;
             insertBeforeNode(listEl, createFormsHeading(), meaningSectionEl);
@@ -6226,33 +6284,46 @@ function createSearchWindow({
         } else {
           if (item.wordForm && !formsHeadingShown) {
             formsHeadingShown = true;
-            fragment.append(createFormsHeading());
+            tailNodes.push(createFormsHeading());
           }
           if (item.viaPageLink && !linksHeadingShown) {
             linksHeadingShown = true;
-            fragment.append(createLinksHeading());
+            tailNodes.push(createLinksHeading());
           }
-          fragment.append(rowEl);
+          tailNodes.push(rowEl);
         }
       }
-      listEl.append(fragment);
+      if (tailNodes.length > 0) {
+        if (firstGroupEl) {
+          for (let i = 0; i < tailNodes.length; i += 1) {
+            insertBeforeNode(listEl, tailNodes[i], firstGroupEl);
+          }
+        } else {
+          const fragment = doc.createDocumentFragment();
+          for (let i = 0; i < tailNodes.length; i += 1) fragment.append(tailNodes[i]);
+          listEl.append(fragment);
+        }
+      }
       hasMore = next.hasMore;
       if (typeof next.total === "number" && statusState.kind === "query") {
-        statusState.total = next.total;
+        statusState.total = statusState.closest ? next.total + likelyResults.length : next.total;
         if (typeof next.formTotal === "number") statusState.formTotal = next.formTotal;
         if (typeof next.linkTotal === "number") statusState.linkTotal = next.linkTotal;
         if (lastRendered) lastRendered.total = next.total;
         renderStatus();
       }
       renderMoreRow();
-      if (groupsSectionEl) {
-        listEl.append(groupsSectionEl);
-      }
+      rebuildSelectableItems();
       if (onMore) {
-        selectedIndex = -1;
-        updateSelection(strataSelectableIndex(prevCount), { scroll: true });
-      } else if (prevGroupIdx >= 0) {
-        selectedIndex = results.length + meaningSlotCount() + (hasMore ? 1 : 0) + prevGroupIdx;
+        const firstNewEl = rowElements[prevCount];
+        const firstNewIdx = firstNewEl ? selectableByEl.get(firstNewEl)?.index ?? -1 : -1;
+        if (firstNewIdx >= 0) {
+          selectedIndex = -1;
+          updateSelection(firstNewIdx, { scroll: true });
+        }
+      } else if (prevSelectedEl) {
+        const found = selectableByEl.get(prevSelectedEl);
+        if (found) selectedIndex = found.index;
       } else if (selectedIndex >= totalSelectableRows() && totalSelectableRows() > 0) {
         selectedIndex = -1;
         updateSelection(totalSelectableRows() - 1, { scroll: true });
@@ -6270,12 +6341,16 @@ function createSearchWindow({
   }
   function renderEmptyMessage(message) {
     listEl.replaceChildren();
+    likelyResults = [];
+    likelyRowElements = [];
     rowElements = [];
     groupResults = [];
     groupRowElements = [];
-    groupsSectionEl = null;
+    firstGroupEl = null;
     moreRowEl = null;
     emptyMessageEl = null;
+    selectableItems = [];
+    selectableByEl = /* @__PURE__ */ new Map();
     selectedIndex = -1;
     preview?.clear();
     if (message) {
@@ -6303,13 +6378,23 @@ function createSearchWindow({
       groupCount
     };
   }
-  function createGroupsSection(response, groups) {
-    const section = doc.createElement("div");
-    section.className = "strata-groups-section";
+  function createLikelyHeading(oddWord, fallbackTerm) {
+    const heading = doc.createElement("div");
+    heading.className = "strata-group-heading strata-likely-heading";
+    heading.append(doc.createTextNode('Likely without "'));
+    const dropped = doc.createElement("span");
+    const idx = oddWord && typeof oddWord.index === "number" && oddWord.index >= 0 ? oddWord.index : -1;
+    dropped.className = idx >= 0 ? `strata-mark strata-t${idx % 8} strata-dropped` : "strata-dropped";
+    dropped.textContent = oddWord?.term || fallbackTerm || "";
+    heading.append(dropped, doc.createTextNode('":'));
+    return heading;
+  }
+  function appendGroupsToFragment(fragment, response, groups) {
     const intro = doc.createElement("div");
     intro.className = "strata-groups-heading";
     intro.textContent = (response.missingTerms || []).length === 1 ? `${missingReason(response)} Without it:` : "One word may be off. Each without one word:";
-    section.append(intro);
+    firstGroupEl = intro;
+    fragment.append(intro);
     for (const group of groups) {
       const heading = doc.createElement("div");
       heading.className = "strata-group-heading";
@@ -6318,20 +6403,14 @@ function createSearchWindow({
       dropped.className = typeof group.termIndex === "number" && group.termIndex >= 0 ? `strata-mark strata-t${group.termIndex % 8} strata-dropped` : "strata-dropped";
       dropped.textContent = group.without;
       heading.append(dropped, doc.createTextNode('":'));
-      section.append(heading);
+      fragment.append(heading);
       for (const item of group.results || []) {
-        const gIdx = groupResults.length;
         groupResults.push(item);
-        const rowEl = createRowElement(
-          item,
-          () => results.length + meaningSlotCount() + (hasMore ? 1 : 0) + gIdx,
-          { fromGroup: true, getRank: () => results.length + gIdx + 1 }
-        );
+        const rowEl = createRowElement(item, { fromGroup: true });
         groupRowElements.push(rowEl);
-        section.append(rowEl);
+        fragment.append(rowEl);
       }
     }
-    return section;
   }
   function missingReason(response) {
     const first = (response.missing || [])[0];
@@ -6354,45 +6433,45 @@ function createSearchWindow({
       renderStatus();
     }
     if (!Array.isArray(items) || items.length === 0) return;
-    const topCount = meaningTopCount();
-    const prevSelected = selectableAt(selectedIndex);
-    const prevSelectedEl = prevSelected?.el || null;
-    const isBelowInsertion = selectedIndex >= topCount;
-    const beforeTop = isBelowInsertion && typeof prevSelectedEl?.getBoundingClientRect === "function" ? prevSelectedEl.getBoundingClientRect().top : null;
+    const prevIndex = selectedIndex;
+    const prevSelectedEl = selectableAt(selectedIndex)?.el || null;
+    const beforeTop = typeof prevSelectedEl?.getBoundingClientRect === "function" ? prevSelectedEl.getBoundingClientRect().top : null;
     const section = createMeaningSection(items);
     meaningSectionEl = section;
-    if (results.length === 0) {
+    const nearRowEls = [...likelyRowElements, ...rowElements, ...groupRowElements];
+    if (nearRowEls.length === 0) {
       if (emptyMessageEl) {
         emptyMessageEl.remove();
         emptyMessageEl = null;
       }
-      if (groupsSectionEl) {
-        insertBeforeNode(listEl, section, groupsSectionEl);
-      } else {
-        listEl.append(section);
-      }
-    } else if (meaningFirst) {
+      listEl.append(section);
+    } else if (isWeakSearch && !nearFirst) {
       const firstChild = listEl.firstChild ?? listEl.children?.[0] ?? null;
       if (firstChild) {
         insertBeforeNode(listEl, section, firstChild);
       } else {
         listEl.append(section);
       }
+    } else if (isWeakSearch && nearFirst) {
+      const anchor = nearRowEls[Math.min(nearRowEls.length, NEAR_FIRST_TOP_LIMIT) - 1];
+      insertAfter(listEl, section, anchor);
     } else {
-      const anchor = rowElements[topCount - 1];
+      const anchor = rowElements[Math.min(rowElements.length, TOP_STRATA_LIMIT) - 1];
       insertAfter(listEl, section, anchor);
     }
-    if (selectedIndex >= 0) {
-      if (isBelowInsertion) {
-        selectedIndex += meaningSlotCount();
-        if (beforeTop !== null && typeof prevSelectedEl?.getBoundingClientRect === "function") {
+    rebuildSelectableItems();
+    if (prevSelectedEl) {
+      const found = selectableByEl.get(prevSelectedEl);
+      if (found) {
+        selectedIndex = found.index;
+        if (found.index > prevIndex && beforeTop !== null && typeof prevSelectedEl.getBoundingClientRect === "function") {
           const afterTop = prevSelectedEl.getBoundingClientRect().top;
           if (Number.isFinite(afterTop) && afterTop !== beforeTop) {
             listEl.scrollTop = (Number(listEl.scrollTop) || 0) + (afterTop - beforeTop);
           }
         }
       }
-    } else if (meaningResults.length > 0) {
+    } else if (selectedIndex < 0 && meaningResults.length > 0) {
       updateSelection(0, { scroll: false });
     }
   }
@@ -6401,7 +6480,14 @@ function createSearchWindow({
     if (getSettings().searchByMeaning === false) return;
     if (typeof response?.searchMeaning !== "function") return;
     try {
-      const skipUids = meaningFirst ? [] : results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
+      let skipUids;
+      if (!isWeakSearch) {
+        skipUids = results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
+      } else if (nearFirst) {
+        skipUids = [...likelyResults, ...results, ...groupResults].slice(0, NEAR_FIRST_TOP_LIMIT).map((item) => item.uid);
+      } else {
+        skipUids = [];
+      }
       const out = await response.searchMeaning({
         k: MEANING_K2,
         skipUids,
@@ -6447,12 +6533,16 @@ function createSearchWindow({
     mode = "results";
     cancelRefresh();
     clearMeaningState();
-    meaningFirst = isWeakForMeaning(response);
+    isWeakSearch = isWeakForMeaning(response);
+    nearFirst = Boolean(isWeakSearch && response.nearFirst);
+    const responseLikely = Array.isArray(response.likely) ? response.likely : [];
+    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
+    likelyResults = [];
+    likelyRowElements = [];
     results = [...response.results];
     groupResults = [];
     groupRowElements = [];
-    groupsSectionEl = null;
-    const responseGroups = (response.groups || []).filter((g) => g && (g.results || []).length > 0);
+    firstGroupEl = null;
     activeTerms = (response.query.terms || []).map((term) => term.term);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
@@ -6476,13 +6566,14 @@ function createSearchWindow({
       renderEmptyMessage("");
       return;
     }
-    if (response.total === 0 && responseGroups.length === 0) {
+    if (response.total === 0 && responseGroups.length === 0 && responseLikely.length === 0) {
       logger.noteSearch({
         query: response.query,
         total: 0,
         exactTotal: 0,
         formTotal: 0,
         weak: Boolean(response.weak),
+        nearFirst: false,
         corrected: Boolean(applied)
       });
       setQueryStatus({ ...queryStatusFor(response, 0), autoApplied: applied });
@@ -6491,21 +6582,23 @@ function createSearchWindow({
       return;
     }
     const isClosest = Boolean(response.closest);
+    const isCloseOnly = isClosest || response.total === 0 && responseLikely.length > 0;
     logger.noteSearch({
       query: response.query,
-      total: isClosest ? 0 : response.total,
-      exactTotal: isClosest ? 0 : response.exactTotal,
-      formTotal: isClosest ? 0 : response.formTotal || 0,
+      total: isCloseOnly ? 0 : response.total,
+      exactTotal: isCloseOnly ? 0 : response.exactTotal,
+      formTotal: isCloseOnly ? 0 : response.formTotal || 0,
       weak: Boolean(response.weak),
+      nearFirst,
       corrected: Boolean(applied)
     });
     setQueryStatus({
-      ...queryStatusFor(response, response.total, {
-        closest: isClosest,
-        groupCount: isClosest ? 0 : responseGroups.length
+      ...queryStatusFor(response, isCloseOnly ? response.total + responseLikely.length : response.total, {
+        closest: isCloseOnly,
+        groupCount: isCloseOnly ? 0 : responseGroups.length
       }),
-      formTotal: response.formTotal || 0,
-      linkTotal: response.linkTotal || 0,
+      formTotal: isCloseOnly ? 0 : response.formTotal || 0,
+      linkTotal: isCloseOnly ? 0 : response.linkTotal || 0,
       autoApplied: applied
     });
     listEl.replaceChildren();
@@ -6516,6 +6609,15 @@ function createSearchWindow({
     linksHeadingShown = false;
     selectedIndex = -1;
     const fragment = doc.createDocumentFragment();
+    if (responseLikely.length > 0) {
+      fragment.append(createLikelyHeading(response.oddWord, responseLikely[0]?.without));
+      for (let i = 0; i < responseLikely.length; i += 1) {
+        likelyResults.push(responseLikely[i]);
+        const rowEl = createRowElement(responseLikely[i], { fromLikely: true });
+        likelyRowElements.push(rowEl);
+        fragment.append(rowEl);
+      }
+    }
     if (isClosest) {
       const heading = doc.createElement("div");
       heading.className = "strata-closest-heading";
@@ -6531,16 +6633,18 @@ function createSearchWindow({
         linksHeadingShown = true;
         fragment.append(createLinksHeading());
       }
-      const rowEl = createRowElement(results[i], () => strataSelectableIndex(i), { getRank: () => i + 1 });
+      const rowEl = createRowElement(results[i]);
       rowElements.push(rowEl);
       fragment.append(rowEl);
     }
     listEl.append(fragment);
     renderMoreRow();
     if (!isClosest && responseGroups.length > 0) {
-      groupsSectionEl = createGroupsSection(response, responseGroups);
-      listEl.append(groupsSectionEl);
+      const groupFrag = doc.createDocumentFragment();
+      appendGroupsToFragment(groupFrag, response, responseGroups);
+      listEl.append(groupFrag);
     }
+    rebuildSelectableItems();
     updateSelection(0, { scroll: false });
     scheduleMeaning(response, runId);
   }
@@ -6698,8 +6802,11 @@ function createSearchWindow({
   function showSaved(keepIndex = 0) {
     cancelRefresh();
     clearMeaningState();
-    meaningFirst = false;
+    isWeakSearch = false;
+    nearFirst = false;
     mode = "saved";
+    likelyResults = [];
+    likelyRowElements = [];
     results = [];
     hasMore = false;
     loadMoreFn = null;
@@ -6727,6 +6834,7 @@ function createSearchWindow({
       fragment.append(el);
     });
     listEl.append(fragment);
+    rebuildSelectableItems();
     updateSelection(Math.min(keepIndex, savedRows.length - 1), { scroll: false });
     scheduleRefresh();
   }
@@ -6915,6 +7023,7 @@ function createSearchWindow({
       void openResult(selected, event.shiftKey, {
         rank: chosen.rank,
         fromGroup: chosen.fromGroup,
+        fromLikely: chosen.fromLikely,
         fromMeaning: chosen.fromMeaning
       });
     }

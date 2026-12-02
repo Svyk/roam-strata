@@ -115,10 +115,12 @@ test("v0.4 log: records counts and booleans only with zero query text, uids or t
     formTotal: 2,
     meaningCount: 0,
     weak: false,
+    nearFirst: false,
     corrected: true,
     opened: false,
     openedRank: null,
     openedFromGroup: false,
+    openedFromLikely: false,
     openedFromMeaning: false,
     sidebar: false,
     copied: false,
@@ -337,4 +339,60 @@ test("v0.6 log: records meaningCount and openedFromMeaning without storing any t
   const summary = summarizeLog(entries).summary;
   assert.equal(summary.shareWithResult, 0.5);
   assert.equal(summary.shareOpenedFromMeaning, 0.5);
+});
+
+test("v0.6.1 §5 log: records openedFromLikely and nearFirst booleans with zero text", () => {
+  const storage = fakeStorage();
+  const timers = makeFakeTimers();
+  let clock = 70_000;
+
+  const logger = createSearchLogger({
+    storage,
+    key: logKey("LikelyGraph"),
+    isEnabled: () => true,
+    now: () => clock,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  logger.noteSearch({
+    query: parseQuery("alpha beta sauna"),
+    total: 0,
+    exactTotal: 0,
+    formTotal: 0,
+    weak: true,
+    nearFirst: true,
+  });
+  logger.noteMeaning(5);
+  logger.noteOpen({ rank: 1, sidebar: false, fromGroup: false, fromLikely: true, fromMeaning: false });
+
+  clock += 5_000;
+  logger.noteSearch({
+    query: parseQuery("gamma delta omega"),
+    total: 0,
+    exactTotal: 0,
+    formTotal: 0,
+    weak: true,
+    nearFirst: false,
+  });
+  timers.fireAll();
+
+  const raw = storage.getItem("strata:log:LikelyGraph");
+  for (const forbidden of ["alpha", "beta", "sauna", "gamma", "delta", "omega"]) {
+    assert.equal(raw.includes(forbidden), false, `log must never store "${forbidden}"`);
+  }
+
+  const entries = loadLog(storage, "strata:log:LikelyGraph");
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].nearFirst, true);
+  assert.equal(entries[0].openedFromLikely, true);
+  assert.equal(entries[0].openedFromGroup, false);
+  assert.equal(entries[0].openedFromMeaning, false);
+
+  assert.equal(entries[1].nearFirst, false);
+  assert.equal(entries[1].openedFromLikely, false);
+
+  const summary = summarizeLog(entries).summary;
+  assert.equal(summary.shareNearFirst, 0.5);
+  assert.equal(summary.shareOpenedFromLikely, 0.5);
 });
