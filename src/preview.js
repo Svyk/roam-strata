@@ -297,7 +297,7 @@ export function createPreviewController({
 
     wrapper.className = "strata-preview-extra";
     label.className = "strata-preview-extra-label";
-    label.textContent = ev.viaRef ? "in a referenced block" : "also under it";
+    label.textContent = ev.viaPageLink ? "on a linked page" : (ev.viaRef ? "in a referenced block" : "also under it");
     extraHost.className = "strata-preview-extra-host";
 
     appendChild(wrapper, label);

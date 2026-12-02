@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isPatternTerm, makePatternStem, parseQuery as parseFull, STOP_WORDS, stemTerm } from "../src/query.js";
+import {
+  applySuggestions,
+  isPatternTerm,
+  makePatternStem,
+  parseQuery as parseFull,
+  STOP_WORDS,
+  stemTerm,
+} from "../src/query.js";
 
 // The v0.2 shape: words only. Refs, scopes and spans are covered by the v0.3 tests below.
 function parseQuery(text) {
@@ -248,6 +255,7 @@ test("v0.3: empty input still returns every field", () => {
     refInclude: [],
     refExclude: [],
     scopes: [],
+    timeFilters: [],
     stems: [],
     terms: [],
     spans: [],
@@ -361,4 +369,57 @@ test("v0.3.1: parseQuery puts stems on unquoted word terms only and keeps stems 
   assert.equal(phrase.terms[0].stem, undefined);
   assert.equal(phrase.terms[1].stem, undefined);
   assert.deepEqual(phrase.stems, ["running shoes", "statins"]);
+});
+
+test("v0.5: parseQuery parses after:, before:, during:, and last: time filters and ignores bad dates", () => {
+  const q = parseFull("pepper after:2026-11-01 before:2026-12 during:2026-11 during:2026 last:30d last:8w last:6m");
+  assert.deepEqual(q.include, ["pepper"]);
+  assert.deepEqual(q.ignored, []);
+  assert.equal(q.timeFilters.length, 7);
+  assert.deepEqual(
+    q.timeFilters.map((f) => [f.kind, f.raw]),
+    [
+      ["after", "after:2026-11-01"],
+      ["before", "before:2026-12"],
+      ["during", "during:2026-11"],
+      ["during", "during:2026"],
+      ["last", "last:30d"],
+      ["last", "last:8w"],
+      ["last", "last:6m"],
+    ],
+  );
+  const timeSpans = q.spans.filter((s) => s.kind === "time");
+  assert.equal(timeSpans.length, 7);
+  assert.ok(timeSpans.every((s) => s.ignored === false && s.index === -1));
+
+  // Quoted and excluded tokens stay ordinary words/phrases.
+  const quoted = parseFull('"after:2026-11-01" -before:2026-12 salt');
+  assert.deepEqual(quoted.include, ["after:2026-11-01", "salt"]);
+  assert.deepEqual(quoted.exclude, ["before:2026-12"]);
+  assert.deepEqual(quoted.timeFilters, []);
+
+  // Bad dates are ignored and listed in ignored, not treated as search words.
+  const bad = parseFull("salt after:2026-13 before:2026-02-29 during:nope last:0d last:5y after:");
+  assert.deepEqual(bad.include, ["salt"]);
+  assert.deepEqual(bad.timeFilters, []);
+  assert.deepEqual(bad.ignored, [
+    "after:2026-13",
+    "before:2026-02-29",
+    "during:nope",
+    "last:0d",
+    "last:5y",
+    "after:",
+  ]);
+  const badSpans = bad.spans.filter((s) => s.kind === "time");
+  assert.equal(badSpans.length, 6);
+  assert.ok(badSpans.every((s) => s.ignored === true && s.index === -1));
+
+  // Leap year Feb 29 is valid; case-insensitive keywords and units work; applySuggestions preserves time tokens.
+  const leap = parseFull("ezetimbe AFTER:2024-02-29 LAST:2W");
+  assert.equal(leap.timeFilters.length, 2);
+  assert.deepEqual(leap.ignored, []);
+  assert.equal(
+    applySuggestions("ezetimbe AFTER:2024-02-29 LAST:2W", [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word" }]),
+    "ezetimibe AFTER:2024-02-29 LAST:2W",
+  );
 });

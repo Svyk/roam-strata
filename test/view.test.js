@@ -379,3 +379,27 @@ test("v0.4: highlightSegments, snippetWindow and findTextMatches match pattern n
     { node: 1, start: 4, end: 10, term: 1 },
   ]);
 });
+
+test("v0.5: mergeEvidence preserves viaPageLink distinct from viaRef", () => {
+  const nodeById = new Map([
+    [11, { id: 11, uid: "b11", text: "linked note" }],
+    [12, { id: 12, uid: "b12", text: "referenced note" }],
+    [13, { id: 13, uid: "b13", text: "child note" }],
+  ]);
+  const evidence = mergeEvidence(
+    {
+      marks: [0, 2, 1, 1],
+      evidence: [2, 11, 12, 13],
+      viaRef: [false, false, true, false],
+      viaPageLink: [false, true, false, false],
+      qualities: [3, 3, 2, 3],
+    },
+    ["alpha", "beta", "gamma", "delta"],
+    nodeById,
+  );
+  assert.deepEqual(evidence, [
+    { uid: "b12", text: "referenced note", mark: 1, terms: ["gamma"], viaRef: true, viaPageLink: false, quality: 2 },
+    { uid: "b13", text: "child note", mark: 1, terms: ["delta"], viaRef: false, viaPageLink: false, quality: 3 },
+    { uid: "b11", text: "linked note", mark: 2, terms: ["beta"], viaRef: false, viaPageLink: true, quality: 3 },
+  ]);
+});

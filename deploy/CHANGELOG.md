@@ -4,6 +4,20 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
+### Added
+
+- Through page links (third fallback pass): non-daily pages with at least one child block and at most `LINK_FAN_IN = 50` linking blocks count as one level below each block that links `[[Page]]`. Link-only results follow exact and word-form results under `Through page links:` without altering exact or word-form rankings; evidence reached through a page link uses `⇢` (and preview extra mounts use `on a linked page`). Hidden branches, scopes, exclusions, and code-block skip apply as in the other passes.
+- Setting **Follow page links** (`follow-page-links`, switch, default on). Page-ref edges (`[:find ?r ?p :where [?r :block/refs ?p] [?p :node/title]]`) are fetched once per index build and cached with the index.
+- Time filters: `after:YYYY[-MM[-DD]]` (inclusive), `before:YYYY[-MM[-DD]]` (exclusive), `during:YYYY[-MM[-DD]]`, and relative `last:Nd` / `last:Nw` / `last:Nm` in the browser's local time zone. A result passes when the newest edit/create time among the result and its evidence is inside the window, or when its page is a Roam daily note (`Month Dth, YYYY`) whose date is inside the window. Applied to every pass, near misses, and weak-match groups; status line shows the window muted (`Nov 2026`, `last 30 days`) and bad dates are ignored and listed.
+- `strata_search` returns `via_page_link: true` on link-only results and page-link evidence, `link_total`, and `window: { from, to }` when a time filter is active.
+- Eval harness (`scripts/eval/run.mjs`) adds page-link support to `createSnapshotAdapter` and adds `link` and `gist-date` scenarios to `--scenarios`.
+
+### Changed
+
+- Zero-result near misses and weak-match groups (< 50 points) now consider all three passes (exact, word forms, and through page links).
+
 ## [0.4.1] - 2026-12-01
 
 ### Fixed

@@ -223,6 +223,7 @@ export function createSearchWindow({
   let loadMoreFn = null;
   let moreRowEl = null;
   let formsHeadingShown = false;
+  let linksHeadingShown = false;
   let selectedIndex = -1;
   let statusState = { kind: "hint", text: HINT_TEXT };
   let mode = "results";
@@ -277,10 +278,12 @@ export function createSearchWindow({
       legend,
       exclude,
       scopes,
+      windowLabel,
       hidden,
       ignored,
       total,
       formTotal,
+      linkTotal,
       closest,
       groupCount,
       suggestions,
@@ -323,11 +326,12 @@ export function createSearchWindow({
     }
 
     const prefix = hasLead ? " · " : "";
-    const exactTotal = total - formTotal;
+    const exactTotal = total - formTotal - linkTotal;
     let countText = closest
       ? `${prefix}0 results · ${total} close`
       : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
     if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (!closest && linkTotal > 0) countText += ` · ${linkTotal} via page ${linkTotal === 1 ? "link" : "links"}`;
     if (!closest && groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
 
@@ -344,6 +348,10 @@ export function createSearchWindow({
         acceptSuggestions();
       });
       statusEl.append(link);
+    }
+
+    if (windowLabel) {
+      statusEl.append(doc.createTextNode(` · ${windowLabel}`));
     }
 
     if (scopes.length > 0) {
@@ -373,10 +381,12 @@ export function createSearchWindow({
     legend,
     exclude,
     scopes = [],
+    windowLabel = "",
     hidden = [],
     ignored,
     total,
     formTotal = 0,
+    linkTotal = 0,
     closest = false,
     groupCount = 0,
     autoApplied: applied = null,
@@ -387,10 +397,12 @@ export function createSearchWindow({
       legend: [...legend],
       exclude: [...exclude],
       scopes: [...scopes],
+      windowLabel: String(windowLabel || ""),
       hidden: [...hidden],
       ignored: [...ignored],
       total,
       formTotal,
+      linkTotal,
       closest: Boolean(closest),
       groupCount,
       autoApplied: applied,
@@ -493,7 +505,7 @@ export function createSearchWindow({
   function evidenceUidsOf(result) {
     const uids = [];
     if (!result.isPage && Array.isArray(result.marks) && result.marks.includes(0)) uids.push(result.uid);
-    const real = (result.evidence || []).filter((ev) => ev?.uid && !ev.viaRef);
+    const real = (result.evidence || []).filter((ev) => ev?.uid && !ev.viaRef && !ev.viaPageLink);
     real.sort((a, b) => (a.mark ?? 0) - (b.mark ?? 0));
     for (const ev of real) uids.push(ev.uid);
     return uids;
@@ -522,7 +534,7 @@ export function createSearchWindow({
       : null;
     const needsUnfold = Boolean(plan)
       && typeof searchSession.revealPlan === "function"
-      && (result.evidence || []).some((ev) => ev?.uid && !ev.viaRef);
+      && (result.evidence || []).some((ev) => ev?.uid && !ev.viaRef && !ev.viaPageLink);
     if (needsUnfold) {
       opening = true;
       try {
@@ -584,7 +596,7 @@ export function createSearchWindow({
 
         const arrow = doc.createElement("span");
         arrow.className = "strata-evidence-arrow";
-        arrow.textContent = ev.viaRef ? "↗" : "↳";
+        arrow.textContent = ev.viaPageLink ? "⇢" : (ev.viaRef ? "↗" : "↳");
 
         const evText = doc.createElement("span");
         evText.className = "strata-evidence-text";
@@ -624,6 +636,13 @@ export function createSearchWindow({
     const heading = doc.createElement("div");
     heading.className = "strata-forms-heading";
     heading.textContent = "Other word forms:";
+    return heading;
+  }
+
+  function createLinksHeading() {
+    const heading = doc.createElement("div");
+    heading.className = "strata-links-heading";
+    heading.textContent = "Through page links:";
     return heading;
   }
 
@@ -673,6 +692,10 @@ export function createSearchWindow({
           formsHeadingShown = true;
           fragment.append(createFormsHeading());
         }
+        if (item.viaPageLink && !linksHeadingShown) {
+          linksHeadingShown = true;
+          fragment.append(createLinksHeading());
+        }
         const idx = results.length;
         results.push(item);
         const rowEl = createRowElement(item, idx);
@@ -684,6 +707,7 @@ export function createSearchWindow({
       if (typeof next.total === "number" && statusState.kind === "query") {
         statusState.total = next.total;
         if (typeof next.formTotal === "number") statusState.formTotal = next.formTotal;
+        if (typeof next.linkTotal === "number") statusState.linkTotal = next.linkTotal;
         if (lastRendered) lastRendered.total = next.total;
         renderStatus();
       }
@@ -739,6 +763,7 @@ export function createSearchWindow({
         ...(query.refExclude || []).map((title) => `-[[${title}]]`),
       ],
       scopes: query.scopes || [],
+      windowLabel: response.window?.label || "",
       hidden: response.hidden || [],
       ignored: query.ignored || [],
       total,
@@ -799,6 +824,7 @@ export function createSearchWindow({
         : `No "${word}" outside the excluded branches.`;
     }
     if ((response.missingTerms || []).length > 0) return `No block or page has "${response.missingTerms[0]}".`;
+    if (response.window?.label) return `No results in ${response.window.label}.`;
     return `These words never meet within ${response.levels} levels.`;
   }
 
@@ -834,6 +860,7 @@ export function createSearchWindow({
         response.query.exclude.length > 0
         || (response.query.refExclude || []).length > 0
         || (response.query.scopes || []).length > 0
+        || Boolean(response.window)
       ) {
         setQueryStatus(queryStatusFor(response, 0));
       } else {
@@ -873,6 +900,7 @@ export function createSearchWindow({
         groupCount: isClosest ? 0 : responseGroups.length,
       }),
       formTotal: response.formTotal || 0,
+      linkTotal: response.linkTotal || 0,
       autoApplied: applied,
     });
 
@@ -880,6 +908,7 @@ export function createSearchWindow({
     rowElements = [];
     moreRowEl = null;
     formsHeadingShown = false;
+    linksHeadingShown = false;
     selectedIndex = -1;
 
     const fragment = doc.createDocumentFragment();
@@ -896,6 +925,10 @@ export function createSearchWindow({
       if (results[i].wordForm && !formsHeadingShown) {
         formsHeadingShown = true;
         fragment.append(createFormsHeading());
+      }
+      if (results[i].viaPageLink && !linksHeadingShown) {
+        linksHeadingShown = true;
+        fragment.append(createLinksHeading());
       }
       const rowEl = createRowElement(results[i], i);
       rowElements.push(rowEl);
@@ -917,6 +950,7 @@ export function createSearchWindow({
       maxLevels: currentSettings.levels,
       searchCode: currentSettings.searchCode,
       followRefs: currentSettings.followRefs,
+      followPageLinks: currentSettings.followPageLinks ?? true,
       hiddenBranches: currentSettings.hiddenBranches ?? [],
       wordForms: currentSettings.wordForms ?? true,
       autocorrect: false,

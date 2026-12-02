@@ -43,7 +43,21 @@ function makeRuntime(
     async buildIndex() {
       const clonedRefs = new Map();
       for (const [k, v] of referrers) clonedRefs.set(k, [...v]);
-      return { parents: new Map(parents), referrers: clonedRefs, codeBlocks: new Set(codeBlocks) };
+      const pageReferrers = new Map();
+      for (const n of nodes.values()) {
+        if (n.isPage || !Array.isArray(n.refs)) continue;
+        for (const targetId of n.refs) {
+          if (!nodes.get(targetId)?.isPage) continue;
+          if (!pageReferrers.has(targetId)) pageReferrers.set(targetId, []);
+          pageReferrers.get(targetId).push(n.id);
+        }
+      }
+      return {
+        parents: new Map(parents),
+        referrers: clonedRefs,
+        pageReferrers,
+        codeBlocks: new Set(codeBlocks),
+      };
     },
     async scanTerm(term) {
       const isPattern = isPatternTerm(term);
@@ -686,4 +700,74 @@ test("v0.4.1 strata_search: scoped miss returns no corrected/suggestions; standa
   assert.equal(thirdTypo.ok, true);
   assert.deepEqual(thirdTypo.corrected, { ezetimbe: "ezetimibe" });
   assert.equal(runtime.stats.wordFetchCalls, 2, "rebuilt word map 61 s later");
+});
+
+test("v0.5 strata_search reports via_page_link, link_total, window, honors followPageLinks, and keeps guide within limit", async () => {
+  const pst = -480;
+  const nov15 = Date.parse("2026-11-15T20:00:00.000Z");
+  const oct10 = Date.parse("2026-10-10T20:00:00.000Z");
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Cardiology", isPage: true, time: oct10 },
+    { id: 2, uid: "b2", text: "statin reduces apoB", parentId: 1, time: nov15 },
+    { id: 3, uid: "b3", text: "ezetimibe blocks absorption", parentId: 1, time: nov15 },
+    { id: 10, uid: "pg2", text: "Journal", isPage: true, time: oct10 },
+    { id: 11, uid: "b11", text: "consult [[Cardiology]] protocol", parentId: 10, refs: [1], time: nov15 },
+    { id: 12, uid: "b12", text: "old consult [[Cardiology]] protocol", parentId: 10, refs: [1], time: oct10 },
+    { id: 20, uid: "pg3", text: "November 20th, 2026", isPage: true, time: oct10 },
+    { id: 21, uid: "b21", text: "consult statin ezetimibe", parentId: 20, time: oct10 },
+  ];
+
+  const runtime = makeRuntime(
+    nodes,
+    { levels: 4, searchCode: false, followRefs: true, followPageLinks: true },
+    [],
+    { now: () => Date.parse("2026-12-01T20:00:00.000Z"), tzOffsetMinutes: pst },
+  );
+  const reg = createStrataExtensionTools({ runtime, version: "0.5.0" });
+  assert.ok(reg.guide.length <= MAX_GUIDE_LENGTH, `guide too long: ${reg.guide.length}`);
+  for (const needle of ["via_page_link", "link_total", "after:", "before:", "during:", "last:", "window"]) {
+    assert.ok(reg.guide.includes(needle), `guide should mention ${needle}`);
+  }
+  const [tool] = reg.tools;
+
+  // Query returns exact match (b21 on daily page) first, then link-only matches (b11, b12) with via_page_link: true.
+  const all = await tool.execute({ query: "consult statin ezetimibe" });
+  assert.equal(all.ok, true);
+  assert.equal(all.total, 3);
+  assert.equal(all.link_total, 2);
+  assert.equal("window" in all, false);
+  assert.equal(all.results[0].uid, "b21");
+  assert.equal(all.results[0].via_page_link, undefined);
+  assert.equal(all.results[1].via_page_link, true);
+  assert.equal(all.results[1].evidence.every((ev) => ev.via_page_link === true && ev.via_reference === false), true);
+
+  // Time filter returns window: { from, to } and filters results (b21 passes via daily note date Nov 20).
+  const nov = await tool.execute({ query: "consult statin ezetimibe during:2026-11" });
+  assert.equal(nov.ok, true);
+  assert.deepEqual(nov.window, { from: "2026-11-01", to: "2026-12-01" });
+  assert.ok(nov.results.some((r) => r.uid === "b21"), "daily note page date passes during:2026-11");
+
+  const octOnly = await tool.execute({ query: "consult statin ezetimibe during:2026-10" });
+  assert.equal(octOnly.ok, true);
+  assert.deepEqual(octOnly.window, { from: "2026-10-01", to: "2026-11-01" });
+  assert.equal(octOnly.link_total, 0, "evidence on Cardiology was edited Nov 15");
+  assert.deepEqual(octOnly.results.map((r) => r.uid), ["b21"], "b21 itself was edited Oct 10");
+
+  const sepOnly = await tool.execute({ query: "consult statin ezetimibe during:2026-09" });
+  assert.equal(sepOnly.ok, true);
+  assert.deepEqual(sepOnly.window, { from: "2026-09-01", to: "2026-10-01" });
+  assert.equal(sepOnly.total, 0, "neither edit time nor daily page date is in Sep 2026");
+
+  // followPageLinks: false disables the link pass.
+  const offRuntime = makeRuntime(
+    nodes,
+    { levels: 4, searchCode: false, followRefs: true, followPageLinks: false },
+    [],
+    { tzOffsetMinutes: pst },
+  );
+  const [offTool] = createStrataExtensionTools({ runtime: offRuntime, version: "0.5.0" }).tools;
+  const offRes = await offTool.execute({ query: "consult statin ezetimibe" });
+  assert.equal(offRes.total, 1);
+  assert.equal(offRes.link_total, 0);
+  assert.deepEqual(offRes.results.map((r) => r.uid), ["b21"]);
 });

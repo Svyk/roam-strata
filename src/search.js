@@ -1,4 +1,4 @@
-import { createComparator, DEFAULT_ORDER, rank } from "./engine.js";
+import { createComparator, DEFAULT_ORDER, LINK_FAN_IN, rank } from "./engine.js";
 import { applySuggestions, isPatternTerm, parseQuery, termKey } from "./query.js";
 import {
   bestSuggestion,
@@ -6,7 +6,15 @@ import {
   buildWordCounts,
   isSuggestibleWord,
 } from "./suggest.js";
+import {
+  isDailyDateInWindow,
+  isTimeInWindow,
+  parseDailyPageTitle,
+  resolveTimeWindow,
+} from "./time.js";
 import { buildPath, mergeEvidence } from "./view.js";
+
+export { LINK_FAN_IN };
 
 export const DEFAULT_INDEX_TTL_MS = 60_000;
 export const DEFAULT_TERM_TTL_MS = 30_000;
@@ -118,6 +126,7 @@ function buildViewModels(slice, terms, parents, nodeById) {
       without: item.without ?? null,
     };
     if (item.wordForm) model.wordForm = true;
+    if (item.linkOnly) model.viaPageLink = true;
     if (item.fullTerms) model.terms = item.fullTerms;
     else if (item.wordForm) model.terms = item.terms;
     models.push(model);
@@ -280,9 +289,65 @@ function anyInSet(hitLists, set, scopeNodes, skip) {
   return false;
 }
 
+function getDailyPageDates(index, titles) {
+  if (index.dailyPageDates && index.dailyPageTitles === titles) return index.dailyPageDates;
+  const map = new Map();
+  if (titles?.exact) {
+    for (const [title, id] of titles.exact) {
+      const date = parseDailyPageTitle(title);
+      if (date) map.set(id, date);
+    }
+  }
+  index.dailyPageDates = map;
+  index.dailyPageTitles = titles;
+  return map;
+}
+
+function getLinkablePageReferrers(index, titles) {
+  if (index.linkablePageReferrers && index.linkablePageTitles === titles) {
+    return index.linkablePageReferrers;
+  }
+  const children = getChildren(index);
+  const dailyDates = getDailyPageDates(index, titles);
+  const out = new Map();
+  for (const [pageId, refs] of index.pageReferrers) {
+    if (dailyDates.has(pageId)) continue;
+    const kids = children.get(pageId);
+    if (!kids || kids.length === 0) continue;
+    const unique = [];
+    const seen = new Set();
+    for (let i = 0; i < refs.length; i += 1) {
+      const r = refs[i];
+      if (r === pageId || seen.has(r)) continue;
+      seen.add(r);
+      unique.push(r);
+      if (unique.length > LINK_FAN_IN) break;
+    }
+    if (unique.length > 0 && unique.length <= LINK_FAN_IN) {
+      out.set(pageId, unique);
+    }
+  }
+  index.linkablePageReferrers = out;
+  index.linkablePageTitles = titles;
+  return out;
+}
+
+function rootPageOf(id, parents) {
+  let cur = id;
+  const seen = new Set([cur]);
+  while (parents.has(cur)) {
+    const p = parents.get(cur);
+    if (p === undefined || seen.has(p)) break;
+    seen.add(p);
+    cur = p;
+  }
+  return cur;
+}
+
 export function createSearchSession({
   adapter,
   now = () => Date.now(),
+  tzOffsetMinutes = undefined,
   yieldTurn = defaultYield,
   indexTtlMs = DEFAULT_INDEX_TTL_MS,
   termTtlMs = DEFAULT_TERM_TTL_MS,
@@ -416,9 +481,14 @@ export function createSearchSession({
     const builtIndex = {
       parents: built.parents,
       referrers: built.referrers || new Map(),
+      pageReferrers: built.pageReferrers || new Map(),
       codeBlocks: built.codeBlocks,
       knownRoots: new Set(),
       children: null,
+      dailyPageDates: null,
+      dailyPageTitles: null,
+      linkablePageReferrers: null,
+      linkablePageTitles: null,
       countMemo: [],
       uidIds: new Map(),
       pageCount: null,
@@ -613,6 +683,8 @@ export function createSearchSession({
       total: 0,
       exactTotal: 0,
       formTotal: 0,
+      linkTotal: 0,
+      window: null,
       closest: false,
       weak: false,
       groups: [],
@@ -634,6 +706,7 @@ export function createSearchSession({
         total: 0,
         exactTotal: 0,
         formTotal: 0,
+        linkTotal: 0,
       }),
       ...extra,
     };
@@ -706,7 +779,7 @@ export function createSearchSession({
       if (!index || typeof adapter.uidsToIds !== "function" || typeof adapter.pullOpenState !== "function") {
         return plan;
       }
-      const real = (evidence || []).filter((item) => item && item.uid && !item.viaRef);
+      const real = (evidence || []).filter((item) => item && item.uid && !item.viaRef && !item.viaPageLink);
       if (!resultUid || real.length === 0) return plan;
 
       const found = await adapter.uidsToIds([resultUid, ...real.map((item) => item.uid)]);
@@ -760,6 +833,7 @@ export function createSearchSession({
         maxLevels = 4,
         searchCode = false,
         followRefs = true,
+        followPageLinks = true,
         limit = pageSize,
         standalone = false,
         hiddenBranches = [],
@@ -768,6 +842,7 @@ export function createSearchSession({
         frecency = true,
         uidsOnly = false,
         order = DEFAULT_ORDER,
+        tzOffsetMinutes: callTzOffset = tzOffsetMinutes,
         isCancelled: externalCancelled = null,
       } = options;
 
@@ -786,16 +861,18 @@ export function createSearchSession({
 
       async function runPass(passQueryText) {
         const parsed = parseQuery(passQueryText);
+        const window = resolveTimeWindow(parsed.timeFilters, { now, tzOffsetMinutes: callTzOffset });
         if (parsed.terms.length === 0) {
-          return emptyResponse(parsed, maxLevels);
+          return emptyResponse(parsed, maxLevels, { window });
         }
 
         const terms = parsed.terms;
         const hiddenTitles = Array.isArray(hiddenBranches) ? hiddenBranches : [];
-        const needsTitles = parsed.refInclude.length > 0
+        const baseNeedsTitles = parsed.refInclude.length > 0
           || parsed.refExclude.length > 0
           || parsed.scopes.length > 0
-          || hiddenTitles.length > 0;
+          || hiddenTitles.length > 0
+          || Boolean(window);
 
         let rebuiltInCall = false;
         let index;
@@ -822,6 +899,7 @@ export function createSearchSession({
             if (isCancelled()) return { cancelled: true };
           }
 
+          const needsTitles = baseNeedsTitles || (followPageLinks && index.pageReferrers.size > 0);
           titles = needsTitles ? await loadTitles(index) : null;
           if (isCancelled()) return { cancelled: true };
 
@@ -833,6 +911,7 @@ export function createSearchSession({
               missingScopes,
               scopes: [...parsed.scopes],
               terms: terms.map((t) => t.term),
+              window,
             });
           }
 
@@ -1014,7 +1093,17 @@ export function createSearchSession({
           order,
         };
 
+        const dailyPageDates = window ? getDailyPageDates(index, titles) : null;
+        const applyWindow = window
+          ? (list) => list.filter((item) => {
+            if (isTimeInWindow(item.recency, window)) return true;
+            const dailyDate = dailyPageDates.get(rootPageOf(item.id, index.parents));
+            return dailyDate ? isDailyDateInWindow(dailyDate, window, callTzOffset) : false;
+          })
+          : (list) => list;
+
         const ranked = rank({ ...rankArgs, includeHits, includeQuality });
+        const exactResults = applyWindow(ranked.results);
 
         let formOnly = [];
         let effectiveMissing = ranked.missing;
@@ -1025,15 +1114,41 @@ export function createSearchSession({
             includeQuality: formQuality,
             timeOf: formTimeOf,
           });
-          const exactIds = new Set(ranked.results.map((item) => item.id));
-          formOnly = formRanked.results
+          const exactIds = new Set(exactResults.map((item) => item.id));
+          formOnly = applyWindow(formRanked.results)
             .filter((item) => !exactIds.has(item.id))
             .map((item) => ({ ...item, wordForm: true, terms: formNeedles }));
           effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
         }
 
-        let activeResults = [...ranked.results, ...formOnly];
-        let exactRaw = ranked.results.length;
+        const linkableRefs = followPageLinks && index.pageReferrers.size > 0
+          ? getLinkablePageReferrers(index, titles)
+          : null;
+        const pageLinkParentsOf = linkableRefs && linkableRefs.size > 0
+          ? (id) => linkableRefs.get(id)
+          : null;
+
+        let linkOnly = [];
+        if (pageLinkParentsOf) {
+          const linkRanked = rank({
+            ...rankArgs,
+            includeHits,
+            includeQuality,
+            pageLinkParentsOf,
+          });
+          const listedIds = new Set([
+            ...exactResults.map((item) => item.id),
+            ...formOnly.map((item) => item.id),
+          ]);
+          linkOnly = applyWindow(linkRanked.results)
+            .filter((item) => !listedIds.has(item.id))
+            .map((item) => ({ ...item, linkOnly: true }));
+        }
+
+        let activeResults = [...exactResults, ...formOnly, ...linkOnly];
+        let exactRaw = exactResults.length;
+        let formRaw = formOnly.length;
+        let linkRaw = linkOnly.length;
         let isClosest = false;
         let isWeak = false;
 
@@ -1055,7 +1170,7 @@ export function createSearchSession({
                 dropIndex: dropIdx,
                 without: needles[dropIdx],
                 terms: needles.filter(keep),
-                results: subRanked.results,
+                results: applyWindow(subRanked.results),
               });
             }
 
@@ -1063,6 +1178,8 @@ export function createSearchSession({
             if (merged.length > 0) {
               activeResults = merged;
               exactRaw = merged.length;
+              formRaw = 0;
+              linkRaw = 0;
               isClosest = true;
             }
           }
@@ -1072,20 +1189,24 @@ export function createSearchSession({
         }
 
         const activeRawTotal = activeResults.length;
-        const formRaw = activeRawTotal - exactRaw;
         let cursor = 0;
         let droppedExact = 0;
         let droppedForm = 0;
+        let droppedLink = 0;
         const countDropped = (slice, models) => {
           const sliceForms = slice.filter((item) => item.wordForm).length;
+          const sliceLinks = slice.filter((item) => item.linkOnly).length;
           const modelForms = models.filter((model) => model.wordForm).length;
+          const modelLinks = models.filter((model) => model.viaPageLink).length;
           droppedForm += sliceForms - modelForms;
-          droppedExact += (slice.length - sliceForms) - (models.length - modelForms);
+          droppedLink += sliceLinks - modelLinks;
+          droppedExact += (slice.length - sliceForms - sliceLinks) - (models.length - modelForms - modelLinks);
         };
         const totals = () => ({
-          total: activeRawTotal - droppedExact - droppedForm,
+          total: activeRawTotal - droppedExact - droppedForm - droppedLink,
           exactTotal: exactRaw - droppedExact,
           formTotal: formRaw - droppedForm,
+          linkTotal: linkRaw - droppedLink,
         });
         let loadingMore = false;
         const parentsSnapshot = index.parents;
@@ -1119,6 +1240,7 @@ export function createSearchSession({
           for (const item of topItems) {
             if (typeof uidById.get(item.id) === "string" && uidById.get(item.id).length > 0) continue;
             if (item.wordForm) droppedForm += 1;
+            else if (item.linkOnly) droppedLink += 1;
             else droppedExact += 1;
           }
         } else {
@@ -1138,11 +1260,12 @@ export function createSearchSession({
           const rawGroups = [];
           for (const dropIdx of dropIndexes) {
             const keep = (_, idx) => idx !== dropIdx;
-            const subExact = rank({
+            const subExact = applyWindow(rank({
               ...rankArgs,
               includeHits: includeHits.filter(keep),
               includeQuality: includeQuality.filter(keep),
-            });
+            }).results);
+            const subExactIds = new Set(subExact.map((item) => item.id));
             const subHasForms = stemScans.some((scan, idx) => idx !== dropIdx && Boolean(scan));
             let subFormOnly = [];
             if (subHasForms) {
@@ -1152,12 +1275,24 @@ export function createSearchSession({
                 includeQuality: formQuality.filter(keep),
                 timeOf: formTimeOf,
               });
-              const subExactIds = new Set(subExact.results.map((item) => item.id));
-              subFormOnly = subForm.results
+              subFormOnly = applyWindow(subForm.results)
                 .filter((item) => !subExactIds.has(item.id))
                 .map((item) => ({ ...item, wordForm: true }));
             }
-            const candidates = [...subExact.results, ...subFormOnly].filter((item) => !exactIds.has(item.id));
+            let subLinkOnly = [];
+            if (pageLinkParentsOf) {
+              const subLink = rank({
+                ...rankArgs,
+                includeHits: includeHits.filter(keep),
+                includeQuality: includeQuality.filter(keep),
+                pageLinkParentsOf,
+              });
+              const subListedIds = new Set([...subExactIds, ...subFormOnly.map((item) => item.id)]);
+              subLinkOnly = applyWindow(subLink.results)
+                .filter((item) => !subListedIds.has(item.id))
+                .map((item) => ({ ...item, linkOnly: true }));
+            }
+            const candidates = [...subExact, ...subFormOnly, ...subLinkOnly].filter((item) => !exactIds.has(item.id));
             if (candidates.length === 0) continue;
             rawGroups.push({
               dropIndex: dropIdx,
@@ -1294,6 +1429,8 @@ export function createSearchSession({
           total: resolvedTotal,
           exactTotal: resolved.exactTotal,
           formTotal: resolved.formTotal,
+          linkTotal: resolved.linkTotal,
+          window,
           closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
           groups,

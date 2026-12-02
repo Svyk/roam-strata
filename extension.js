@@ -1,5 +1,275 @@
 /* Strata v0.4.1 | MIT | generated; edit src/ */
 
+// src/time.js
+var FULL_MONTHS = Object.freeze([
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December"
+]);
+var SHORT_MONTHS = Object.freeze([
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec"
+]);
+var MONTH_INDEX = new Map(FULL_MONTHS.map((name, i) => [name, i + 1]));
+var DAILY_TITLE_RE = /^(January|February|March|April|May|June|July|August|September|October|November|December) ([1-9]|[12]\d|3[01])(st|nd|rd|th), (\d{4})$/;
+var TIME_PREFIX_RE = /^(after|before|during|last):(.*)$/i;
+var ISO_DATE_RE = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/;
+var RELATIVE_RE = /^(\d+)([dwm])$/i;
+var MAX_RELATIVE = Object.freeze({ d: 36500, w: 5200, m: 1200 });
+function isLeapYear(year) {
+  return year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+}
+function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+function expectedOrdinal(day) {
+  const mod100 = day % 100;
+  if (mod100 >= 11 && mod100 <= 13) return "th";
+  const mod10 = day % 10;
+  if (mod10 === 1) return "st";
+  if (mod10 === 2) return "nd";
+  if (mod10 === 3) return "rd";
+  return "th";
+}
+function parseDailyPageTitle(title) {
+  if (typeof title !== "string") return null;
+  const match = DAILY_TITLE_RE.exec(title);
+  if (!match) return null;
+  const month = MONTH_INDEX.get(match[1]);
+  const day = Number.parseInt(match[2], 10);
+  const suffix = match[3];
+  const year = Number.parseInt(match[4], 10);
+  if (!month || year < 1) return null;
+  if (day < 1 || day > daysInMonth(year, month)) return null;
+  if (suffix !== expectedOrdinal(day)) return null;
+  return { year, month, day };
+}
+function parseTimeToken(raw) {
+  if (typeof raw !== "string") return null;
+  const match = TIME_PREFIX_RE.exec(raw);
+  if (!match) return null;
+  const kind = match[1].toLowerCase();
+  const value = match[2];
+  if (kind === "last") {
+    const rel = RELATIVE_RE.exec(value);
+    if (!rel) return { valid: false, kind, raw };
+    const amount = Number.parseInt(rel[1], 10);
+    const unit = rel[2].toLowerCase();
+    if (!Number.isFinite(amount) || amount < 1 || amount > MAX_RELATIVE[unit]) {
+      return { valid: false, kind, raw };
+    }
+    return { valid: true, kind, amount, unit, raw };
+  }
+  const dateMatch = ISO_DATE_RE.exec(value);
+  if (!dateMatch) return { valid: false, kind, raw };
+  const year = Number.parseInt(dateMatch[1], 10);
+  if (year < 1) return { valid: false, kind, raw };
+  const hasMonth = dateMatch[2] !== void 0;
+  const hasDay = dateMatch[3] !== void 0;
+  const month = hasMonth ? Number.parseInt(dateMatch[2], 10) : 1;
+  const day = hasDay ? Number.parseInt(dateMatch[3], 10) : 1;
+  if (month < 1 || month > 12) return { valid: false, kind, raw };
+  if (day < 1 || day > daysInMonth(year, month)) return { valid: false, kind, raw };
+  const precision = hasDay ? "day" : hasMonth ? "month" : "year";
+  return { valid: true, kind, precision, year, month, day, raw };
+}
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+function pad4(n) {
+  return String(n).padStart(4, "0");
+}
+function formatYmd({ year, month, day }) {
+  return `${pad4(year)}-${pad2(month)}-${pad2(day)}`;
+}
+function sameYmd(a, b) {
+  return a.year === b.year && a.month === b.month && a.day === b.day;
+}
+function addCalendarDays({ year, month, day }, deltaDays) {
+  const dt = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return {
+    year: dt.getUTCFullYear(),
+    month: dt.getUTCMonth() + 1,
+    day: dt.getUTCDate()
+  };
+}
+function nextMonthFirst({ year, month }) {
+  return month === 12 ? { year: year + 1, month: 1, day: 1 } : { year, month: month + 1, day: 1 };
+}
+function subtractCalendarMonths({ year, month, day }, months) {
+  const total = year * 12 + (month - 1) - months;
+  const targetYear = Math.floor(total / 12);
+  const targetMonth = (total % 12 + 12) % 12 + 1;
+  const targetDay = Math.min(day, daysInMonth(targetYear, targetMonth));
+  return { year: targetYear, month: targetMonth, day: targetDay };
+}
+function localStartOfDayMs(year, month, day, tzOffsetMinutes = void 0) {
+  if (typeof tzOffsetMinutes === "number" && Number.isFinite(tzOffsetMinutes)) {
+    return Date.UTC(year, month - 1, day, 0, 0, 0, 0) - tzOffsetMinutes * 6e4;
+  }
+  const dt = /* @__PURE__ */ new Date(0);
+  dt.setFullYear(year, month - 1, day);
+  dt.setHours(0, 0, 0, 0);
+  return dt.getTime();
+}
+function localYmdFromMs(ms, tzOffsetMinutes = void 0) {
+  if (typeof tzOffsetMinutes === "number" && Number.isFinite(tzOffsetMinutes)) {
+    const dt2 = new Date(ms + tzOffsetMinutes * 6e4);
+    return {
+      year: dt2.getUTCFullYear(),
+      month: dt2.getUTCMonth() + 1,
+      day: dt2.getUTCDate()
+    };
+  }
+  const dt = new Date(ms);
+  return {
+    year: dt.getFullYear(),
+    month: dt.getMonth() + 1,
+    day: dt.getDate()
+  };
+}
+function formatDateLabel({ year, month, day }, precision = "day") {
+  if (precision === "year") return `${year}`;
+  if (precision === "month") return `${SHORT_MONTHS[month - 1]} ${year}`;
+  return `${SHORT_MONTHS[month - 1]} ${day}, ${year}`;
+}
+function formatRelativeLabel(amount, unit) {
+  const unitName = unit === "d" ? "day" : unit === "w" ? "week" : "month";
+  return `last ${amount} ${amount === 1 ? unitName : `${unitName}s`}`;
+}
+function formatWindowLabel(filters, fromYmd, toYmd, fromMs, toMs) {
+  if (filters.length === 1) {
+    const only = filters[0];
+    if (only.kind === "last") return formatRelativeLabel(only.amount, only.unit);
+    if (only.kind === "during") return formatDateLabel(only, only.precision);
+    if (only.kind === "after") return `from ${formatDateLabel(only, only.precision)}`;
+    if (only.kind === "before") return `before ${formatDateLabel(only, only.precision)}`;
+  }
+  if (fromMs !== null && toMs !== null) {
+    if (fromMs >= toMs) return "empty date range";
+    if (sameYmd(toYmd, addCalendarDays(fromYmd, 1))) {
+      return formatDateLabel(fromYmd, "day");
+    }
+    if (fromYmd.day === 1 && sameYmd(toYmd, nextMonthFirst(fromYmd))) {
+      return formatDateLabel(fromYmd, "month");
+    }
+    if (fromYmd.month === 1 && fromYmd.day === 1 && toYmd.month === 1 && toYmd.day === 1 && toYmd.year === fromYmd.year + 1) {
+      return `${fromYmd.year}`;
+    }
+    const endInclusive = addCalendarDays(toYmd, -1);
+    if (fromYmd.year === endInclusive.year) {
+      return `${SHORT_MONTHS[fromYmd.month - 1]} ${fromYmd.day} – ${formatDateLabel(endInclusive, "day")}`;
+    }
+    return `${formatDateLabel(fromYmd, "day")} – ${formatDateLabel(endInclusive, "day")}`;
+  }
+  if (fromYmd) {
+    const precision = fromYmd.month === 1 && fromYmd.day === 1 ? "year" : fromYmd.day === 1 ? "month" : "day";
+    return `from ${formatDateLabel(fromYmd, precision)}`;
+  }
+  if (toYmd) {
+    const precision = toYmd.month === 1 && toYmd.day === 1 ? "year" : toYmd.day === 1 ? "month" : "day";
+    return `before ${formatDateLabel(toYmd, precision)}`;
+  }
+  return "";
+}
+function resolveTimeWindow(filters, { now = () => Date.now(), tzOffsetMinutes = void 0 } = {}) {
+  if (!Array.isArray(filters) || filters.length === 0) return null;
+  let fromMs = null;
+  let fromYmd = null;
+  let toMs = null;
+  let toYmd = null;
+  let cachedToday = null;
+  const getToday = () => {
+    if (!cachedToday) {
+      const nowMs = typeof now === "function" ? now() : Number(now);
+      cachedToday = localYmdFromMs(nowMs, tzOffsetMinutes);
+    }
+    return cachedToday;
+  };
+  for (let i = 0; i < filters.length; i += 1) {
+    const f = filters[i];
+    if (!f) continue;
+    let itemFromYmd = null;
+    let itemToYmd = null;
+    if (f.kind === "after") {
+      itemFromYmd = { year: f.year, month: f.month, day: f.day };
+    } else if (f.kind === "before") {
+      itemToYmd = { year: f.year, month: f.month, day: f.day };
+    } else if (f.kind === "during") {
+      itemFromYmd = { year: f.year, month: f.month, day: f.day };
+      if (f.precision === "year") {
+        itemToYmd = { year: f.year + 1, month: 1, day: 1 };
+      } else if (f.precision === "month") {
+        itemToYmd = nextMonthFirst(itemFromYmd);
+      } else {
+        itemToYmd = addCalendarDays(itemFromYmd, 1);
+      }
+    } else if (f.kind === "last") {
+      const today = getToday();
+      if (f.unit === "d") itemFromYmd = addCalendarDays(today, -f.amount);
+      else if (f.unit === "w") itemFromYmd = addCalendarDays(today, -f.amount * 7);
+      else if (f.unit === "m") itemFromYmd = subtractCalendarMonths(today, f.amount);
+      itemToYmd = addCalendarDays(today, 1);
+    }
+    if (itemFromYmd) {
+      const ms = localStartOfDayMs(itemFromYmd.year, itemFromYmd.month, itemFromYmd.day, tzOffsetMinutes);
+      if (fromMs === null || ms > fromMs) {
+        fromMs = ms;
+        fromYmd = itemFromYmd;
+      }
+    }
+    if (itemToYmd) {
+      const ms = localStartOfDayMs(itemToYmd.year, itemToYmd.month, itemToYmd.day, tzOffsetMinutes);
+      if (toMs === null || ms < toMs) {
+        toMs = ms;
+        toYmd = itemToYmd;
+      }
+    }
+  }
+  return {
+    from: fromYmd ? formatYmd(fromYmd) : null,
+    to: toYmd ? formatYmd(toYmd) : null,
+    fromMs,
+    toMs,
+    label: formatWindowLabel(filters, fromYmd, toYmd, fromMs, toMs)
+  };
+}
+function isTimeInWindow(ms, window) {
+  if (!window) return true;
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return false;
+  if (window.fromMs !== null && ms < window.fromMs) return false;
+  if (window.toMs !== null && ms >= window.toMs) return false;
+  return true;
+}
+function isDailyDateInWindow(date, window, tzOffsetMinutes = void 0) {
+  if (!window || !date) return false;
+  const ms = localStartOfDayMs(date.year, date.month, date.day, tzOffsetMinutes);
+  if (window.fromMs !== null && ms < window.fromMs) return false;
+  if (window.toMs !== null && ms >= window.toMs) return false;
+  return true;
+}
+
 // src/query.js
 var MAX_INCLUDE_TERMS = 8;
 var MAX_EXCLUDE_TERMS = 4;
@@ -169,6 +439,22 @@ function tokenize(text) {
       raw = text.slice(wordStart, i);
     }
     if (raw.trim().length === 0) continue;
+    if (!excluded && !quoted) {
+      const timeFilter = parseTimeToken(raw);
+      if (timeFilter) {
+        tokens.push({
+          kind: "time",
+          timeFilter,
+          term: raw.toLowerCase(),
+          raw: text.slice(start, i),
+          excluded: false,
+          quoted: false,
+          start,
+          end: i
+        });
+        continue;
+      }
+    }
     tokens.push({
       kind: "word",
       term: raw.toLowerCase(),
@@ -209,6 +495,7 @@ function emptyQuery() {
     refInclude: [],
     refExclude: [],
     scopes: [],
+    timeFilters: [],
     stems: [],
     terms: [],
     spans: [],
@@ -280,6 +567,19 @@ function parseQuery(text) {
   for (const extra of rawScopes.slice(MAX_SCOPES)) {
     addIgnored(extra.raw);
   }
+  const timeFilters = [];
+  const seenTime = /* @__PURE__ */ new Set();
+  for (const token of tokens) {
+    if (token.kind !== "time") continue;
+    if (!token.timeFilter.valid) {
+      addIgnored(token.raw);
+      continue;
+    }
+    if (!seenTime.has(token.term)) {
+      seenTime.add(token.term);
+      timeFilters.push(token.timeFilter);
+    }
+  }
   const terms = keptInclude.map((item) => item.kind === "word" ? item.quoted ? { kind: "word", term: item.term, quoted: true } : { kind: "word", term: item.term, quoted: false, stem: stemTerm(item.term) } : { kind: "ref", term: item.title, title: item.title, raw: item.raw });
   const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
   const kept = /* @__PURE__ */ new Map();
@@ -293,6 +593,18 @@ function parseQuery(text) {
     kept.set(keyOf("scope", false, item.title.toLowerCase()), -1);
   }
   const spans = tokens.map((token) => {
+    if (token.kind === "time") {
+      return {
+        start: token.start,
+        end: token.end,
+        kind: "time",
+        excluded: false,
+        quoted: false,
+        term: token.raw,
+        index: -1,
+        ignored: !token.timeFilter.valid
+      };
+    }
     const key = keyOf(token.kind, token.excluded, token.term);
     const index = kept.get(key);
     return {
@@ -313,6 +625,7 @@ function parseQuery(text) {
     refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
     refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
     scopes: keptScopes.map((item) => item.title),
+    timeFilters,
     terms,
     spans,
     ignored
@@ -362,7 +675,8 @@ var SETTING_IDS = Object.freeze({
   hiddenBranches: "hidden-branches",
   reveal: "reveal",
   wordForms: "word-forms",
-  searchLog: "search-log"
+  searchLog: "search-log",
+  followPageLinks: "follow-page-links"
 });
 var SETTING_DEFAULTS = Object.freeze({
   levels: 4,
@@ -372,7 +686,8 @@ var SETTING_DEFAULTS = Object.freeze({
   hiddenBranches: "",
   reveal: true,
   wordForms: true,
-  searchLog: false
+  searchLog: false,
+  followPageLinks: true
 });
 var LEVEL_MIN = 2;
 var LEVEL_MAX = 8;
@@ -435,6 +750,7 @@ function readSettings(extensionAPI) {
   const rawReveal = get(SETTING_IDS.reveal);
   const rawWordForms = get(SETTING_IDS.wordForms);
   const rawSearchLog = get(SETTING_IDS.searchLog);
+  const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
     searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
@@ -443,7 +759,8 @@ function readSettings(extensionAPI) {
     hiddenBranches: parseHiddenBranches(rawHiddenBranches),
     reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
     wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
-    searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog)
+    searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
+    followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks)
   };
 }
 async function initializeSettings(extensionAPI) {
@@ -471,6 +788,9 @@ async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.searchLog) == null) {
     await extensionAPI.settings.set(SETTING_IDS.searchLog, SETTING_DEFAULTS.searchLog);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.followPageLinks) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.followPageLinks, SETTING_DEFAULTS.followPageLinks);
   }
 }
 function createSettingsPanel() {
@@ -542,6 +862,14 @@ function createSettingsPanel() {
         action: {
           type: "switch"
         }
+      },
+      {
+        id: SETTING_IDS.followPageLinks,
+        name: "Follow page links",
+        description: "Also find words across non-daily pages linked with [[Page]] (up to 50 links), after exact and word-form results.",
+        action: {
+          type: "switch"
+        }
       }
     ]
   };
@@ -555,7 +883,7 @@ var MIN_TOOL_LIMIT = 1;
 var MAX_TOOL_LIMIT = 25;
 var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
 var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
-var GUIDE = `Roam's search matches one block at a time. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Use strata_search when concepts span parents, children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a branch, in:[[Page]] to scope to a branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 start, 1 inside). Zero total returns closest (merged near misses for 3+ words); weak 3+ word matches (<50 pts) return groups (each without one word). 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.`;
+var GUIDE = 'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Zero total returns closest (3+ words); weak 3+ word matches (<50 pts) return groups. 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. levels 2-8; limit 1-25 (10).';
 var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit", "autocorrect"]);
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
@@ -606,6 +934,7 @@ function validateArgs(args) {
 function formatResult(item) {
   return {
     ...item.wordForm ? { word_form: true } : {},
+    ...item.viaPageLink ? { via_page_link: true } : {},
     uid: item.uid,
     type: item.isPage ? "page" : "block",
     page: clipText(item.pageTitle),
@@ -618,6 +947,7 @@ function formatResult(item) {
       levels_down: ev.mark,
       terms: (ev.terms || []).map((t) => isPatternTerm(t) ? t.pattern : t),
       via_reference: Boolean(ev.viaRef),
+      ...ev.viaPageLink ? { via_page_link: true } : {},
       quality: ev.quality ?? null
     }))
   };
@@ -632,7 +962,7 @@ function createSearchTool(runtime) {
       properties: {
         query: {
           type: "string",
-          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, and in:[[Page]] to search one page only.'
+          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, in:[[Page]] to scope to a page, and time filters after:/before:/during:/last:.'
         },
         levels: {
           type: "integer",
@@ -663,13 +993,21 @@ function createSearchTool(runtime) {
         return { ok: false, error: "Strata is not running." };
       }
       try {
-        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : { levels: 4, searchCode: false, followRefs: true, hiddenBranches: [], wordForms: true };
+        const settings = typeof runtime.getSettings === "function" ? runtime.getSettings() : {
+          levels: 4,
+          searchCode: false,
+          followRefs: true,
+          followPageLinks: true,
+          hiddenBranches: [],
+          wordForms: true
+        };
         const levels = checked.levels ?? settings.levels;
         const session = runtime.getSession();
         const response = await session.search(checked.query, {
           maxLevels: levels,
           searchCode: settings.searchCode,
           followRefs: settings.followRefs ?? true,
+          followPageLinks: settings.followPageLinks ?? true,
           hiddenBranches: settings.hiddenBranches ?? [],
           wordForms: settings.wordForms ?? true,
           autocorrect: checked.autocorrect,
@@ -694,6 +1032,7 @@ function createSearchTool(runtime) {
           levels,
           total,
           form_total: isClosest ? 0 : response.formTotal ?? 0,
+          link_total: isClosest ? 0 : response.linkTotal ?? 0,
           missing: [...response.missingTerms || []],
           scopes: [...response.scopes || []],
           hidden: [...response.hidden || []],
@@ -701,6 +1040,9 @@ function createSearchTool(runtime) {
           suggestions,
           results: isClosest ? [] : response.results.map(formatResult)
         };
+        if (response.window) {
+          payload.window = { from: response.window.from, to: response.window.to };
+        }
         if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
         if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
         if (response.missingScopes?.length > 0) {
@@ -1458,18 +1800,21 @@ function truncatePath(path, maxChars = 76) {
 }
 function mergeEvidence(rankedResult, terms, nodeById) {
   const byHitId = /* @__PURE__ */ new Map();
-  const { marks, evidence, viaRef, qualities } = rankedResult;
+  const { marks, evidence, viaRef, viaPageLink, qualities } = rankedResult;
+  const hasPageLinkField = Array.isArray(viaPageLink);
   for (let i = 0; i < terms.length; i += 1) {
     const mark = marks[i];
     if (mark === 0) continue;
     const hitId = evidence[i];
     const isRef = Boolean(viaRef?.[i]);
+    const isPageLink = Boolean(viaPageLink?.[i]);
     const existing = byHitId.get(hitId);
     const quality = qualities ? qualities[i] : void 0;
     if (existing) {
       existing.terms.push(terms[i]);
       if (mark < existing.mark) existing.mark = mark;
       if (isRef) existing.viaRef = true;
+      if (isPageLink) existing.viaPageLink = true;
       if (quality !== void 0 && !(existing.quality >= quality)) existing.quality = quality;
     } else {
       const node = nodeById.get(hitId);
@@ -1480,6 +1825,7 @@ function mergeEvidence(rankedResult, terms, nodeById) {
         mark,
         terms: [terms[i]],
         viaRef: isRef,
+        viaPageLink: isPageLink,
         quality,
         firstIndex: i
       });
@@ -1487,12 +1833,13 @@ function mergeEvidence(rankedResult, terms, nodeById) {
   }
   const merged = [...byHitId.values()];
   merged.sort((a, b) => a.mark - b.mark || a.firstIndex - b.firstIndex);
-  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef, quality }) => ({
+  return merged.map(({ uid, text, mark, terms: matchedTerms, viaRef: isRef, viaPageLink: isPageLink, quality }) => ({
     uid,
     text,
     mark,
     terms: matchedTerms,
     viaRef: isRef,
+    ...hasPageLinkField ? { viaPageLink: isPageLink } : {},
     ...quality === void 0 ? {} : { quality }
   }));
 }
@@ -1700,9 +2047,361 @@ function createRevealController({
   };
 }
 
+// src/engine.js
+var UNITS_BY_MARK = [
+  1e8,
+  1e7,
+  1e6,
+  1e5,
+  1e4,
+  1e3,
+  100,
+  10,
+  1
+];
+var POINTS_DIVISOR = 1e5;
+var LINK_FAN_IN = 50;
+function unitsForMark(mark) {
+  if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
+  return Math.max(1, Math.round(10 ** (8 - mark)));
+}
+var DEFAULT_ORDER = Object.freeze([
+  "units",
+  "quality",
+  "floorSignificance",
+  "frecency",
+  "significance",
+  "recency",
+  "id"
+]);
+function sortValue(item, key) {
+  if (key === "floorSignificance") return Math.floor(item.significance ?? 0);
+  return item[key] ?? 0;
+}
+function createComparator(order = DEFAULT_ORDER) {
+  const keys = order && order.length > 0 ? [...order] : [...DEFAULT_ORDER];
+  return (a, b) => {
+    for (let i = 0; i < keys.length; i += 1) {
+      const diff = sortValue(b, keys[i]) - sortValue(a, keys[i]);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  };
+}
+function qualityLookup(source) {
+  if (typeof source === "number") return () => source;
+  if (source && typeof source.get === "function") return (id) => source.get(id) ?? 1;
+  return () => 1;
+}
+function makeCounter(childrenOf, memo) {
+  const memos = memo || [];
+  const count = (node, levels) => {
+    if (levels <= 0 || typeof childrenOf !== "function") return 1;
+    let map = memos[levels];
+    if (!map) {
+      map = /* @__PURE__ */ new Map();
+      memos[levels] = map;
+    }
+    const cached = map.get(node);
+    if (cached !== void 0) return cached;
+    let total = 1;
+    const kids = childrenOf(node);
+    if (kids) {
+      for (let i = 0; i < kids.length; i += 1) total += count(kids[i], levels - 1);
+    }
+    map.set(node, total);
+    return total;
+  };
+  return count;
+}
+function buildBucket(hits, parentsOf, maxLevels, qualityOf, pageLinkParentsOf = null) {
+  const best = /* @__PURE__ */ new Map();
+  const source = /* @__PURE__ */ new Map();
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+  const usedLink = hasPageLinks ? /* @__PURE__ */ new Map() : null;
+  const ordered = [...hits].sort((a, b) => qualityOf(b) - qualityOf(a) || b - a);
+  let hitCount = 0;
+  for (let i = 0; i < ordered.length; i += 1) {
+    const hit = ordered[i];
+    if (i > 0 && hit === ordered[i - 1]) continue;
+    hitCount += 1;
+    const existingHit = best.get(hit);
+    if (existingHit !== void 0 && existingHit <= 0) continue;
+    best.set(hit, 0);
+    source.set(hit, hit);
+    if (hasPageLinks) usedLink.set(hit, false);
+    if (maxLevels <= 0) continue;
+    if (!hasPageLinks) {
+      const queue2 = [hit, 0];
+      let head2 = 0;
+      while (head2 < queue2.length) {
+        const node = queue2[head2++];
+        const nextMark = queue2[head2++] + 1;
+        const parents = parentsOf(node);
+        if (!parents || parents.length === 0) continue;
+        for (let p = 0; p < parents.length; p += 1) {
+          const parent = parents[p];
+          if (parent === void 0) continue;
+          const existing = best.get(parent);
+          if (existing !== void 0 && existing <= nextMark) continue;
+          best.set(parent, nextMark);
+          source.set(parent, hit);
+          if (nextMark < maxLevels) {
+            queue2.push(parent, nextMark);
+          }
+        }
+      }
+      continue;
+    }
+    const queue = [hit, 0, false];
+    let head = 0;
+    const relax = (parent, nextMark, nextUsedLink) => {
+      if (parent === void 0) return;
+      const existing = best.get(parent);
+      if (existing !== void 0) {
+        if (existing < nextMark) return;
+        if (existing === nextMark) {
+          if (source.get(parent) === hit && usedLink.get(parent) === true && !nextUsedLink) {
+            usedLink.set(parent, false);
+            if (nextMark < maxLevels) queue.push(parent, nextMark, false);
+          }
+          return;
+        }
+      }
+      best.set(parent, nextMark);
+      source.set(parent, hit);
+      usedLink.set(parent, nextUsedLink);
+      if (nextMark < maxLevels) queue.push(parent, nextMark, nextUsedLink);
+    };
+    while (head < queue.length) {
+      const node = queue[head++];
+      const nextMark = queue[head++] + 1;
+      const nodeUsedLink = queue[head++];
+      const parents = parentsOf(node);
+      if (parents && parents.length > 0) {
+        for (let p = 0; p < parents.length; p += 1) {
+          relax(parents[p], nextMark, nodeUsedLink);
+        }
+      }
+      const linkParents = pageLinkParentsOf(node);
+      if (linkParents && linkParents.length > 0) {
+        for (let p = 0; p < linkParents.length; p += 1) {
+          relax(linkParents[p], nextMark, true);
+        }
+      }
+    }
+  }
+  return { best, source, usedLink, hitCount };
+}
+function isViaRef(resultId, evidenceId, mark, parentOf) {
+  let current = evidenceId;
+  for (let step = 0; step < mark; step += 1) {
+    current = parentOf(current);
+    if (current === void 0) return true;
+  }
+  return current !== resultId;
+}
+function rank({
+  includeHits,
+  excludeHits = [],
+  parentsOf,
+  parentOf,
+  pageLinkParentsOf = null,
+  maxLevels = 4,
+  skip = null,
+  excludedNodes = null,
+  scopeNodes = null,
+  includeQuality = null,
+  nodeCount = 0,
+  childrenOf = null,
+  countMemo = null,
+  timeOf = null,
+  frecencyById = null,
+  order = DEFAULT_ORDER
+}) {
+  if (!includeHits || includeHits.length === 0) {
+    return { results: [], total: 0, missing: [] };
+  }
+  const realParentOf = typeof parentOf === "function" ? parentOf : () => void 0;
+  const resolveParents = typeof parentsOf === "function" ? parentsOf : (id) => {
+    const parent = realParentOf(id);
+    return parent === void 0 ? [] : [parent];
+  };
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+  const allParentsOf = hasPageLinks ? (id) => {
+    const base = resolveParents(id);
+    const links = pageLinkParentsOf(id);
+    if (!links || links.length === 0) return base;
+    if (!base || base.length === 0) return links;
+    return [...base, ...links];
+  } : resolveParents;
+  const termCount = includeHits.length;
+  const hasSkip = skip && skip.size > 0;
+  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
+  const hasScope = Boolean(scopeNodes);
+  const dropHit = (id) => hasSkip && skip.has(id) || hasExcludedNodes && excludedNodes.has(id) || hasScope && !scopeNodes.has(id);
+  const hasDrop = hasSkip || hasExcludedNodes || hasScope;
+  const cleanedInclude = [];
+  const missing = [];
+  for (let i = 0; i < termCount; i += 1) {
+    const raw = includeHits[i] || [];
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
+    cleanedInclude.push(kept);
+    if (kept.length === 0) missing.push(i);
+  }
+  if (missing.length > 0) {
+    return { results: [], total: 0, missing };
+  }
+  const qualityOfTerm = [];
+  for (let i = 0; i < termCount; i += 1) {
+    qualityOfTerm.push(qualityLookup(includeQuality?.[i]));
+  }
+  const buckets = new Array(termCount);
+  let smallestIndex = 0;
+  for (let i = 0; i < termCount; i += 1) {
+    buckets[i] = buildBucket(
+      cleanedInclude[i],
+      resolveParents,
+      maxLevels,
+      qualityOfTerm[i],
+      hasPageLinks ? pageLinkParentsOf : null
+    );
+    if (buckets[i].best.size < buckets[smallestIndex].best.size) {
+      smallestIndex = i;
+    }
+  }
+  const excludeBuckets = [];
+  for (const raw of excludeHits) {
+    if (!raw || raw.length === 0) continue;
+    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
+    if (kept.length > 0) {
+      excludeBuckets.push(buildBucket(kept, allParentsOf, maxLevels, () => 0).best);
+    }
+  }
+  const universe = hasScope ? scopeNodes.size : nodeCount;
+  const logComplement = buckets.map((bucket) => {
+    if (!(universe > 0)) return 0;
+    const p = bucket.hitCount / universe;
+    return p > 0 && p < 1 ? Math.log1p(-p) : 0;
+  });
+  const count = makeCounter(childrenOf, countMemo);
+  const candidates = [];
+  for (const [nodeId] of buckets[smallestIndex].best) {
+    if (hasExcludedNodes && excludedNodes.has(nodeId)) continue;
+    if (hasScope && !scopeNodes.has(nodeId)) continue;
+    let matchedAll = true;
+    for (let i = 0; i < termCount; i += 1) {
+      if (i === smallestIndex) continue;
+      if (!buckets[i].best.has(nodeId)) {
+        matchedAll = false;
+        break;
+      }
+    }
+    if (!matchedAll) continue;
+    let excluded = false;
+    for (let j = 0; j < excludeBuckets.length; j += 1) {
+      if (excludeBuckets[j].has(nodeId)) {
+        excluded = true;
+        break;
+      }
+    }
+    if (excluded) continue;
+    const marks = new Array(termCount);
+    const evidence = new Array(termCount);
+    const qualities = new Array(termCount);
+    let units = 0;
+    let quality = 0;
+    let significance = 0;
+    let recency = 0;
+    for (let i = 0; i < termCount; i += 1) {
+      const m = buckets[i].best.get(nodeId);
+      const evidenceId = buckets[i].source.get(nodeId);
+      marks[i] = m;
+      evidence[i] = evidenceId;
+      units += unitsForMark(m);
+      qualities[i] = qualityOfTerm[i](evidenceId);
+      quality += qualities[i];
+      if (logComplement[i] !== 0) {
+        significance -= Math.log(-Math.expm1(count(nodeId, m) * logComplement[i]));
+      }
+      if (typeof timeOf === "function") {
+        const time = timeOf(evidenceId) || 0;
+        if (time > recency) recency = time;
+      }
+    }
+    candidates.push({
+      id: nodeId,
+      units,
+      points: units / POINTS_DIVISOR,
+      marks,
+      evidence,
+      qualities,
+      quality,
+      significance,
+      recency,
+      frecency: frecencyById?.get(nodeId) ?? 0
+    });
+  }
+  const byUnits = [...candidates].sort((a, b) => b.units - a.units || b.id - a.id);
+  const maxBelow = /* @__PURE__ */ new Map();
+  for (let i = 0; i < byUnits.length; i += 1) {
+    const { id, units } = byUnits[i];
+    const parents = allParentsOf(id);
+    if (!parents || parents.length === 0) continue;
+    const stack = [];
+    for (let p = 0; p < parents.length; p += 1) {
+      const parent = parents[p];
+      if (parent === void 0 || maxBelow.has(parent)) continue;
+      maxBelow.set(parent, units);
+      stack.push(parent);
+    }
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const curParents = allParentsOf(cur);
+      if (!curParents || curParents.length === 0) continue;
+      for (let p = 0; p < curParents.length; p += 1) {
+        const parent = curParents[p];
+        if (parent === void 0 || maxBelow.has(parent)) continue;
+        maxBelow.set(parent, units);
+        stack.push(parent);
+      }
+    }
+  }
+  const compare = createComparator(order);
+  candidates.sort(compare);
+  const results = [];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    const bestBelow = maxBelow.get(candidate.id);
+    if (bestBelow !== void 0 && bestBelow > candidate.units) continue;
+    const viaRef = new Array(termCount);
+    const viaPageLink = hasPageLinks ? new Array(termCount) : null;
+    for (let t = 0; t < termCount; t += 1) {
+      const viaNonTree = isViaRef(candidate.id, candidate.evidence[t], candidate.marks[t], realParentOf);
+      if (!viaNonTree) {
+        viaRef[t] = false;
+        if (viaPageLink) viaPageLink[t] = false;
+      } else if (hasPageLinks && buckets[t].usedLink.get(candidate.id)) {
+        viaRef[t] = false;
+        viaPageLink[t] = true;
+      } else {
+        viaRef[t] = true;
+        if (viaPageLink) viaPageLink[t] = false;
+      }
+    }
+    results.push({
+      ...candidate,
+      viaRef,
+      ...viaPageLink ? { viaPageLink } : {}
+    });
+  }
+  return { results, total: results.length, missing: [] };
+}
+
 // src/roam-data.js
 var EDGES_QUERY = "[:find ?c ?p :where [?p :block/children ?c]]";
 var REFS_QUERY = "[:find ?r ?x :where [?r :block/refs ?x] [?x :block/string]]";
+var PAGE_REFS_QUERY = "[:find ?r ?p :where [?r :block/refs ?p] [?p :node/title]]";
 var BLOCK_TERM_QUERY = "[:find ?b :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)]]";
 var BLOCK_TERM_TEXT_QUERY = "[:find ?b ?s ?t :in $ ?pat :where [?b :block/string ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?b :edit/time 0) ?t]]";
 var PAGE_TERM_TEXT_QUERY = "[:find ?p ?s ?t :in $ ?pat :where [?p :node/title ?s] [(re-pattern ?pat) ?re] [(re-find ?re ?s)] [(get-else $ ?p :edit/time 0) ?e] [(get-else $ ?p :create/time 0) ?c] [(max ?e ?c) ?t]]";
@@ -1777,10 +2476,12 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
     async buildIndex() {
       const edgeRows = await runQuery(EDGES_QUERY);
       const parents = /* @__PURE__ */ new Map();
+      const hasChild = /* @__PURE__ */ new Set();
       if (edgeRows) {
         for (let i = 0; i < edgeRows.length; i += 1) {
           const row = edgeRows[i];
           parents.set(row[0], row[1]);
+          hasChild.add(row[1]);
         }
       }
       await pause();
@@ -1800,9 +2501,31 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
         }
       }
       await pause();
+      const pageRefRows = await runQuery(PAGE_REFS_QUERY);
+      const pageReferrers = /* @__PURE__ */ new Map();
+      const overCapPages = /* @__PURE__ */ new Set();
+      if (pageRefRows) {
+        for (let i = 0; i < pageRefRows.length; i += 1) {
+          const row = pageRefRows[i];
+          const referrer = row[0];
+          const pageId = row[1];
+          if (!hasChild.has(pageId) || overCapPages.has(pageId)) continue;
+          let list = pageReferrers.get(pageId);
+          if (!list) {
+            list = [referrer];
+            pageReferrers.set(pageId, list);
+          } else if (list.length >= LINK_FAN_IN) {
+            overCapPages.add(pageId);
+            pageReferrers.delete(pageId);
+          } else {
+            list.push(referrer);
+          }
+        }
+      }
+      await pause();
       const codeRows = await runQuery(BLOCK_TERM_QUERY, CODE_BLOCKS_PATTERN);
       const codeBlocks = new Set(copyColumnZero(codeRows));
-      return { parents, referrers, codeBlocks };
+      return { parents, referrers, pageReferrers, codeBlocks };
     },
     async scanTerm(term) {
       const pattern = escapeTermPattern(term);
@@ -1957,286 +2680,6 @@ function createRoamDataAdapter(roamApi, { yieldTurn } = {}) {
       return map;
     }
   };
-}
-
-// src/engine.js
-var UNITS_BY_MARK = [
-  1e8,
-  1e7,
-  1e6,
-  1e5,
-  1e4,
-  1e3,
-  100,
-  10,
-  1
-];
-var POINTS_DIVISOR = 1e5;
-function unitsForMark(mark) {
-  if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
-  return Math.max(1, Math.round(10 ** (8 - mark)));
-}
-var DEFAULT_ORDER = Object.freeze([
-  "units",
-  "quality",
-  "floorSignificance",
-  "frecency",
-  "significance",
-  "recency",
-  "id"
-]);
-function sortValue(item, key) {
-  if (key === "floorSignificance") return Math.floor(item.significance ?? 0);
-  return item[key] ?? 0;
-}
-function createComparator(order = DEFAULT_ORDER) {
-  const keys = order && order.length > 0 ? [...order] : [...DEFAULT_ORDER];
-  return (a, b) => {
-    for (let i = 0; i < keys.length; i += 1) {
-      const diff = sortValue(b, keys[i]) - sortValue(a, keys[i]);
-      if (diff !== 0) return diff;
-    }
-    return 0;
-  };
-}
-function qualityLookup(source) {
-  if (typeof source === "number") return () => source;
-  if (source && typeof source.get === "function") return (id) => source.get(id) ?? 1;
-  return () => 1;
-}
-function makeCounter(childrenOf, memo) {
-  const memos = memo || [];
-  const count = (node, levels) => {
-    if (levels <= 0 || typeof childrenOf !== "function") return 1;
-    let map = memos[levels];
-    if (!map) {
-      map = /* @__PURE__ */ new Map();
-      memos[levels] = map;
-    }
-    const cached = map.get(node);
-    if (cached !== void 0) return cached;
-    let total = 1;
-    const kids = childrenOf(node);
-    if (kids) {
-      for (let i = 0; i < kids.length; i += 1) total += count(kids[i], levels - 1);
-    }
-    map.set(node, total);
-    return total;
-  };
-  return count;
-}
-function buildBucket(hits, parentsOf, maxLevels, qualityOf) {
-  const best = /* @__PURE__ */ new Map();
-  const source = /* @__PURE__ */ new Map();
-  const ordered = [...hits].sort((a, b) => qualityOf(b) - qualityOf(a) || b - a);
-  let hitCount = 0;
-  for (let i = 0; i < ordered.length; i += 1) {
-    const hit = ordered[i];
-    if (i > 0 && hit === ordered[i - 1]) continue;
-    hitCount += 1;
-    const existingHit = best.get(hit);
-    if (existingHit !== void 0 && existingHit <= 0) continue;
-    best.set(hit, 0);
-    source.set(hit, hit);
-    if (maxLevels <= 0) continue;
-    const queue = [hit, 0];
-    let head = 0;
-    while (head < queue.length) {
-      const node = queue[head++];
-      const nextMark = queue[head++] + 1;
-      const parents = parentsOf(node);
-      if (!parents || parents.length === 0) continue;
-      for (let p = 0; p < parents.length; p += 1) {
-        const parent = parents[p];
-        if (parent === void 0) continue;
-        const existing = best.get(parent);
-        if (existing !== void 0 && existing <= nextMark) continue;
-        best.set(parent, nextMark);
-        source.set(parent, hit);
-        if (nextMark < maxLevels) {
-          queue.push(parent, nextMark);
-        }
-      }
-    }
-  }
-  return { best, source, hitCount };
-}
-function isViaRef(resultId, evidenceId, mark, parentOf) {
-  let current = evidenceId;
-  for (let step = 0; step < mark; step += 1) {
-    current = parentOf(current);
-    if (current === void 0) return true;
-  }
-  return current !== resultId;
-}
-function rank({
-  includeHits,
-  excludeHits = [],
-  parentsOf,
-  parentOf,
-  maxLevels = 4,
-  skip = null,
-  excludedNodes = null,
-  scopeNodes = null,
-  includeQuality = null,
-  nodeCount = 0,
-  childrenOf = null,
-  countMemo = null,
-  timeOf = null,
-  frecencyById = null,
-  order = DEFAULT_ORDER
-}) {
-  if (!includeHits || includeHits.length === 0) {
-    return { results: [], total: 0, missing: [] };
-  }
-  const realParentOf = typeof parentOf === "function" ? parentOf : () => void 0;
-  const resolveParents = typeof parentsOf === "function" ? parentsOf : (id) => {
-    const parent = realParentOf(id);
-    return parent === void 0 ? [] : [parent];
-  };
-  const termCount = includeHits.length;
-  const hasSkip = skip && skip.size > 0;
-  const hasExcludedNodes = excludedNodes && excludedNodes.size > 0;
-  const hasScope = Boolean(scopeNodes);
-  const dropHit = (id) => hasSkip && skip.has(id) || hasExcludedNodes && excludedNodes.has(id) || hasScope && !scopeNodes.has(id);
-  const hasDrop = hasSkip || hasExcludedNodes || hasScope;
-  const cleanedInclude = [];
-  const missing = [];
-  for (let i = 0; i < termCount; i += 1) {
-    const raw = includeHits[i] || [];
-    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
-    cleanedInclude.push(kept);
-    if (kept.length === 0) missing.push(i);
-  }
-  if (missing.length > 0) {
-    return { results: [], total: 0, missing };
-  }
-  const qualityOfTerm = [];
-  for (let i = 0; i < termCount; i += 1) {
-    qualityOfTerm.push(qualityLookup(includeQuality?.[i]));
-  }
-  const buckets = new Array(termCount);
-  let smallestIndex = 0;
-  for (let i = 0; i < termCount; i += 1) {
-    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels, qualityOfTerm[i]);
-    if (buckets[i].best.size < buckets[smallestIndex].best.size) {
-      smallestIndex = i;
-    }
-  }
-  const excludeBuckets = [];
-  for (const raw of excludeHits) {
-    if (!raw || raw.length === 0) continue;
-    const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
-    if (kept.length > 0) {
-      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels, () => 0).best);
-    }
-  }
-  const universe = hasScope ? scopeNodes.size : nodeCount;
-  const logComplement = buckets.map((bucket) => {
-    if (!(universe > 0)) return 0;
-    const p = bucket.hitCount / universe;
-    return p > 0 && p < 1 ? Math.log1p(-p) : 0;
-  });
-  const count = makeCounter(childrenOf, countMemo);
-  const candidates = [];
-  for (const [nodeId] of buckets[smallestIndex].best) {
-    if (hasExcludedNodes && excludedNodes.has(nodeId)) continue;
-    if (hasScope && !scopeNodes.has(nodeId)) continue;
-    let matchedAll = true;
-    for (let i = 0; i < termCount; i += 1) {
-      if (i === smallestIndex) continue;
-      if (!buckets[i].best.has(nodeId)) {
-        matchedAll = false;
-        break;
-      }
-    }
-    if (!matchedAll) continue;
-    let excluded = false;
-    for (let j = 0; j < excludeBuckets.length; j += 1) {
-      if (excludeBuckets[j].has(nodeId)) {
-        excluded = true;
-        break;
-      }
-    }
-    if (excluded) continue;
-    const marks = new Array(termCount);
-    const evidence = new Array(termCount);
-    const qualities = new Array(termCount);
-    let units = 0;
-    let quality = 0;
-    let significance = 0;
-    let recency = 0;
-    for (let i = 0; i < termCount; i += 1) {
-      const m = buckets[i].best.get(nodeId);
-      const evidenceId = buckets[i].source.get(nodeId);
-      marks[i] = m;
-      evidence[i] = evidenceId;
-      units += unitsForMark(m);
-      qualities[i] = qualityOfTerm[i](evidenceId);
-      quality += qualities[i];
-      if (logComplement[i] !== 0) {
-        significance -= Math.log(-Math.expm1(count(nodeId, m) * logComplement[i]));
-      }
-      if (typeof timeOf === "function") {
-        const time = timeOf(evidenceId) || 0;
-        if (time > recency) recency = time;
-      }
-    }
-    candidates.push({
-      id: nodeId,
-      units,
-      points: units / POINTS_DIVISOR,
-      marks,
-      evidence,
-      qualities,
-      quality,
-      significance,
-      recency,
-      frecency: frecencyById?.get(nodeId) ?? 0
-    });
-  }
-  const byUnits = [...candidates].sort((a, b) => b.units - a.units || b.id - a.id);
-  const maxBelow = /* @__PURE__ */ new Map();
-  for (let i = 0; i < byUnits.length; i += 1) {
-    const { id, units } = byUnits[i];
-    const parents = resolveParents(id);
-    if (!parents || parents.length === 0) continue;
-    const stack = [];
-    for (let p = 0; p < parents.length; p += 1) {
-      const parent = parents[p];
-      if (parent === void 0 || maxBelow.has(parent)) continue;
-      maxBelow.set(parent, units);
-      stack.push(parent);
-    }
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      const curParents = resolveParents(cur);
-      if (!curParents || curParents.length === 0) continue;
-      for (let p = 0; p < curParents.length; p += 1) {
-        const parent = curParents[p];
-        if (parent === void 0 || maxBelow.has(parent)) continue;
-        maxBelow.set(parent, units);
-        stack.push(parent);
-      }
-    }
-  }
-  const compare = createComparator(order);
-  candidates.sort(compare);
-  const results = [];
-  for (let i = 0; i < candidates.length; i += 1) {
-    const candidate = candidates[i];
-    const bestBelow = maxBelow.get(candidate.id);
-    if (bestBelow !== void 0 && bestBelow > candidate.units) continue;
-    const viaRef = new Array(termCount);
-    for (let t = 0; t < termCount; t += 1) {
-      viaRef[t] = isViaRef(candidate.id, candidate.evidence[t], candidate.marks[t], realParentOf);
-    }
-    results.push({
-      ...candidate,
-      viaRef
-    });
-  }
-  return { results, total: results.length, missing: [] };
 }
 
 // src/suggest.js
@@ -2452,6 +2895,7 @@ function buildViewModels(slice, terms, parents, nodeById) {
       without: item.without ?? null
     };
     if (item.wordForm) model.wordForm = true;
+    if (item.linkOnly) model.viaPageLink = true;
     if (item.fullTerms) model.terms = item.fullTerms;
     else if (item.wordForm) model.terms = item.terms;
     models.push(model);
@@ -2593,9 +3037,62 @@ function anyInSet(hitLists, set, scopeNodes, skip) {
   }
   return false;
 }
+function getDailyPageDates(index, titles) {
+  if (index.dailyPageDates && index.dailyPageTitles === titles) return index.dailyPageDates;
+  const map = /* @__PURE__ */ new Map();
+  if (titles?.exact) {
+    for (const [title, id] of titles.exact) {
+      const date = parseDailyPageTitle(title);
+      if (date) map.set(id, date);
+    }
+  }
+  index.dailyPageDates = map;
+  index.dailyPageTitles = titles;
+  return map;
+}
+function getLinkablePageReferrers(index, titles) {
+  if (index.linkablePageReferrers && index.linkablePageTitles === titles) {
+    return index.linkablePageReferrers;
+  }
+  const children = getChildren(index);
+  const dailyDates = getDailyPageDates(index, titles);
+  const out = /* @__PURE__ */ new Map();
+  for (const [pageId, refs] of index.pageReferrers) {
+    if (dailyDates.has(pageId)) continue;
+    const kids = children.get(pageId);
+    if (!kids || kids.length === 0) continue;
+    const unique = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (let i = 0; i < refs.length; i += 1) {
+      const r = refs[i];
+      if (r === pageId || seen.has(r)) continue;
+      seen.add(r);
+      unique.push(r);
+      if (unique.length > LINK_FAN_IN) break;
+    }
+    if (unique.length > 0 && unique.length <= LINK_FAN_IN) {
+      out.set(pageId, unique);
+    }
+  }
+  index.linkablePageReferrers = out;
+  index.linkablePageTitles = titles;
+  return out;
+}
+function rootPageOf(id, parents) {
+  let cur = id;
+  const seen = /* @__PURE__ */ new Set([cur]);
+  while (parents.has(cur)) {
+    const p = parents.get(cur);
+    if (p === void 0 || seen.has(p)) break;
+    seen.add(p);
+    cur = p;
+  }
+  return cur;
+}
 function createSearchSession({
   adapter,
   now = () => Date.now(),
+  tzOffsetMinutes = void 0,
   yieldTurn = defaultYield,
   indexTtlMs = DEFAULT_INDEX_TTL_MS,
   termTtlMs = DEFAULT_TERM_TTL_MS,
@@ -2719,9 +3216,14 @@ function createSearchSession({
     const builtIndex = {
       parents: built.parents,
       referrers: built.referrers || /* @__PURE__ */ new Map(),
+      pageReferrers: built.pageReferrers || /* @__PURE__ */ new Map(),
       codeBlocks: built.codeBlocks,
       knownRoots: /* @__PURE__ */ new Set(),
       children: null,
+      dailyPageDates: null,
+      dailyPageTitles: null,
+      linkablePageReferrers: null,
+      linkablePageTitles: null,
       countMemo: [],
       uidIds: /* @__PURE__ */ new Map(),
       pageCount: null,
@@ -2905,6 +3407,8 @@ function createSearchSession({
       total: 0,
       exactTotal: 0,
       formTotal: 0,
+      linkTotal: 0,
+      window: null,
       closest: false,
       weak: false,
       groups: [],
@@ -2925,7 +3429,8 @@ function createSearchSession({
         hasMore: false,
         total: 0,
         exactTotal: 0,
-        formTotal: 0
+        formTotal: 0,
+        linkTotal: 0
       }),
       ...extra
     };
@@ -2991,7 +3496,7 @@ function createSearchSession({
       if (!index || typeof adapter.uidsToIds !== "function" || typeof adapter.pullOpenState !== "function") {
         return plan;
       }
-      const real = (evidence || []).filter((item) => item && item.uid && !item.viaRef);
+      const real = (evidence || []).filter((item) => item && item.uid && !item.viaRef && !item.viaPageLink);
       if (!resultUid || real.length === 0) return plan;
       const found = await adapter.uidsToIds([resultUid, ...real.map((item) => item.uid)]);
       if (isCancelled()) return plan;
@@ -3040,6 +3545,7 @@ function createSearchSession({
         maxLevels = 4,
         searchCode = false,
         followRefs = true,
+        followPageLinks = true,
         limit = pageSize,
         standalone = false,
         hiddenBranches = [],
@@ -3048,6 +3554,7 @@ function createSearchSession({
         frecency = true,
         uidsOnly = false,
         order = DEFAULT_ORDER,
+        tzOffsetMinutes: callTzOffset = tzOffsetMinutes,
         isCancelled: externalCancelled = null
       } = options;
       let ownTargets = null;
@@ -3060,12 +3567,13 @@ function createSearchSession({
       if (standalone) activeStandalone += 1;
       async function runPass(passQueryText) {
         const parsed = parseQuery(passQueryText);
+        const window = resolveTimeWindow(parsed.timeFilters, { now, tzOffsetMinutes: callTzOffset });
         if (parsed.terms.length === 0) {
-          return emptyResponse(parsed, maxLevels);
+          return emptyResponse(parsed, maxLevels, { window });
         }
         const terms = parsed.terms;
         const hiddenTitles = Array.isArray(hiddenBranches) ? hiddenBranches : [];
-        const needsTitles = parsed.refInclude.length > 0 || parsed.refExclude.length > 0 || parsed.scopes.length > 0 || hiddenTitles.length > 0;
+        const baseNeedsTitles = parsed.refInclude.length > 0 || parsed.refExclude.length > 0 || parsed.scopes.length > 0 || hiddenTitles.length > 0 || Boolean(window);
         let rebuiltInCall = false;
         let index;
         let titles = null;
@@ -3089,6 +3597,7 @@ function createSearchSession({
             await yieldTurn();
             if (isCancelled()) return { cancelled: true };
           }
+          const needsTitles = baseNeedsTitles || followPageLinks && index.pageReferrers.size > 0;
           titles = needsTitles ? await loadTitles(index) : null;
           if (isCancelled()) return { cancelled: true };
           termIds = terms.map((t) => t.kind === "ref" ? resolveTitle(titles, t.title) : null);
@@ -3098,7 +3607,8 @@ function createSearchSession({
             return emptyResponse(parsed, maxLevels, {
               missingScopes,
               scopes: [...parsed.scopes],
-              terms: terms.map((t) => t.term)
+              terms: terms.map((t) => t.term),
+              window
             });
           }
           refExcludeIds = [];
@@ -3252,7 +3762,14 @@ function createSearchSession({
           frecencyById,
           order
         };
+        const dailyPageDates = window ? getDailyPageDates(index, titles) : null;
+        const applyWindow = window ? (list) => list.filter((item) => {
+          if (isTimeInWindow(item.recency, window)) return true;
+          const dailyDate = dailyPageDates.get(rootPageOf(item.id, index.parents));
+          return dailyDate ? isDailyDateInWindow(dailyDate, window, callTzOffset) : false;
+        }) : (list) => list;
         const ranked = rank({ ...rankArgs, includeHits, includeQuality });
+        const exactResults = applyWindow(ranked.results);
         let formOnly = [];
         let effectiveMissing = ranked.missing;
         if (formsRan) {
@@ -3262,12 +3779,30 @@ function createSearchSession({
             includeQuality: formQuality,
             timeOf: formTimeOf
           });
-          const exactIds = new Set(ranked.results.map((item) => item.id));
-          formOnly = formRanked.results.filter((item) => !exactIds.has(item.id)).map((item) => ({ ...item, wordForm: true, terms: formNeedles }));
+          const exactIds = new Set(exactResults.map((item) => item.id));
+          formOnly = applyWindow(formRanked.results).filter((item) => !exactIds.has(item.id)).map((item) => ({ ...item, wordForm: true, terms: formNeedles }));
           effectiveMissing = ranked.missing.filter((i) => formRanked.missing.includes(i));
         }
-        let activeResults = [...ranked.results, ...formOnly];
-        let exactRaw = ranked.results.length;
+        const linkableRefs = followPageLinks && index.pageReferrers.size > 0 ? getLinkablePageReferrers(index, titles) : null;
+        const pageLinkParentsOf = linkableRefs && linkableRefs.size > 0 ? (id) => linkableRefs.get(id) : null;
+        let linkOnly = [];
+        if (pageLinkParentsOf) {
+          const linkRanked = rank({
+            ...rankArgs,
+            includeHits,
+            includeQuality,
+            pageLinkParentsOf
+          });
+          const listedIds = /* @__PURE__ */ new Set([
+            ...exactResults.map((item) => item.id),
+            ...formOnly.map((item) => item.id)
+          ]);
+          linkOnly = applyWindow(linkRanked.results).filter((item) => !listedIds.has(item.id)).map((item) => ({ ...item, linkOnly: true }));
+        }
+        let activeResults = [...exactResults, ...formOnly, ...linkOnly];
+        let exactRaw = exactResults.length;
+        let formRaw = formOnly.length;
+        let linkRaw = linkOnly.length;
         let isClosest = false;
         let isWeak = false;
         if (activeResults.length === 0) {
@@ -3285,13 +3820,15 @@ function createSearchSession({
                 dropIndex: dropIdx,
                 without: needles[dropIdx],
                 terms: needles.filter(keep),
-                results: subRanked.results
+                results: applyWindow(subRanked.results)
               });
             }
             const merged = mergeNearMissRuns(runs, order);
             if (merged.length > 0) {
               activeResults = merged;
               exactRaw = merged.length;
+              formRaw = 0;
+              linkRaw = 0;
               isClosest = true;
             }
           }
@@ -3300,20 +3837,24 @@ function createSearchSession({
           isWeak = bestPoints < WEAK_POINTS;
         }
         const activeRawTotal = activeResults.length;
-        const formRaw = activeRawTotal - exactRaw;
         let cursor = 0;
         let droppedExact = 0;
         let droppedForm = 0;
+        let droppedLink = 0;
         const countDropped = (slice, models) => {
           const sliceForms = slice.filter((item) => item.wordForm).length;
+          const sliceLinks = slice.filter((item) => item.linkOnly).length;
           const modelForms = models.filter((model) => model.wordForm).length;
+          const modelLinks = models.filter((model) => model.viaPageLink).length;
           droppedForm += sliceForms - modelForms;
-          droppedExact += slice.length - sliceForms - (models.length - modelForms);
+          droppedLink += sliceLinks - modelLinks;
+          droppedExact += slice.length - sliceForms - sliceLinks - (models.length - modelForms - modelLinks);
         };
         const totals = () => ({
-          total: activeRawTotal - droppedExact - droppedForm,
+          total: activeRawTotal - droppedExact - droppedForm - droppedLink,
           exactTotal: exactRaw - droppedExact,
-          formTotal: formRaw - droppedForm
+          formTotal: formRaw - droppedForm,
+          linkTotal: linkRaw - droppedLink
         });
         let loadingMore = false;
         const parentsSnapshot = index.parents;
@@ -3344,6 +3885,7 @@ function createSearchSession({
           for (const item of topItems) {
             if (typeof uidById.get(item.id) === "string" && uidById.get(item.id).length > 0) continue;
             if (item.wordForm) droppedForm += 1;
+            else if (item.linkOnly) droppedLink += 1;
             else droppedExact += 1;
           }
         } else {
@@ -3359,11 +3901,12 @@ function createSearchSession({
           const rawGroups = [];
           for (const dropIdx of dropIndexes) {
             const keep = (_, idx) => idx !== dropIdx;
-            const subExact = rank({
+            const subExact = applyWindow(rank({
               ...rankArgs,
               includeHits: includeHits.filter(keep),
               includeQuality: includeQuality.filter(keep)
-            });
+            }).results);
+            const subExactIds = new Set(subExact.map((item) => item.id));
             const subHasForms = stemScans.some((scan, idx) => idx !== dropIdx && Boolean(scan));
             let subFormOnly = [];
             if (subHasForms) {
@@ -3373,10 +3916,20 @@ function createSearchSession({
                 includeQuality: formQuality.filter(keep),
                 timeOf: formTimeOf
               });
-              const subExactIds = new Set(subExact.results.map((item) => item.id));
-              subFormOnly = subForm.results.filter((item) => !subExactIds.has(item.id)).map((item) => ({ ...item, wordForm: true }));
+              subFormOnly = applyWindow(subForm.results).filter((item) => !subExactIds.has(item.id)).map((item) => ({ ...item, wordForm: true }));
             }
-            const candidates = [...subExact.results, ...subFormOnly].filter((item) => !exactIds.has(item.id));
+            let subLinkOnly = [];
+            if (pageLinkParentsOf) {
+              const subLink = rank({
+                ...rankArgs,
+                includeHits: includeHits.filter(keep),
+                includeQuality: includeQuality.filter(keep),
+                pageLinkParentsOf
+              });
+              const subListedIds = /* @__PURE__ */ new Set([...subExactIds, ...subFormOnly.map((item) => item.id)]);
+              subLinkOnly = applyWindow(subLink.results).filter((item) => !subListedIds.has(item.id)).map((item) => ({ ...item, linkOnly: true }));
+            }
+            const candidates = [...subExact, ...subFormOnly, ...subLinkOnly].filter((item) => !exactIds.has(item.id));
             if (candidates.length === 0) continue;
             rawGroups.push({
               dropIndex: dropIdx,
@@ -3492,6 +4045,8 @@ function createSearchSession({
           total: resolvedTotal,
           exactTotal: resolved.exactTotal,
           formTotal: resolved.formTotal,
+          linkTotal: resolved.linkTotal,
+          window,
           closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
           groups,
@@ -3885,7 +4440,7 @@ function createPreviewController({
     if (!wrapper || !label || !extraHost) return false;
     wrapper.className = "strata-preview-extra";
     label.className = "strata-preview-extra-label";
-    label.textContent = ev.viaRef ? "in a referenced block" : "also under it";
+    label.textContent = ev.viaPageLink ? "on a linked page" : ev.viaRef ? "in a referenced block" : "also under it";
     extraHost.className = "strata-preview-extra-host";
     appendChild(wrapper, label);
     appendChild(wrapper, extraHost);
@@ -4488,6 +5043,7 @@ function createSearchWindow({
   let loadMoreFn = null;
   let moreRowEl = null;
   let formsHeadingShown = false;
+  let linksHeadingShown = false;
   let selectedIndex = -1;
   let statusState = { kind: "hint", text: HINT_TEXT };
   let mode = "results";
@@ -4537,10 +5093,12 @@ function createSearchWindow({
       legend,
       exclude,
       scopes,
+      windowLabel,
       hidden,
       ignored,
       total,
       formTotal,
+      linkTotal,
       closest,
       groupCount,
       suggestions,
@@ -4581,9 +5139,10 @@ function createSearchWindow({
       }
     }
     const prefix = hasLead ? " · " : "";
-    const exactTotal = total - formTotal;
+    const exactTotal = total - formTotal - linkTotal;
     let countText = closest ? `${prefix}0 results · ${total} close` : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
     if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
+    if (!closest && linkTotal > 0) countText += ` · ${linkTotal} via page ${linkTotal === 1 ? "link" : "links"}`;
     if (!closest && groupCount > 0) countText += ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`;
     statusEl.append(doc.createTextNode(countText));
     if (suggestions.length > 0) {
@@ -4599,6 +5158,9 @@ function createSearchWindow({
         acceptSuggestions();
       });
       statusEl.append(link);
+    }
+    if (windowLabel) {
+      statusEl.append(doc.createTextNode(` · ${windowLabel}`));
     }
     if (scopes.length > 0) {
       statusEl.append(doc.createTextNode(` · in ${scopes.map((title) => `[[${title}]]`).join(" ")}`));
@@ -4622,10 +5184,12 @@ function createSearchWindow({
     legend,
     exclude,
     scopes = [],
+    windowLabel = "",
     hidden = [],
     ignored,
     total,
     formTotal = 0,
+    linkTotal = 0,
     closest = false,
     groupCount = 0,
     autoApplied: applied = null
@@ -4636,10 +5200,12 @@ function createSearchWindow({
       legend: [...legend],
       exclude: [...exclude],
       scopes: [...scopes],
+      windowLabel: String(windowLabel || ""),
       hidden: [...hidden],
       ignored: [...ignored],
       total,
       formTotal,
+      linkTotal,
       closest: Boolean(closest),
       groupCount,
       autoApplied: applied,
@@ -4731,7 +5297,7 @@ function createSearchWindow({
   function evidenceUidsOf(result) {
     const uids = [];
     if (!result.isPage && Array.isArray(result.marks) && result.marks.includes(0)) uids.push(result.uid);
-    const real = (result.evidence || []).filter((ev) => ev?.uid && !ev.viaRef);
+    const real = (result.evidence || []).filter((ev) => ev?.uid && !ev.viaRef && !ev.viaPageLink);
     real.sort((a, b) => (a.mark ?? 0) - (b.mark ?? 0));
     for (const ev of real) uids.push(ev.uid);
     return uids;
@@ -4752,7 +5318,7 @@ function createSearchWindow({
     noteRecent();
     logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
     const plan = !sidebar && revealEnabled() ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...result.terms || activeTerms] } : null;
-    const needsUnfold = Boolean(plan) && typeof searchSession.revealPlan === "function" && (result.evidence || []).some((ev) => ev?.uid && !ev.viaRef);
+    const needsUnfold = Boolean(plan) && typeof searchSession.revealPlan === "function" && (result.evidence || []).some((ev) => ev?.uid && !ev.viaRef && !ev.viaPageLink);
     if (needsUnfold) {
       opening = true;
       try {
@@ -4807,7 +5373,7 @@ function createSearchWindow({
         evEl.className = `strata-evidence strata-evidence-d${depth}`;
         const arrow = doc.createElement("span");
         arrow.className = "strata-evidence-arrow";
-        arrow.textContent = ev.viaRef ? "↗" : "↳";
+        arrow.textContent = ev.viaPageLink ? "⇢" : ev.viaRef ? "↗" : "↳";
         const evText = doc.createElement("span");
         evText.className = "strata-evidence-text";
         const evSnippet = snippetWindow(ev.text, ev.terms, evMaxLen);
@@ -4840,6 +5406,12 @@ function createSearchWindow({
     const heading = doc.createElement("div");
     heading.className = "strata-forms-heading";
     heading.textContent = "Other word forms:";
+    return heading;
+  }
+  function createLinksHeading() {
+    const heading = doc.createElement("div");
+    heading.className = "strata-links-heading";
+    heading.textContent = "Through page links:";
     return heading;
   }
   function renderMoreRow() {
@@ -4884,6 +5456,10 @@ function createSearchWindow({
           formsHeadingShown = true;
           fragment.append(createFormsHeading());
         }
+        if (item.viaPageLink && !linksHeadingShown) {
+          linksHeadingShown = true;
+          fragment.append(createLinksHeading());
+        }
         const idx = results.length;
         results.push(item);
         const rowEl = createRowElement(item, idx);
@@ -4895,6 +5471,7 @@ function createSearchWindow({
       if (typeof next.total === "number" && statusState.kind === "query") {
         statusState.total = next.total;
         if (typeof next.formTotal === "number") statusState.formTotal = next.formTotal;
+        if (typeof next.linkTotal === "number") statusState.linkTotal = next.linkTotal;
         if (lastRendered) lastRendered.total = next.total;
         renderStatus();
       }
@@ -4947,6 +5524,7 @@ function createSearchWindow({
         ...(query.refExclude || []).map((title) => `-[[${title}]]`)
       ],
       scopes: query.scopes || [],
+      windowLabel: response.window?.label || "",
       hidden: response.hidden || [],
       ignored: query.ignored || [],
       total,
@@ -4995,6 +5573,7 @@ function createSearchWindow({
       return (response.scopes || []).length > 0 ? `No "${word}" inside the scope.` : `No "${word}" outside the excluded branches.`;
     }
     if ((response.missingTerms || []).length > 0) return `No block or page has "${response.missingTerms[0]}".`;
+    if (response.window?.label) return `No results in ${response.window.label}.`;
     return `These words never meet within ${response.levels} levels.`;
   }
   function renderResults(response, queryText, { autoApplied: applied = null } = {}) {
@@ -5020,7 +5599,7 @@ function createSearchWindow({
     const ignoredSuffix = response.query.ignored.length > 0 ? `ignored: ${response.query.ignored.join(", ")}` : "";
     if (activeTerms.length === 0) {
       lastRendered = null;
-      if (response.query.exclude.length > 0 || (response.query.refExclude || []).length > 0 || (response.query.scopes || []).length > 0) {
+      if (response.query.exclude.length > 0 || (response.query.refExclude || []).length > 0 || (response.query.scopes || []).length > 0 || Boolean(response.window)) {
         setQueryStatus(queryStatusFor(response, 0));
       } else {
         setStatus(ignoredSuffix || HINT_TEXT, !ignoredSuffix);
@@ -5056,12 +5635,14 @@ function createSearchWindow({
         groupCount: isClosest ? 0 : responseGroups.length
       }),
       formTotal: response.formTotal || 0,
+      linkTotal: response.linkTotal || 0,
       autoApplied: applied
     });
     listEl.replaceChildren();
     rowElements = [];
     moreRowEl = null;
     formsHeadingShown = false;
+    linksHeadingShown = false;
     selectedIndex = -1;
     const fragment = doc.createDocumentFragment();
     if (isClosest) {
@@ -5074,6 +5655,10 @@ function createSearchWindow({
       if (results[i].wordForm && !formsHeadingShown) {
         formsHeadingShown = true;
         fragment.append(createFormsHeading());
+      }
+      if (results[i].viaPageLink && !linksHeadingShown) {
+        linksHeadingShown = true;
+        fragment.append(createLinksHeading());
       }
       const rowEl = createRowElement(results[i], i);
       rowElements.push(rowEl);
@@ -5092,6 +5677,7 @@ function createSearchWindow({
       maxLevels: currentSettings.levels,
       searchCode: currentSettings.searchCode,
       followRefs: currentSettings.followRefs,
+      followPageLinks: currentSettings.followPageLinks ?? true,
       hiddenBranches: currentSettings.hiddenBranches ?? [],
       wordForms: currentSettings.wordForms ?? true,
       autocorrect: false

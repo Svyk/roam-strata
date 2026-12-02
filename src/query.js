@@ -1,3 +1,5 @@
+import { parseTimeToken } from "./time.js";
+
 export const MAX_INCLUDE_TERMS = 8;
 export const MAX_EXCLUDE_TERMS = 4;
 export const MAX_SCOPES = 4;
@@ -190,6 +192,22 @@ function tokenize(text) {
     }
 
     if (raw.trim().length === 0) continue;
+    if (!excluded && !quoted) {
+      const timeFilter = parseTimeToken(raw);
+      if (timeFilter) {
+        tokens.push({
+          kind: "time",
+          timeFilter,
+          term: raw.toLowerCase(),
+          raw: text.slice(start, i),
+          excluded: false,
+          quoted: false,
+          start,
+          end: i,
+        });
+        continue;
+      }
+    }
     tokens.push({
       kind: "word",
       term: raw.toLowerCase(),
@@ -234,6 +252,7 @@ function emptyQuery() {
     refInclude: [],
     refExclude: [],
     scopes: [],
+    timeFilters: [],
     stems: [],
     terms: [],
     spans: [],
@@ -315,6 +334,20 @@ export function parseQuery(text) {
     addIgnored(extra.raw);
   }
 
+  const timeFilters = [];
+  const seenTime = new Set();
+  for (const token of tokens) {
+    if (token.kind !== "time") continue;
+    if (!token.timeFilter.valid) {
+      addIgnored(token.raw);
+      continue;
+    }
+    if (!seenTime.has(token.term)) {
+      seenTime.add(token.term);
+      timeFilters.push(token.timeFilter);
+    }
+  }
+
   const terms = keptInclude.map((item) => (item.kind === "word"
     ? (item.quoted
       ? { kind: "word", term: item.term, quoted: true }
@@ -334,6 +367,18 @@ export function parseQuery(text) {
   }
 
   const spans = tokens.map((token) => {
+    if (token.kind === "time") {
+      return {
+        start: token.start,
+        end: token.end,
+        kind: "time",
+        excluded: false,
+        quoted: false,
+        term: token.raw,
+        index: -1,
+        ignored: !token.timeFilter.valid,
+      };
+    }
     const key = keyOf(token.kind, token.excluded, token.term);
     const index = kept.get(key);
     return {
@@ -355,6 +400,7 @@ export function parseQuery(text) {
     refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
     refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
     scopes: keptScopes.map((item) => item.title),
+    timeFilters,
     terms,
     spans,
     ignored,
