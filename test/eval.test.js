@@ -584,7 +584,7 @@ test("v0.4 eval: parseArgs parses --scenarios with spec defaults (queries=200, s
   assert.equal(overridden.seed, 9);
 
   assert.throws(() => parseArgs(["--snapshot", "a.json", "--scenarios", "precise,bogus"]), /Unknown scenario/);
-  assert.deepEqual(SCENARIO_NAMES, ["precise", "gist", "form", "typo", "intrusion", "title", "link", "gist-date"]);
+  assert.deepEqual(SCENARIO_NAMES, ["precise", "gist", "form", "typo", "intrusion", "title", "link", "gist-date", "related"]);
 });
 
 test("v0.4 eval: all 6 scenario generators are deterministic (seeded) and satisfy their invariants on the synthetic fixture", () => {
@@ -640,7 +640,7 @@ test("v0.4 eval: evaluateScenarios runs all 6 scenarios end-to-end and formatSce
     maxLevels: 4,
   });
 
-  assert.equal(report.scenarios.length, 8);
+  assert.equal(report.scenarios.length, 9);
   for (const entry of report.scenarios) {
     assert.ok(entry.metrics.count > 0, `${entry.name} evaluated queries`);
     assert.ok(entry.metrics.mrr >= 0 && entry.metrics.mrr <= 1);
@@ -754,10 +754,10 @@ test("v0.6 eval: live.mjs argument parsing, paraphrase validation, subtree-4 hit
   // Fewer than 10 strong Strata rows: Strata rows, then meaning rows
   assert.deepEqual(buildDisplayedLayout(["s1", "s2"], ["s1", "m1", "m2"]), ["s1", "s2", "m1", "m2"]);
 
-  // Displayed layout (weak / §1.1): meaning (up to 10, no skip against strata below) FIRST, then Strata rows
+  // Displayed layout (weak / v0.6.1 §2, nearFirst: false): meaning (up to 5, no skip) FIRST, then Strata rows
   const weakLayout = buildDisplayedLayout(["s1", "s2"], sem12, { weak: true });
-  assert.deepEqual(weakLayout.slice(0, 10), sem12.slice(0, 10));
-  assert.deepEqual(weakLayout.slice(10), ["s1", "s2"]);
+  assert.deepEqual(weakLayout.slice(0, 5), sem12.slice(0, 5));
+  assert.deepEqual(weakLayout.slice(5), ["s1", "s2"]);
 
   // Zero Strata rows: meaning first
   assert.deepEqual(buildDisplayedLayout([], ["m1", "m2"]), ["m1", "m2"]);
@@ -1017,4 +1017,318 @@ test("v0.6 eval: run.mjs supports --scenarios paraphrase with --paraphrase <file
   assert.equal(report.scenarios[0].name, "paraphrase");
   assert.equal(report.scenarios[0].metrics.count, 1);
   assert.equal(report.scenarios[0].metrics.successAt10, 1, "hit inside p-botany subtree within 4 levels counts");
+});
+
+test("v0.6.1 §4 eval: live.mjs buildDisplayedLayout mirrors §2 (nearFirst 5+5+rest, else 5+near, strong 10+10+rest)", () => {
+  const near8 = Array.from({ length: 8 }, (_, i) => `n${i + 1}`);
+  const sem8 = ["n2", "n7", ...Array.from({ length: 8 }, (_, i) => `m${i + 1}`)];
+
+  // Weak + nearFirst: near-side 1..5, then up to 5 meaning skipping top 5 (n2 skipped, n7 kept!), then near-side 6..8
+  const nf = buildDisplayedLayout(near8, sem8, { weak: true, nearFirst: true });
+  assert.deepEqual(nf.slice(0, 5), ["n1", "n2", "n3", "n4", "n5"]);
+  assert.deepEqual(nf.slice(5, 10), ["n7", "m1", "m2", "m3", "m4"]);
+  assert.deepEqual(nf.slice(10), ["n6", "n7", "n8"]);
+
+  // Weak + !nearFirst: up to 5 meaning (no skip), then whole near side
+  const mf = buildDisplayedLayout(near8, sem8, { weak: true, nearFirst: false });
+  assert.deepEqual(mf.slice(0, 5), ["n2", "n7", "m1", "m2", "m3"]);
+  assert.deepEqual(mf.slice(5), near8);
+
+  // Strong: 10 Strata, then up to 10 deduped meaning, then Strata 11+
+  const strong12 = Array.from({ length: 12 }, (_, i) => `s${i + 1}`);
+  const sem12 = ["s3", ...Array.from({ length: 12 }, (_, i) => `m${i + 1}`)];
+  const st = buildDisplayedLayout(strong12, sem12, { weak: false, nearFirst: false });
+  assert.deepEqual(st.slice(0, 10), strong12.slice(0, 10));
+  assert.deepEqual(st.slice(10, 20), Array.from({ length: 10 }, (_, i) => `m${i + 1}`));
+  assert.deepEqual(st.slice(20), ["s11", "s12"]);
+});
+
+test("v0.6.1 §4 eval: run.mjs related scenario, lead-group-first displayed rank, and odd word identified reporting", async () => {
+  assert.equal(SCENARIO_NAMES.includes("related"), true);
+
+  // Deterministic related generator: replacement word comes from another page containing a true word and is absent from target branch
+  const relA = generateScenarioQueries(fixtureSnapshot, "related", { count: 20, seed: 3 });
+  const relB = generateScenarioQueries(fixtureSnapshot, "related", { count: 20, seed: 3 });
+  assert.ok(relA.length > 0, "generates related queries on eval-snapshot.json");
+  assert.deepEqual(relA, relB, "related generator is deterministic");
+
+  const graph = buildSnapshotGraph(fixtureSnapshot, { maxDfRatio: 1 });
+  const pageOf = (id) => {
+    let cur = graph.nodeById.get(id);
+    while (cur && !cur.isPage) cur = cur.parent !== null ? graph.nodeById.get(cur.parent) : null;
+    return cur ? cur.id : null;
+  };
+  const subtreeWords = (rootId) => {
+    const set = new Set();
+    const stack = [rootId];
+    const seen = new Set([rootId]);
+    while (stack.length > 0) {
+      const id = stack.pop();
+      for (const w of graph.wordsById.get(id) || []) set.add(w);
+      for (const kid of graph.children.get(id) || []) {
+        if (!seen.has(kid)) {
+          seen.add(kid);
+          stack.push(kid);
+        }
+      }
+    }
+    return set;
+  };
+
+  for (const item of relA) {
+    assert.equal(item.scenario, "related");
+    assert.equal(item.words.length, 3);
+    assert.ok(item.relatedWord && item.anchorWord && item.replacedWord);
+    assert.equal(item.words.includes(item.relatedWord), true);
+    assert.equal(item.words.includes(item.anchorWord), true);
+    // Replacement word must NOT occur in target's branch
+    assert.equal(subtreeWords(item.targetId).has(item.relatedWord), false);
+    // There must exist a non-page block on ANOTHER page containing both anchorWord and relatedWord
+    const targetPage = pageOf(item.targetId);
+    let foundDonor = false;
+    for (const node of graph.nodeById.values()) {
+      if (node.isPage || graph.codeBlocks.has(node.id)) continue;
+      if (pageOf(node.id) === targetPage) continue;
+      const ws = graph.wordsById.get(node.id) || [];
+      if (ws.includes(item.anchorWord) && ws.includes(item.relatedWord)) {
+        foundDonor = true;
+        break;
+      }
+    }
+    assert.equal(foundDonor, true, `donor block on another page holds anchor "${item.anchorWord}" and related "${item.relatedWord}"`);
+  }
+
+  // Run evaluateScenarios with intrusion & related -> reports oddWordIdentified and prints "odd word identified" under table
+  const report = await evaluateScenarios(fixtureSnapshot, {
+    scenarios: ["precise", "title", "intrusion", "related"],
+    queries: 15,
+    seed: 3,
+  });
+  const intrusionRes = report.scenarios.find((s) => s.name === "intrusion");
+  const relatedRes = report.scenarios.find((s) => s.name === "related");
+  assert.ok(intrusionRes.oddWordIdentified, "intrusion reports oddWordIdentified");
+  assert.ok(relatedRes.oddWordIdentified, "related reports oddWordIdentified");
+  assert.equal(intrusionRes.oddWordIdentified.total, intrusionRes.metrics.count);
+  assert.equal(relatedRes.oddWordIdentified.total, relatedRes.metrics.count);
+  const table = formatScenarioTable(report);
+  assert.match(table, /odd word identified/i);
+
+  // Verify lead-group-first displayed rank on a synthetic snapshot where the target is in likely[0]
+  // while there is a weak 3-term match (<50 pts) that would otherwise be rank 1 without lead-group-first!
+  const leadRankSnap = {
+    nodes: [
+      { id: 1, uid: "pg-weak", parent: null, text: "Weak All Three", isPage: true, time: 100, refs: [] },
+      { id: 2, uid: "wa1", parent: 1, text: "mid a", isPage: false, time: 100, refs: [] },
+      { id: 3, uid: "wa2", parent: 2, text: "quartzium shard", isPage: false, time: 100, refs: [] },
+      { id: 4, uid: "wb1", parent: 1, text: "mid b", isPage: false, time: 100, refs: [] },
+      { id: 5, uid: "wb2", parent: 4, text: "basaltium stone", isPage: false, time: 100, refs: [] },
+      { id: 6, uid: "wc1", parent: 1, text: "mid c", isPage: false, time: 100, refs: [] },
+      { id: 7, uid: "wc2", parent: 6, text: "saunarium steam", isPage: false, time: 100, refs: [] },
+      { id: 10, uid: "pg-target", parent: null, text: "Target Page", isPage: true, time: 200, refs: [] },
+      { id: 11, uid: "u-target", parent: 10, text: "quartzium basaltium match", isPage: false, time: 200, refs: [] },
+      { id: 12, uid: "u-pair2", parent: 10, text: "quartzium basaltium echo", isPage: false, time: 150, refs: [] },
+      { id: 13, uid: "pg-filler", parent: null, text: "Filler", isPage: true, time: 50, refs: [] },
+      ...Array.from({ length: 200 }, (_, i) => ({
+        id: 100 + i,
+        uid: `u-f${i}`,
+        parent: 13,
+        text: `filler block ${i}`,
+        isPage: false,
+        time: 50,
+        refs: [],
+      })),
+    ],
+  };
+  const leadReport = await evaluateScenarios(leadRankSnap, {
+    scenarios: ["paraphrase"],
+    paraphraseQueries: [{ targetUid: "u-target", query: "quartzium basaltium saunarium" }],
+  });
+  // Without lead-group-first, pg-weak (weak exact result) would be rank 1 and u-target would be rank 2!
+  // With lead-group-first (§4), u-target is likely[0] -> rank 1!
+  assert.equal(leadReport.scenarios[0].metrics.successAt1, 1, "lead group row counts at rank 1 ahead of weak exact result");
+});
+
+test("v0.6.1 §4 eval: live.mjs runLiveEval applies §2 nearFirst (lead group first, 5 near + 5 meaning) over mock CDP", async () => {
+  const bundleCode = await readFile(resolve(rootPath, "extension.js"), "utf8");
+  const previousWindow = globalThis.window;
+  const previousCreateObjectURL = URL.createObjectURL;
+  const previousRevokeObjectURL = URL.revokeObjectURL;
+
+  // Build 260-node mock graph so a 2-word leaf near-miss has surprise >= 10 (nearFirst: true!)
+  // u-target holds "quartzium basaltium"; u-sauna holds "saunarium" -> oddWord = saunarium, u-target in likely[0]!
+  // Semantic search returns 5 wrong blocks first (u-wrong-1..5), then u-target at rank 6!
+  // Under 0.6.0 (meaning first), layout would rank u-target at 6; under 0.6.1 (nearFirst), layout ranks u-target at 1!
+  const fillerCount = 400;
+  const edges = [
+    [2, 1],
+    [3, 1],
+    [4, 10],
+    [5, 10],
+    [6, 10],
+    [7, 10],
+    [8, 10],
+    [9, 10],
+    ...Array.from({ length: fillerCount }, (_, i) => [100 + i, 10]),
+  ];
+  const uidPairs = [
+    ["pg-1", 1],
+    ["u-target", 2],
+    ["u-pair2", 3],
+    ["pg-other", 10],
+    ["u-sauna", 4],
+    ["u-wrong-1", 5],
+    ["u-wrong-2", 6],
+    ["u-wrong-3", 7],
+    ["u-wrong-4", 8],
+    ["u-wrong-5", 9],
+    ...Array.from({ length: fillerCount }, (_, i) => [`u-f${i}`, 100 + i]),
+  ];
+  const uidMap = new Map(uidPairs);
+  const blockRows = [
+    [2, "quartzium basaltium target", 200],
+    [3, "quartzium basaltium echo", 150],
+    [4, "saunarium steam", 100],
+    [5, "wrong semantic 1", 100],
+    [6, "wrong semantic 2", 100],
+    [7, "wrong semantic 3", 100],
+    [8, "wrong semantic 4", 100],
+    [9, "wrong semantic 5", 100],
+    ...Array.from({ length: fillerCount }, (_, i) => [100 + i, `filler text ${i}`, 50]),
+  ];
+  const byId = new Map([
+    [1, { ":db/id": 1, ":block/uid": "pg-1", ":node/title": "Target Page", ":edit/time": 200 }],
+    [10, { ":db/id": 10, ":block/uid": "pg-other", ":node/title": "Other Page", ":edit/time": 100 }],
+    ...blockRows.map(([id, text, time]) => [
+      id,
+      {
+        ":db/id": id,
+        ":block/uid": uidPairs.find(([, v]) => v === id)[0],
+        ":block/string": text,
+        ":edit/time": time,
+        ":block/page": id <= 3 ? { ":node/title": "Target Page", ":block/uid": "pg-1" } : { ":node/title": "Other Page", ":block/uid": "pg-other" },
+      },
+    ]),
+  ]);
+
+  const fakeWindow = {
+    roamAlphaAPI: {
+      graph: { name: "MockLive061" },
+      data: {
+        semanticSearchEnabled: true,
+        async: {
+          fast: {
+            async q(query, ...inputs) {
+              if (query.includes(":block/children")) return edges;
+              if (query.includes(":block/refs")) return [];
+              if (query.includes(":node/title ?title")) return [[1, "Target Page"], [10, "Other Page"]];
+              if (query.includes("(count ?p)")) return [[2]];
+              if (query.includes("[?e :block/uid ?u]")) {
+                return (inputs[0] || []).filter((u) => uidMap.has(u)).map((u) => [u, uidMap.get(u)]);
+              }
+              if (query.includes(":block/string ?s") && inputs.length === 0) {
+                return blockRows.map(([id, s]) => [id, s]);
+              }
+              if (typeof inputs[0] === "string") {
+                const re = new RegExp(inputs[0].replace(/^\(\?i\)/, ""), "i");
+                if (query.includes(":node/title")) {
+                  return [[1, "Target Page", 200], [10, "Other Page", 100]].filter(([, t]) => re.test(t));
+                }
+                return blockRows.filter(([, s]) => re.test(s));
+              }
+              return [];
+            },
+          },
+          async pull_many(_pattern, ids) {
+            return ids.map((id) => byId.get(id) ?? null);
+          },
+          async semanticSearch() {
+            return [
+              { type: "block", uid: "u-wrong-1", topUids: ["u-wrong-1"] },
+              { type: "block", uid: "u-wrong-2", topUids: ["u-wrong-2"] },
+              { type: "block", uid: "u-wrong-3", topUids: ["u-wrong-3"] },
+              { type: "block", uid: "u-wrong-4", topUids: ["u-wrong-4"] },
+              { type: "block", uid: "u-wrong-5", topUids: ["u-wrong-5"] },
+              { type: "block", uid: "u-target", topUids: ["u-target"] },
+            ];
+          },
+        },
+      },
+    },
+  };
+
+  let blobSeq = 0;
+  URL.createObjectURL = () => `data:text/javascript;base64,${Buffer.from(bundleCode, "utf8").toString("base64")}#eval061=${++blobSeq}`;
+  URL.revokeObjectURL = () => {};
+
+  const objects = new Map();
+  let objSeq = 0;
+  class MockCdpWebSocket {
+    constructor() {
+      this.listeners = new Map();
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    async send(raw) {
+      const msg = JSON.parse(raw);
+      try {
+        let result;
+        if (msg.method === "Runtime.evaluate") {
+          const val = await eval(msg.params.expression);
+          if (msg.params.returnByValue) result = { result: { value: val } };
+          else {
+            const oid = `obj-${++objSeq}`;
+            objects.set(oid, val);
+            result = { result: { objectId: oid } };
+          }
+        } else if (msg.method === "Runtime.callFunctionOn") {
+          const target = objects.get(msg.params.objectId);
+          const fn = eval(`(${msg.params.functionDeclaration})`);
+          const args = (msg.params.arguments || []).map((a) => a.value);
+          result = { result: { value: await fn.apply(target, args) } };
+        } else if (msg.method === "Runtime.releaseObject") {
+          objects.delete(msg.params.objectId);
+          result = {};
+        }
+        this.emit("message", { data: JSON.stringify({ id: msg.id, result }) });
+      } catch (err) {
+        this.emit("message", {
+          data: JSON.stringify({ id: msg.id, result: { exceptionDetails: { text: String(err?.message || err) } } }),
+        });
+      }
+    }
+    close() {}
+  }
+
+  globalThis.window = fakeWindow;
+  try {
+    const report = await runLiveEval({
+      graphName: "MockLive061",
+      queries: [
+        { targetUid: "u-target", query: "quartzium basaltium saunarium" },
+      ],
+      bundleCode,
+      fetchImpl: async () => ({
+        ok: true,
+        async json() {
+          return [{ type: "page", title: "MockLive061 - Roam", webSocketDebuggerUrl: "ws://mock" }];
+        },
+      }),
+      wsImpl: MockCdpWebSocket,
+    });
+    // Semantic alone put u-target at rank 6 (S@1 = 0); nearFirst puts lead group first -> layout S@1 = 1!
+    assert.equal(report.modes.semantic.successAt1, 0);
+    assert.equal(report.modes.strata.successAt1, 1);
+    assert.equal(report.modes.layout.successAt1, 1, "nearFirst places lead group ahead of 5 wrong semantic hits");
+  } finally {
+    URL.createObjectURL = previousCreateObjectURL;
+    URL.revokeObjectURL = previousRevokeObjectURL;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
 });

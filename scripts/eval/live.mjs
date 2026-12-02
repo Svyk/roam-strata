@@ -11,6 +11,8 @@ export const DEFAULT_BUNDLE_PATH = resolve(thisDir, "../../extension.js");
 export const DEFAULT_SUBTREE_DEPTH = 4;
 export const TOP_STRATA_LIMIT = 10;
 export const MEANING_DISPLAY_LIMIT = 10;
+export const NEAR_FIRST_TOP_LIMIT = 5;
+export const WEAK_MEANING_DISPLAY_LIMIT = 5;
 export const WEAK_POINTS = 50;
 
 export function parseArgs(argv) {
@@ -119,12 +121,26 @@ export function isHitInSubtree(rowId, targetId, parentsMap, maxDepth = DEFAULT_S
 export function buildDisplayedLayout(
   strataUids,
   semanticUids,
-  { topLimit = TOP_STRATA_LIMIT, meaningLimit = MEANING_DISPLAY_LIMIT, weak = false } = {},
+  {
+    topLimit = TOP_STRATA_LIMIT,
+    meaningLimit = MEANING_DISPLAY_LIMIT,
+    weakTopLimit = NEAR_FIRST_TOP_LIMIT,
+    weakMeaningLimit = WEAK_MEANING_DISPLAY_LIMIT,
+    weak = false,
+    nearFirst = false,
+  } = {},
 ) {
   const strata = Array.isArray(strataUids) ? strataUids : [];
   const semantic = Array.isArray(semanticUids) ? semanticUids : [];
   if (weak || strata.length === 0) {
-    const meaning = semantic.slice(0, meaningLimit);
+    if (nearFirst && strata.length > 0) {
+      const top = strata.slice(0, weakTopLimit);
+      const topSet = new Set(top);
+      const meaning = semantic.filter((uid) => !topSet.has(uid)).slice(0, weakMeaningLimit);
+      const tail = strata.slice(weakTopLimit);
+      return [...top, ...meaning, ...tail];
+    }
+    const meaning = semantic.slice(0, weakMeaningLimit);
     return [...meaning, ...strata];
   }
   const top = strata.slice(0, topLimit);
@@ -343,6 +359,11 @@ export function buildLiveSetupExpression(bundleCode, { levels = 4 } = {}) {
             response && !response.cancelled && !response.closest && (response.results?.length || 0) > 0,
           );
           if (response && !response.cancelled) {
+            if (Array.isArray(response.likely)) {
+              for (let i = 0; i < response.likely.length; i += 1) {
+                strataUids.push(response.likely[i].uid);
+              }
+            }
             let batch = response.results || [];
             let more = Boolean(response.hasMore);
             let pages = 0;
@@ -379,15 +400,23 @@ export function buildLiveSetupExpression(bundleCode, { levels = 4 } = {}) {
             ? 0
             : (typeof response.bestPoints === "number" ? response.bestPoints : bestStrataPoints);
           const isWeakLayout = !hasStrataRows || bestPts < ${WEAK_POINTS};
+          const nearFirst = Boolean(isWeakLayout && response?.nearFirst);
           let layoutUids;
           if (isWeakLayout) {
-            const meaningShown = semanticUids.slice(0, 10);
-            layoutUids = [...meaningShown, ...strataUids];
+            if (nearFirst && strataUids.length > 0) {
+              const top5 = strataUids.slice(0, ${NEAR_FIRST_TOP_LIMIT});
+              const top5Set = new Set(top5);
+              const meaningShown = semanticUids.filter((u) => !top5Set.has(u)).slice(0, ${WEAK_MEANING_DISPLAY_LIMIT});
+              layoutUids = [...top5, ...meaningShown, ...strataUids.slice(${NEAR_FIRST_TOP_LIMIT})];
+            } else {
+              const meaningShown = semanticUids.slice(0, ${WEAK_MEANING_DISPLAY_LIMIT});
+              layoutUids = [...meaningShown, ...strataUids];
+            }
           } else {
-            const top10 = strataUids.slice(0, 10);
+            const top10 = strataUids.slice(0, ${TOP_STRATA_LIMIT});
             const top10Set = new Set(top10);
-            const meaningShown = semanticUids.filter((u) => !top10Set.has(u)).slice(0, 10);
-            layoutUids = [...top10, ...meaningShown, ...strataUids.slice(10)];
+            const meaningShown = semanticUids.filter((u) => !top10Set.has(u)).slice(0, ${MEANING_DISPLAY_LIMIT});
+            layoutUids = [...top10, ...meaningShown, ...strataUids.slice(${TOP_STRATA_LIMIT})];
           }
 
           const allUids = [...new Set([targetUid, ...strataUids, ...semanticUids])];
@@ -427,6 +456,8 @@ export function buildLiveSetupExpression(bundleCode, { levels = 4 } = {}) {
             layoutMs: strataMs + semanticMs,
             meaningAvailable: Boolean(meaningOut?.available),
             weakLayout: isWeakLayout,
+            nearFirst,
+            searchSurprise: Number(response?.searchSurprise) || 0,
           };
         },
         teardown,
@@ -592,7 +623,7 @@ export function formatLiveTable(report) {
   const entries = [
     ["strata", report.modes.strata],
     ["semantic", report.modes.semantic],
-    ["layout (weak->first, else after 10)", report.modes.layout],
+    ["layout (weak->surprise gate, else after 10)", report.modes.layout],
   ];
   const rows = entries.map(([label, m]) => [
     label,
@@ -622,7 +653,7 @@ function printUsage() {
       "Usage: node scripts/eval/live.mjs --graph <name> --file <paraphrase.json> [--levels 4] [--cdp http://127.0.0.1:9223] [--bundle extension.js] [--json]",
       "",
       "Runs paraphrase queries against a live Roam Desktop page over CDP using the built extension.js bundle.",
-      "Scores Strata rows only, semantic search only, and the displayed layout (weak -> By meaning first, else Strata 1-10, By meaning, Strata 11+).",
+      "Scores Strata rows only, semantic search only, and the displayed layout (weak -> surprise gate 5+5+rest or 5+near, else Strata 1-10, 10 meaning, Strata 11+).",
       "Prints only metrics; never writes graph text to disk.",
       "",
     ].join("\n"),
