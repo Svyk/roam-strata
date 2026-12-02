@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createComparator, DEFAULT_ORDER, rank } from "../src/engine.js";
+import {
+  createComparator,
+  createDepthCounter,
+  DEFAULT_ORDER,
+  findOddWord,
+  NEAR_FIRST_SURPRISE,
+  pairwiseAssociation,
+  rank,
+  rowSurprise,
+} from "../src/engine.js";
 
 function makeGraph(parentEdges, refPairs = []) {
   const parentMap = new Map(parentEdges);
@@ -1278,4 +1287,131 @@ test("v0.5 pageLinkParentsOf reaches blocks on a linked page as one level down a
   assert.deepEqual(tie.results[0].marks, [0, 2]);
   assert.deepEqual(tie.results[0].viaRef, [false, true]);
   assert.deepEqual(tie.results[0].viaPageLink, [false, false]);
+});
+
+test("v0.6.1 §1: pairwiseAssociation and findOddWord follow exact formula, handle ties, empty buckets, <3 terms, and N changes", () => {
+  assert.equal(NEAR_FIRST_SURPRISE, 10);
+
+  // Pairwise formula check: ln((|b_i ∩ b_j| + 0.5) / (|b_i| * |b_j| / N + 0.5))
+  const b0 = new Map([[1, 0], [2, 1], [3, 1], [4, 2]]);
+  const b1 = new Map([[2, 0], [3, 1], [5, 1], [6, 2]]);
+  const b2 = new Map([[10, 0], [11, 1], [12, 1], [13, 2]]);
+  const N = 1000;
+  const expected01 = Math.log((2 + 0.5) / ((4 * 4) / N + 0.5));
+  const expected02 = Math.log((0 + 0.5) / ((4 * 4) / N + 0.5));
+  assert.ok(Math.abs(pairwiseAssociation(b0, b1, N) - expected01) < 1e-12);
+  assert.ok(Math.abs(pairwiseAssociation(b0, b2, N) - expected02) < 1e-12);
+
+  // b0 and b1 overlap on 2 nodes; b2 overlaps with neither -> b2 is the odd word
+  const odd = findOddWord([b0, b1, b2], N);
+  assert.ok(odd);
+  assert.equal(odd.index, 2);
+  assert.ok(Math.abs(odd.scores[2] - expected02) < 1e-12);
+  assert.ok(Math.abs(odd.scores[0] - (expected01 + expected02) / 2) < 1e-12);
+
+  // Tie between two lowest scores -> null (all three disjoint with equal size)
+  const disjointA = new Map([[1, 0], [2, 1]]);
+  const disjointB = new Map([[3, 0], [4, 1]]);
+  const disjointC = new Map([[5, 0], [6, 1]]);
+  assert.equal(findOddWord([disjointA, disjointB, disjointC], N), null);
+
+  // Two terms tied for lowest while third is higher -> still null
+  // bX overlaps bY on 0, bX overlaps bZ on 5, bY overlaps bZ on 5, all size 10:
+  // score(X) = (a(X,Y)+a(X,Z))/2 === score(Y) = (a(Y,X)+a(Y,Z))/2 < score(Z) = (a(Z,X)+a(Z,Y))/2
+  const bX = new Map(Array.from({ length: 10 }, (_, i) => [i, 0]));
+  const bY = new Map(Array.from({ length: 10 }, (_, i) => [100 + i, 0]));
+  const bZ = new Map([
+    ...Array.from({ length: 5 }, (_, i) => [i, 0]),
+    ...Array.from({ length: 5 }, (_, i) => [100 + i, 0]),
+  ]);
+  assert.equal(findOddWord([bX, bY, bZ], N), null);
+
+  // Empty bucket (term with no hits) -> null
+  assert.equal(findOddWord([b0, b1, new Map()], N), null);
+  assert.equal(findOddWord([{ best: b0, hitCount: 4 }, { best: b1, hitCount: 4 }, { best: b2, hitCount: 0 }], N), null);
+
+  // Fewer than 3 terms or non-positive N -> null
+  assert.equal(findOddWord([b0, b1], N), null);
+  assert.equal(findOddWord([b0, b1, b2], 0), null);
+
+  // Changing N (as scopes do) changes expected overlap and can flip which word is odd:
+  // A (size 10) & B (size 10) share 1 node; C (size 2) shares 0 with A and 0 with B.
+  // At large N=10000: expected(A,B)=0.01 -> assoc(A,B) = ln(1.5/0.51) > 0, while assoc(A,C) ≈ 0 -> C is odd.
+  // At small scoped N=12: expected(A,B)=100/12=8.33 -> assoc(A,B) = ln(1.5/8.83) = -1.77,
+  // expected(A,C)=20/12=1.67 -> assoc(A,C) = ln(0.5/2.17) = -1.47 -> score(A)=score(B)=-1.62 < score(C)=-1.47 (tie -> null!).
+  const bigA = new Map(Array.from({ length: 10 }, (_, i) => [i + 1, 0]));
+  const bigB = new Map([[1, 0], ...Array.from({ length: 9 }, (_, i) => [100 + i, 0])]);
+  const smallC = new Map([[200, 0], [201, 0]]);
+  assert.equal(findOddWord([bigA, bigB, smallC], 10_000)?.index, 2);
+  assert.equal(findOddWord([bigA, bigB, smallC], 12), null);
+});
+
+test("v0.6.1 §1: rank returnBuckets reuses exact-pass buckets (including block refs) without duplicating work", () => {
+  const { parentOf, parentsOf } = makeGraph(
+    [[2, 1], [3, 1], [11, 10]],
+    [[2, 11]],
+  );
+  const withoutOpt = rank({
+    includeHits: [[2], [3], [11]],
+    parentsOf,
+    parentOf,
+    maxLevels: 2,
+    nodeCount: 100,
+  });
+  assert.equal("buckets" in withoutOpt, false);
+
+  const withOpt = rank({
+    includeHits: [[2], [3], [11]],
+    parentsOf,
+    parentOf,
+    maxLevels: 2,
+    nodeCount: 100,
+    returnBuckets: true,
+  });
+  assert.equal(withOpt.buckets.length, 3);
+  // Bucket for term 2 (hit at 11) walked real parent 10 AND block-ref parent 2 -> 1
+  assert.equal(withOpt.buckets[2].best.has(11), true);
+  assert.equal(withOpt.buckets[2].best.has(10), true);
+  assert.equal(withOpt.buckets[2].best.has(2), true);
+  assert.equal(withOpt.buckets[2].best.has(1), true);
+  assert.equal(withOpt.buckets[2].hitCount, 1);
+});
+
+test("v0.6.1 §2: rowSurprise uses count(node, Levels) over real children, skips dropped term, and honors §5.2 guards", () => {
+  // Tree: 1 -> 2 -> 3, 1 -> 4; count(1, 2) = 4, count(1, 1) = 3, count(2, 2) = 2, count(3, 2) = 1
+  const children = new Map([
+    [1, [2, 4]],
+    [2, [3]],
+  ]);
+  const memo = [];
+  const count = createDepthCounter((id) => children.get(id), memo);
+  assert.equal(count(1, 2), 4);
+  assert.equal(count(1, 1), 3);
+  assert.equal(count(2, 2), 2);
+  assert.equal(count(3, 2), 1);
+  // Memo populated for reuse
+  assert.equal(memo[2].get(1), 4);
+
+  const p0 = 2 / 1000;
+  const p1 = 5 / 1000;
+  const p2 = 50 / 1000;
+  const logComplements = [Math.log1p(-p0), Math.log1p(-p1), Math.log1p(-p2)];
+
+  // Full row (dropIndex = -1) at node 1 with maxLevels = 2 (n = 4)
+  const full = rowSurprise({ nodeId: 1, dropIndex: -1, logComplements, count, maxLevels: 2 });
+  const expectedFull =
+    -Math.log(1 - (1 - p0) ** 4)
+    - Math.log(1 - (1 - p1) ** 4)
+    - Math.log(1 - (1 - p2) ** 4);
+  assert.ok(Math.abs(full - expectedFull) < 1e-12);
+
+  // Near-miss row dropping term 2 (dropIndex = 2) at leaf node 3 (n = 1)
+  const drop2 = rowSurprise({ nodeId: 3, dropIndex: 2, logComplements, count, maxLevels: 2 });
+  const expectedDrop2 = -Math.log(p0) - Math.log(p1);
+  assert.ok(Math.abs(drop2 - expectedDrop2) < 1e-12);
+  assert.ok(drop2 >= NEAR_FIRST_SURPRISE);
+
+  // Guards: p <= 0 or p >= 1 (logComplement = 0) contributes 0
+  const guarded = rowSurprise({ nodeId: 1, dropIndex: -1, logComplements: [0, 0, 0], count, maxLevels: 2 });
+  assert.equal(guarded, 0);
 });

@@ -26,11 +26,13 @@ Ranking-order comparison:
 node scripts/eval/run.mjs --snapshot <file> [--queries 500] [--seed 1] [--levels 4] [--delete] [--json]
 ```
 
-Recall scenarios (`precise`, `gist`, `form`, `typo`, `intrusion`, `title`, `link`, `gist-date`, plus external `paraphrase` with `--paraphrase <file>`):
+Recall scenarios (`precise`, `gist`, `form`, `typo`, `intrusion`, `related`, `title`, `link`, `gist-date`, plus external `paraphrase` with `--paraphrase <file>`):
 
 ```sh
-node scripts/eval/run.mjs --snapshot <file> --scenarios precise,gist,form,typo,intrusion,title,link,gist-date [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]
+node scripts/eval/run.mjs --snapshot <file> --scenarios precise,gist,form,typo,intrusion,related,title,link,gist-date [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]
 ```
+
+For `intrusion`, `related`, and `title`, displayed position counts the lead group (`likely`) first, then results/near misses, then per-word groups. When `intrusion` or `related` is run, `odd word identified` is printed under the scenario table.
 
 ## 3. Live paraphrase evaluation over CDP (`live.mjs`)
 
@@ -41,9 +43,9 @@ node scripts/eval/live.mjs --graph <GraphName> --file <paraphrase.json> [--level
 ```
 
 Reports `S@1`, `S@10`, `MRR`, and median latency for:
-- `strata` (Strata rows only)
+- `strata` (near side / Strata rows only, lead group first)
 - `semantic` (filtered Roam semantic hits only)
-- `layout` (on weak searches — no Strata rows or best Strata result `< 50` points — `By meaning:` first then Strata rows; otherwise Strata rows 1–10, then `By meaning:`, then Strata rows 11+)
+- `layout` (mirrors spec v0.6.1 §2: on weak searches — no Strata rows or best Strata result `< 50` points — near-side rows 1–5 then 5 `By meaning:` rows then the rest when `nearFirst`, or 5 `By meaning:` rows then the whole near side otherwise; on non-weak searches, Strata rows 1–10, then 10 `By meaning:` rows, then Strata rows 11+)
 
 A hit counts when the row is the target or inside its subtree within 4 levels. Never writes graph text to disk; prints only metrics.
 

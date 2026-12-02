@@ -474,7 +474,7 @@ test("v0.4 strata_search returns closest (merged near misses) when total is 0 an
     { id: 20, uid: "pg2", text: "Page 2", isPage: true },
     { id: 30, uid: "pg3", text: "Page 3", isPage: true },
   ];
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 9; i += 1) {
     weakNodes.push({ id: 100 + i, uid: `ab${i}`, text: "alpha beta", parentId: 10 });
   }
   weakNodes.push({ id: 200, uid: "bg0", text: "beta gamma", parentId: 20 });
@@ -937,4 +937,84 @@ test("v0.6 strata_search: by_meaning defaults false, validates boolean, returns 
   const unavailable = await tool.execute({ query: "insomnia", by_meaning: true });
   assert.equal(unavailable.ok, true);
   assert.deepEqual(unavailable.meaning, []);
+});
+
+test("v0.6.1 §3 strata_search: weak searches return odd_word and likely (<=3) before closest/groups; strong searches omit both", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Cardio", isPage: true },
+    { id: 2, uid: "ab1", text: "alpha beta 1", parentId: 1 },
+    { id: 3, uid: "ab2", text: "alpha beta 2", parentId: 1 },
+    { id: 4, uid: "ab3", text: "alpha beta 3", parentId: 1 },
+    { id: 5, uid: "ab4", text: "alpha beta 4", parentId: 1 },
+    { id: 6, uid: "ab5", text: "alpha beta 5", parentId: 1 },
+    { id: 10, uid: "pg2", text: "Wellness", isPage: true },
+    { id: 11, uid: "s1", text: "sauna solo", parentId: 10 },
+    { id: 12, uid: "pg3", text: "Misc", isPage: true },
+    { id: 13, uid: "as1", text: "alpha sauna pair", parentId: 12 },
+    { id: 20, uid: "pgStrong", text: "Strong", isPage: true },
+    { id: 21, uid: "bStrong", text: "omega theta together", parentId: 20 },
+  ];
+  for (let i = 100; i < 260; i += 1) {
+    nodes.push({ id: i, uid: `pad${i}`, text: `filler ${i}`, parentId: 12 });
+  }
+
+  const reg = createStrataExtensionTools({ runtime: makeRuntime(nodes), version: "0.6.0" });
+  assert.ok(reg.guide.length <= MAX_GUIDE_LENGTH, `guide too long: ${reg.guide.length}`);
+  assert.ok(reg.guide.includes("odd_word") && reg.guide.includes("likely"), "guide mentions odd_word and likely");
+  const [tool] = reg.tools;
+
+  // 1. Weak zero-result search with odd word -> odd_word + likely (<=3) before closest, deduped
+  const zeroWeak = await tool.execute({ query: "alpha beta sauna" });
+  assert.equal(zeroWeak.ok, true);
+  assert.equal(zeroWeak.total, 0);
+  assert.equal(zeroWeak.odd_word, "sauna");
+  assert.equal(zeroWeak.likely.length, 3);
+  assert.deepEqual(zeroWeak.likely.map((r) => r.uid), ["ab5", "ab4", "ab3"]);
+  assert.equal(zeroWeak.likely.every((r) => r.without === "sauna"), true);
+  const zeroKeys = Object.keys(zeroWeak);
+  assert.ok(zeroKeys.indexOf("odd_word") < zeroKeys.indexOf("likely"));
+  assert.ok(zeroKeys.indexOf("likely") < zeroKeys.indexOf("closest"));
+  for (const uid of ["ab5", "ab4", "ab3"]) {
+    assert.equal(zeroWeak.closest.some((r) => r.uid === uid), false, "likely rows deduped from closest");
+  }
+
+  // 2. Weak zero-result search with missing word -> odd_word: null, likely: [] before closest
+  const missingWeak = await tool.execute({ query: "alpha beta zzznone", autocorrect: false });
+  assert.equal(missingWeak.ok, true);
+  assert.equal(missingWeak.odd_word, null);
+  assert.deepEqual(missingWeak.likely, []);
+  assert.ok(Object.keys(missingWeak).indexOf("likely") < Object.keys(missingWeak).indexOf("closest"));
+
+  // 3. Weak non-zero search (< 50 pts) -> odd_word + likely (<=3) before groups, deduped
+  const weakNodes = [
+    ...nodes,
+    { id: 30, uid: "pgWeak", text: "Weak All Three", isPage: true },
+    { id: 31, uid: "wa1", text: "m", parentId: 30 },
+    { id: 32, uid: "wa2", text: "alpha deep", parentId: 31 },
+    { id: 33, uid: "wb1", text: "m", parentId: 30 },
+    { id: 34, uid: "wb2", text: "beta deep", parentId: 33 },
+    { id: 35, uid: "wc1", text: "m", parentId: 30 },
+    { id: 36, uid: "wc2", text: "sauna deep", parentId: 35 },
+  ];
+  const [weakTool] = createStrataExtensionTools({ runtime: makeRuntime(weakNodes), version: "0.6.0" }).tools;
+  const weakNonZero = await weakTool.execute({ query: "alpha beta sauna" });
+  assert.equal(weakNonZero.ok, true);
+  assert.equal(weakNonZero.total, 1);
+  assert.equal(weakNonZero.odd_word, "sauna");
+  assert.equal(weakNonZero.likely.length, 3);
+  const weakKeys = Object.keys(weakNonZero);
+  assert.ok(weakKeys.indexOf("odd_word") < weakKeys.indexOf("likely"));
+  assert.ok(weakKeys.indexOf("likely") < weakKeys.indexOf("groups"));
+  for (const g of weakNonZero.groups) {
+    for (const r of weakNonZero.likely) {
+      assert.equal(g.results.some((gr) => gr.uid === r.uid), false, "likely rows deduped from groups");
+    }
+  }
+
+  // 4. Strong search -> omits odd_word and likely
+  const strong = await tool.execute({ query: "omega theta" });
+  assert.equal(strong.ok, true);
+  assert.equal(strong.total, 1);
+  assert.equal("odd_word" in strong, false);
+  assert.equal("likely" in strong, false);
 });
