@@ -5,6 +5,7 @@ export const SETTING_IDS = Object.freeze({
   followRefs: "follow-refs",
   hiddenBranches: "hidden-branches",
   reveal: "reveal",
+  wordForms: "word-forms",
 });
 
 export const SETTING_DEFAULTS = Object.freeze({
@@ -14,6 +15,7 @@ export const SETTING_DEFAULTS = Object.freeze({
   followRefs: true,
   hiddenBranches: "",
   reveal: true,
+  wordForms: true,
 });
 
 export const LEVEL_MIN = 2;
@@ -81,6 +83,7 @@ export function readSettings(extensionAPI) {
   const rawFollowRefs = get(SETTING_IDS.followRefs);
   const rawHiddenBranches = get(SETTING_IDS.hiddenBranches);
   const rawReveal = get(SETTING_IDS.reveal);
+  const rawWordForms = get(SETTING_IDS.wordForms);
 
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
@@ -89,6 +92,7 @@ export function readSettings(extensionAPI) {
     followRefs: rawFollowRefs == null ? SETTING_DEFAULTS.followRefs : Boolean(rawFollowRefs),
     hiddenBranches: parseHiddenBranches(rawHiddenBranches),
     reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
+    wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
   };
 }
 
@@ -112,6 +116,9 @@ export async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.reveal) == null) {
     await extensionAPI.settings.set(SETTING_IDS.reveal, SETTING_DEFAULTS.reveal);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.wordForms) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.wordForms, SETTING_DEFAULTS.wordForms);
   }
 }
 
@@ -165,6 +172,14 @@ export function createSettingsPanel() {
         id: SETTING_IDS.reveal,
         name: "Unfold to show findings",
         description: "When you open a result, unfold the blocks that hold the findings and flash each word.",
+        action: {
+          type: "switch",
+        },
+      },
+      {
+        id: SETTING_IDS.wordForms,
+        name: "Match other word forms",
+        description: "When a word is typed in another form, also show results with its stem, after the exact ones.",
         action: {
           type: "switch",
         },
