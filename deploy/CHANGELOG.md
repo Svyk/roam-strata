@@ -4,6 +4,13 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
+### Fixed
+
+- Auto-apply and did-you-mean now run only for words with zero raw hits anywhere in the graph (before scopes, exclusions, hidden branches, code-block skip, and word-form hits). Words missing only because of filtering (such as `statin in:[[Peter Attia]]`) keep the v0.3 `"No \"x\" inside the scope."` message and get no `corrected` entry or suggestion.
+- Standalone typo searches (including `strata_search`) now retain the word-count map for 60 s after the last standalone use via a single eviction timer (reset on each use, cleared by `clearAllCaches` and unload), avoiding a ~3 s rebuild on consecutive AI-tool calls while keeping the existing window-lifetime rule when the search window is open.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

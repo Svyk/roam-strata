@@ -2354,6 +2354,7 @@ function bestTitleSuggestion(typed, titles) {
 // src/search.js
 var DEFAULT_INDEX_TTL_MS = 6e4;
 var DEFAULT_TERM_TTL_MS = 3e4;
+var DEFAULT_WORD_COUNTS_TTL_MS = 6e4;
 var DEFAULT_PAGE_SIZE = 50;
 var DEFAULT_ROW_BUDGET = 15e4;
 var WEAK_POINTS = 50;
@@ -2598,6 +2599,9 @@ function createSearchSession({
   yieldTurn = defaultYield,
   indexTtlMs = DEFAULT_INDEX_TTL_MS,
   termTtlMs = DEFAULT_TERM_TTL_MS,
+  wordCountsTtlMs = DEFAULT_WORD_COUNTS_TTL_MS,
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id),
   pageSize = DEFAULT_PAGE_SIZE,
   rowBudget = DEFAULT_ROW_BUDGET,
   isWindowOpen = () => false,
@@ -2610,10 +2614,13 @@ function createSearchSession({
   let titlesCache = null;
   let wordCounts = null;
   let wordBuild = null;
+  let wordCountsTimer = null;
+  let wordCountsExpiresAt = null;
   let suggestTargets = /* @__PURE__ */ new WeakMap();
   let activeRunId = 0;
   let cacheEpoch = 0;
   let activeStandalone = 0;
+  let standaloneUsedWordCounts = false;
   let useTick = 0;
   function touch(entry) {
     useTick += 1;
@@ -2654,9 +2661,53 @@ function createSearchSession({
     refCache.clear();
     indexCache = null;
   }
-  function resetSuggestCaches() {
+  function clearWordCountsTimer() {
+    if (wordCountsTimer !== null) {
+      clearTimer(wordCountsTimer);
+      wordCountsTimer = null;
+    }
+  }
+  function dropWordCounts() {
+    clearWordCountsTimer();
     wordBuild = null;
     wordCounts = null;
+    wordCountsExpiresAt = null;
+  }
+  function scheduleWordCountsEviction(delay = wordCountsTtlMs) {
+    clearWordCountsTimer();
+    if (!wordCounts || isWindowOpen() || activeStandalone > 0) return;
+    const ms = Math.max(0, delay);
+    wordCountsExpiresAt = now() + ms;
+    const id = setTimer(() => {
+      if (wordCountsTimer !== id) return;
+      wordCountsTimer = null;
+      if (!isWindowOpen() && activeStandalone === 0) {
+        wordBuild = null;
+        wordCounts = null;
+        wordCountsExpiresAt = null;
+      }
+    }, ms);
+    if (id && typeof id.unref === "function") id.unref();
+    wordCountsTimer = id;
+  }
+  function finishStandaloneWordCounts() {
+    const used = standaloneUsedWordCounts;
+    standaloneUsedWordCounts = false;
+    if (used) {
+      scheduleWordCountsEviction();
+    } else if (wordCounts && wordCountsTimer === null) {
+      if (wordCountsExpiresAt !== null && now() >= wordCountsExpiresAt) {
+        dropWordCounts();
+      } else {
+        scheduleWordCountsEviction(
+          wordCountsExpiresAt === null ? wordCountsTtlMs : wordCountsExpiresAt - now()
+        );
+      }
+    }
+  }
+  function resetSuggestCaches() {
+    dropWordCounts();
+    standaloneUsedWordCounts = false;
     titlesCache = null;
   }
   async function loadIndex(forceRebuild) {
@@ -2880,6 +2931,12 @@ function createSearchSession({
     };
   }
   async function ensureWordCounts(isCancelled) {
+    if (isWindowOpen()) {
+      clearWordCountsTimer();
+      wordCountsExpiresAt = null;
+    } else if (wordCounts && wordCountsExpiresAt !== null && now() >= wordCountsExpiresAt) {
+      dropWordCounts();
+    }
     const epoch = cacheEpoch;
     for (; ; ) {
       if (epoch !== cacheEpoch) return null;
@@ -2994,7 +3051,6 @@ function createSearchSession({
         isCancelled: externalCancelled = null
       } = options;
       let ownTargets = null;
-      let builtWordCounts = false;
       let myRunId = null;
       if (!standalone) {
         activeRunId += 1;
@@ -3412,7 +3468,8 @@ function createSearchSession({
         const resolved = totals();
         const resolvedTotal = resolved.total;
         const query = ignoredExtra.length > 0 ? { ...parsed, ignored: [...parsed.ignored, ...ignoredExtra] } : parsed;
-        ownTargets = effectiveMissing.map((i) => ({
+        const hasAnyRawHit = (i) => includeHits[i].length > 0 || formHits[i].length > 0;
+        ownTargets = effectiveMissing.filter((i) => terms[i].kind === "ref" ? termIds[i] === null : !hasAnyRawHit(i)).map((i) => ({
           index: i,
           kind: terms[i].kind,
           term: terms[i].term,
@@ -3461,7 +3518,7 @@ function createSearchSession({
             (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
           );
           if (wordTargets.length > 0) {
-            builtWordCounts = true;
+            if (standalone) standaloneUsedWordCounts = true;
             const counts = await ensureWordCounts(isCancelled);
             if (isCancelled()) return { cancelled: true };
             if (counts) {
@@ -3498,15 +3555,9 @@ function createSearchSession({
           activeStandalone -= 1;
           if (activeStandalone === 0 && !isWindowOpen()) {
             resetSearchCaches();
-            const hasRemainingWordTarget = ownTargets?.some(
-              (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
-            );
             const hasRemainingRefTarget = ownTargets?.some((t) => t.unresolved);
-            if (builtWordCounts && !hasRemainingWordTarget && !hasRemainingRefTarget) {
-              resetSuggestCaches();
-            } else if (!hasRemainingRefTarget) {
-              titlesCache = null;
-            }
+            if (!hasRemainingRefTarget) titlesCache = null;
+            finishStandaloneWordCounts();
           }
         }
       }
@@ -3544,6 +3595,7 @@ function createSearchSession({
           }
         }
         if (wordTargets.length > 0) {
+          if (standalone) standaloneUsedWordCounts = true;
           const counts = await ensureWordCounts(isCancelled);
           if (!counts || isCancelled()) return { cancelled: true };
           for (const target of wordTargets) {
@@ -3564,7 +3616,10 @@ function createSearchSession({
       } finally {
         if (standalone) {
           activeStandalone -= 1;
-          if (activeStandalone === 0 && !isWindowOpen()) resetSuggestCaches();
+          if (activeStandalone === 0 && !isWindowOpen()) {
+            titlesCache = null;
+            finishStandaloneWordCounts();
+          }
         }
       }
     }

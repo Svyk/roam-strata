@@ -118,3 +118,22 @@ Tests for every rule above (auto-apply criteria and revert, distance-2 unchanged
 group building, dedupe, ordering, one-missing-term rule, AI `groups`; pattern stems end to end including
 highlight; scenario generators; log entry shape, debounce, cap, no text). README (Query syntax, keys,
 settings, AI tool, How the ranking was tested), CHANGELOG `[0.4.0]`. `npm run check` green.
+
+## §7 v0.4.1 amendments
+
+Live stress testing on the 250k-block graph (75 AI-tool calls + UI stress) surfaced two defects, both fixed
+for `0.4.1`:
+
+1. **No typo correction or did-you-mean for filtered-out words.** Auto-apply and the did-you-mean offer now
+   trigger only for words whose raw hits are zero everywhere in the graph — before scopes, branch exclusions,
+   hidden branches, and the code-block skip, and with no word-form hits (`includeHits[i].length === 0 &&
+   formHits[i].length === 0`). Words that exist in the graph but are missing only because of filtering keep
+   the v0.3 `"No \"x\" inside the scope."` / `"No \"x\" outside the excluded branches."` message, never build
+   the word-count map, and receive no `corrected` entry or suggestion. Unresolved `[[Page]]` refs and genuine
+   unscoped typos keep their existing behavior.
+2. **60 s standalone word-count retention.** Standalone calls (such as `strata_search`) no longer discard the
+   word-count map immediately in `finally`. Instead, the map is kept for 60 s (`DEFAULT_WORD_COUNTS_TTL_MS =
+   60_000`) after the last standalone use via a single eviction timer (reset on each standalone word-map use,
+   not extended by non-typo calls, cleared immediately by `clearAllCaches` and extension unload, and unref'd
+   in Node). While a Strata window is open, the existing window-lifetime rule is unchanged (no eviction timer;
+   closing the window clears the map).
