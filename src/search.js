@@ -1,5 +1,5 @@
 import { createComparator, DEFAULT_ORDER, rank } from "./engine.js";
-import { parseQuery } from "./query.js";
+import { isPatternTerm, parseQuery, termKey } from "./query.js";
 import {
   bestSuggestion,
   bestTitleSuggestion,
@@ -24,11 +24,12 @@ function escapeRegExp(str) {
 // case-insensitive occurrence. A phrase is judged at its first and last character.
 export function matchQuality(text, term) {
   const source = String(text ?? "");
-  const needle = String(term ?? "");
+  const isPattern = isPatternTerm(term);
+  const needle = isPattern ? term.pattern : String(term ?? "");
   if (needle.length === 0 || source.length === 0) return 1;
-  const startsWithWord = WORD_START.test(needle);
-  const endsWithWord = WORD_END.test(needle);
-  const re = new RegExp(escapeRegExp(needle), "giu");
+  const startsWithWord = isPattern ? true : WORD_START.test(needle);
+  const endsWithWord = isPattern ? true : WORD_END.test(needle);
+  const re = new RegExp(isPattern ? needle : escapeRegExp(needle), "giu");
   let best = 1;
   let match;
   while ((match = re.exec(source)) !== null) {
@@ -134,12 +135,17 @@ function entryRows(entry) {
   return entry.blocks.length + entry.pages.length;
 }
 
-function lowerCaseIncludes(term) {
-  return (text) => String(text ?? "").toLowerCase().includes(term);
+function matcherFor(term) {
+  if (isPatternTerm(term)) {
+    const re = new RegExp(term.pattern, "i");
+    return (text) => re.test(String(text ?? ""));
+  }
+  const lower = String(term).toLowerCase();
+  return (text) => String(text ?? "").toLowerCase().includes(lower);
 }
 
 function filterEntry(source, term) {
-  const test = lowerCaseIncludes(term);
+  const test = matcherFor(term);
   const out = emptyEntry();
   for (let i = 0; i < source.blocks.length; i += 1) {
     if (!test(source.blockTexts[i])) continue;
@@ -180,7 +186,8 @@ function normalizeScan(scanned) {
 
 function qualityMapFor(entry, term) {
   if (!entry.hasTexts) return null;
-  if (entry.quality && entry.qualityTerm === term) return entry.quality;
+  const key = termKey(term);
+  if (entry.quality && entry.qualityKey === key) return entry.quality;
   const map = new Map();
   for (let i = 0; i < entry.blocks.length; i += 1) {
     map.set(entry.blocks[i], matchQuality(entry.blockTexts[i], term));
@@ -189,7 +196,7 @@ function qualityMapFor(entry, term) {
     map.set(entry.pages[i], matchQuality(entry.pageTexts[i], term));
   }
   entry.quality = map;
-  entry.qualityTerm = term;
+  entry.qualityKey = key;
   return map;
 }
 
@@ -385,20 +392,37 @@ export function createSearchSession({
     return count;
   }
 
+  function canDeriveFrom(cachedTerm, targetTerm) {
+    const cachedIsPat = isPatternTerm(cachedTerm);
+    const targetIsPat = isPatternTerm(targetTerm);
+    if (!cachedIsPat && !targetIsPat) {
+      return String(targetTerm).includes(String(cachedTerm));
+    }
+    if (!cachedIsPat && targetIsPat) {
+      return targetTerm.base.includes(String(cachedTerm));
+    }
+    if (cachedIsPat && !targetIsPat) {
+      return new RegExp(cachedTerm.pattern, "i").test(String(targetTerm));
+    }
+    return targetTerm.base.endsWith(cachedTerm.base);
+  }
+
   function deriveEntry(term) {
+    const key = termKey(term);
     let source = null;
-    for (const [cachedTerm, entry] of termCache) {
-      if (cachedTerm === term || !term.includes(cachedTerm)) continue;
+    for (const [cachedKey, entry] of termCache) {
+      if (cachedKey === key || !canDeriveFrom(entry.term, term)) continue;
       if (!entry.hasTexts || now() - entry.fetchedAt >= termTtlMs) continue;
       if (!source || entryRows(entry) < entryRows(source)) source = entry;
     }
     if (!source) return null;
-    const derived = { ...filterEntry(source, term), fetchedAt: source.fetchedAt, hasTexts: true };
+    const derived = { ...filterEntry(source, term), term, fetchedAt: source.fetchedAt, hasTexts: true };
     return derived;
   }
 
   async function scanWithCache(term, isCancelled) {
-    const cached = termCache.get(term);
+    const key = termKey(term);
+    const cached = termCache.get(key);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       touch(cached);
       return cached;
@@ -406,17 +430,17 @@ export function createSearchSession({
     const derived = deriveEntry(term);
     if (derived) {
       touch(derived);
-      termCache.set(term, derived);
+      termCache.set(key, derived);
       enforceBudget(derived);
       return derived;
     }
     const scanEpoch = cacheEpoch;
     const scanned = await adapter.scanTerm(term);
     if (isCancelled()) return null;
-    const entry = { ...normalizeScan(scanned), fetchedAt: now() };
+    const entry = { ...normalizeScan(scanned), term, fetchedAt: now() };
     touch(entry);
     if (scanEpoch === cacheEpoch) {
-      termCache.set(term, entry);
+      termCache.set(key, entry);
       enforceBudget(entry);
     }
     await yieldTurn();
@@ -428,7 +452,8 @@ export function createSearchSession({
     const epoch = cacheEpoch;
     const stemScan = await scanWithCache(stem, isCancelled);
     if (!stemScan || isCancelled()) return null;
-    const cached = termCache.get(word);
+    const wordKey = termKey(word);
+    const cached = termCache.get(wordKey);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       touch(cached);
       return { exact: cached, stem: stemScan };
@@ -437,10 +462,10 @@ export function createSearchSession({
       const exact = await scanWithCache(word, isCancelled);
       return exact ? { exact, stem: stemScan } : null;
     }
-    const exact = { ...filterEntry(stemScan, word), fetchedAt: stemScan.fetchedAt, hasTexts: true };
+    const exact = { ...filterEntry(stemScan, word), term: word, fetchedAt: stemScan.fetchedAt, hasTexts: true };
     touch(exact);
     if (epoch === cacheEpoch) {
-      termCache.set(word, exact);
+      termCache.set(wordKey, exact);
       enforceBudget(exact);
     }
     return { exact, stem: stemScan };

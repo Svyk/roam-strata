@@ -32,6 +32,28 @@ const TAG_TRAILING = ".,;:!?)";
 const PLAIN_WORD = /^[a-z]+$/;
 const VOWELS = "aeiou";
 
+export function makePatternStem(base) {
+  const clean = String(base);
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return Object.freeze({ base: clean, pattern: `${escaped}(?:y|ie)` });
+}
+
+export function isPatternTerm(value) {
+  return Boolean(
+    value
+    && typeof value === "object"
+    && typeof value.pattern === "string"
+    && value.pattern.length > 0
+    && typeof value.base === "string",
+  );
+}
+
+export function termKey(term) {
+  if (isPatternTerm(term)) return `p:${term.pattern.toLowerCase()}`;
+  if (typeof term === "string" && term.length > 0) return `s:${term.toLowerCase()}`;
+  return "";
+}
+
 function collapseDouble(stem) {
   const n = stem.length;
   if (n - 1 >= 4 && stem[n - 1] === stem[n - 2] && !VOWELS.includes(stem[n - 1])) {
@@ -45,7 +67,14 @@ export function stemTerm(word) {
   if (typeof word !== "string" || !PLAIN_WORD.test(word)) return word;
   let stem = word;
   if (word.endsWith("ies")) {
-    if (word.length - 3 >= 5) stem = word.slice(0, -3);
+    const baseLen = word.length - 3;
+    if (baseLen >= 5) {
+      stem = word.slice(0, -3);
+    } else if (baseLen === 4 && !VOWELS.includes(word[3])) {
+      return makePatternStem(word.slice(0, 4));
+    }
+  } else if (word.endsWith("ied") && word.length === 7 && !VOWELS.includes(word[3])) {
+    return makePatternStem(word.slice(0, 4));
   } else if (word.endsWith("ing")) {
     if (word.length - 3 >= 4) stem = collapseDouble(word.slice(0, -3));
   } else if (word.endsWith("ed")) {
@@ -56,6 +85,8 @@ export function stemTerm(word) {
     if (word.length - 1 >= 4) stem = word.slice(0, -1);
   } else if (word.endsWith("ly")) {
     if (word.length - 2 >= 5) stem = word.slice(0, -2);
+  } else if (word.endsWith("y") && word.length >= 5 && !VOWELS.includes(word[word.length - 2])) {
+    return makePatternStem(word.slice(0, -1));
   }
   return STOP_WORDS.has(stem) ? word : stem;
 }

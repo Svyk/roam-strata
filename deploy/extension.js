@@ -1,5 +1,324 @@
 /* Strata v0.3.1 | MIT | generated; edit src/ */
 
+// src/query.js
+var MAX_INCLUDE_TERMS = 8;
+var MAX_EXCLUDE_TERMS = 4;
+var MAX_SCOPES = 4;
+var STOP_WORDS = /* @__PURE__ */ new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "by",
+  "for",
+  "from",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "this",
+  "to",
+  "was",
+  "with"
+]);
+var TAG_TRAILING = ".,;:!?)";
+var PLAIN_WORD = /^[a-z]+$/;
+var VOWELS = "aeiou";
+function makePatternStem(base) {
+  const clean = String(base);
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return Object.freeze({ base: clean, pattern: `${escaped}(?:y|ie)` });
+}
+function isPatternTerm(value) {
+  return Boolean(
+    value && typeof value === "object" && typeof value.pattern === "string" && value.pattern.length > 0 && typeof value.base === "string"
+  );
+}
+function termKey(term) {
+  if (isPatternTerm(term)) return `p:${term.pattern.toLowerCase()}`;
+  if (typeof term === "string" && term.length > 0) return `s:${term.toLowerCase()}`;
+  return "";
+}
+function collapseDouble(stem) {
+  const n = stem.length;
+  if (n - 1 >= 4 && stem[n - 1] === stem[n - 2] && !VOWELS.includes(stem[n - 1])) {
+    return stem.slice(0, -1);
+  }
+  return stem;
+}
+function stemTerm(word) {
+  if (typeof word !== "string" || !PLAIN_WORD.test(word)) return word;
+  let stem = word;
+  if (word.endsWith("ies")) {
+    const baseLen = word.length - 3;
+    if (baseLen >= 5) {
+      stem = word.slice(0, -3);
+    } else if (baseLen === 4 && !VOWELS.includes(word[3])) {
+      return makePatternStem(word.slice(0, 4));
+    }
+  } else if (word.endsWith("ied") && word.length === 7 && !VOWELS.includes(word[3])) {
+    return makePatternStem(word.slice(0, 4));
+  } else if (word.endsWith("ing")) {
+    if (word.length - 3 >= 4) stem = collapseDouble(word.slice(0, -3));
+  } else if (word.endsWith("ed")) {
+    if (word.length - 2 >= 4) stem = collapseDouble(word.slice(0, -2));
+  } else if (/(ch|sh|ss|x|z)es$/.test(word)) {
+    if (word.length - 2 >= 4) stem = word.slice(0, -2);
+  } else if (/[^sui]s$/.test(word)) {
+    if (word.length - 1 >= 4) stem = word.slice(0, -1);
+  } else if (word.endsWith("ly")) {
+    if (word.length - 2 >= 5) stem = word.slice(0, -2);
+  } else if (word.endsWith("y") && word.length >= 5 && !VOWELS.includes(word[word.length - 2])) {
+    return makePatternStem(word.slice(0, -1));
+  }
+  return STOP_WORDS.has(stem) ? word : stem;
+}
+function isSpace(ch) {
+  return /\s/.test(ch);
+}
+function findClosingBrackets(text, open) {
+  let depth = 1;
+  let i = open + 2;
+  while (i < text.length) {
+    if (text.startsWith("[[", i)) {
+      depth += 1;
+      i += 2;
+    } else if (text.startsWith("]]", i)) {
+      depth -= 1;
+      i += 2;
+      if (depth === 0) return i;
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+function readRef(text, at) {
+  const length = text.length;
+  if (text.startsWith("#[[", at)) {
+    const close = findClosingBrackets(text, at + 1);
+    if (close < 0) return null;
+    const title = text.slice(at + 3, close - 2);
+    return title.trim().length === 0 ? null : { title, end: close };
+  }
+  if (text.startsWith("[[", at)) {
+    const close = findClosingBrackets(text, at);
+    if (close < 0) return null;
+    const title = text.slice(at + 2, close - 2);
+    return title.trim().length === 0 ? null : { title, end: close };
+  }
+  if (text[at] === "#" && at + 1 < length && !isSpace(text[at + 1])) {
+    let end = at + 1;
+    while (end < length && !isSpace(text[end])) end += 1;
+    let tagEnd = end;
+    while (tagEnd > at + 1 && TAG_TRAILING.includes(text[tagEnd - 1])) tagEnd -= 1;
+    const title = text.slice(at + 1, tagEnd);
+    return title.length === 0 ? null : { title, end };
+  }
+  return null;
+}
+function tokenize(text) {
+  const tokens = [];
+  const length = text.length;
+  let i = 0;
+  while (i < length) {
+    while (i < length && isSpace(text[i])) i += 1;
+    if (i >= length) break;
+    const start = i;
+    let excluded = false;
+    if (text[i] === "-" && i + 1 < length && !isSpace(text[i + 1])) {
+      excluded = true;
+      i += 1;
+    }
+    const isScope = !excluded && text.slice(i, i + 3).toLowerCase() === "in:";
+    const refAt = isScope ? i + 3 : i;
+    const ref = readRef(text, refAt);
+    if (ref) {
+      tokens.push({
+        kind: isScope ? "scope" : "ref",
+        title: ref.title,
+        term: ref.title.toLowerCase(),
+        raw: text.slice(start, ref.end),
+        excluded,
+        quoted: false,
+        start,
+        end: ref.end
+      });
+      i = ref.end;
+      continue;
+    }
+    let quoted = false;
+    let raw = "";
+    if (text[i] === '"') {
+      quoted = true;
+      i += 1;
+      const phraseStart = i;
+      while (i < length && text[i] !== '"') i += 1;
+      raw = text.slice(phraseStart, i);
+      if (i < length && text[i] === '"') i += 1;
+    } else {
+      const wordStart = i;
+      while (i < length && !isSpace(text[i])) i += 1;
+      raw = text.slice(wordStart, i);
+    }
+    if (raw.trim().length === 0) continue;
+    tokens.push({
+      kind: "word",
+      term: raw.toLowerCase(),
+      raw: text.slice(start, i),
+      excluded,
+      quoted,
+      start,
+      end: i
+    });
+  }
+  return tokens;
+}
+function dedupeWords(tokens) {
+  const map = /* @__PURE__ */ new Map();
+  for (const token of tokens) {
+    const existing = map.get(token.term);
+    if (existing) {
+      if (token.quoted) existing.quoted = true;
+    } else {
+      map.set(token.term, { term: token.term, quoted: token.quoted, start: token.start, raw: token.raw });
+    }
+  }
+  return [...map.values()];
+}
+function dedupeRefs(tokens) {
+  const map = /* @__PURE__ */ new Map();
+  for (const token of tokens) {
+    if (!map.has(token.term)) {
+      map.set(token.term, { title: token.title, term: token.term, start: token.start, raw: token.raw });
+    }
+  }
+  return [...map.values()];
+}
+function emptyQuery() {
+  return {
+    include: [],
+    exclude: [],
+    refInclude: [],
+    refExclude: [],
+    scopes: [],
+    stems: [],
+    terms: [],
+    spans: [],
+    ignored: []
+  };
+}
+function parseQuery(text) {
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return emptyQuery();
+  }
+  const tokens = tokenize(text);
+  const rawInclude = dedupeWords(tokens.filter((t) => t.kind === "word" && !t.excluded));
+  const rawExclude = dedupeWords(tokens.filter((t) => t.kind === "word" && t.excluded));
+  const rawRefInclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && !t.excluded));
+  const rawRefExclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && t.excluded));
+  const rawScopes = dedupeRefs(tokens.filter((t) => t.kind === "scope"));
+  const ignored = [];
+  const ignoredSet = /* @__PURE__ */ new Set();
+  const addIgnored = (label) => {
+    if (!ignoredSet.has(label)) {
+      ignoredSet.add(label);
+      ignored.push(label);
+    }
+  };
+  const sizedInclude = [];
+  for (const item of rawInclude) {
+    if (!item.quoted && item.term.length < 2) {
+      addIgnored(item.term);
+    } else {
+      sizedInclude.push(item);
+    }
+  }
+  const hasNonStopInclude = rawRefInclude.length > 0 || sizedInclude.some(
+    (item) => item.quoted || !STOP_WORDS.has(item.term)
+  );
+  const filteredInclude = [];
+  for (const item of sizedInclude) {
+    if (hasNonStopInclude && !item.quoted && STOP_WORDS.has(item.term)) {
+      addIgnored(item.term);
+    } else {
+      filteredInclude.push({ kind: "word", ...item });
+    }
+  }
+  const combinedInclude = [
+    ...filteredInclude,
+    ...rawRefInclude.map((item) => ({ kind: "ref", ...item }))
+  ].sort((a, b) => a.start - b.start);
+  const keptInclude = combinedInclude.slice(0, MAX_INCLUDE_TERMS);
+  for (const extra of combinedInclude.slice(MAX_INCLUDE_TERMS)) {
+    addIgnored(extra.kind === "word" ? extra.term : extra.raw);
+  }
+  const filteredExclude = [];
+  for (const item of rawExclude) {
+    if (!item.quoted && (item.term.length < 2 || STOP_WORDS.has(item.term))) {
+      addIgnored(`-${item.term}`);
+    } else {
+      filteredExclude.push({ kind: "word", ...item });
+    }
+  }
+  const combinedExclude = [
+    ...filteredExclude,
+    ...rawRefExclude.map((item) => ({ kind: "ref", ...item }))
+  ].sort((a, b) => a.start - b.start);
+  const keptExclude = combinedExclude.slice(0, MAX_EXCLUDE_TERMS);
+  for (const extra of combinedExclude.slice(MAX_EXCLUDE_TERMS)) {
+    addIgnored(extra.kind === "word" ? `-${extra.term}` : extra.raw);
+  }
+  const keptScopes = rawScopes.slice(0, MAX_SCOPES);
+  for (const extra of rawScopes.slice(MAX_SCOPES)) {
+    addIgnored(extra.raw);
+  }
+  const terms = keptInclude.map((item) => item.kind === "word" ? item.quoted ? { kind: "word", term: item.term, quoted: true } : { kind: "word", term: item.term, quoted: false, stem: stemTerm(item.term) } : { kind: "ref", term: item.title, title: item.title, raw: item.raw });
+  const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
+  const kept = /* @__PURE__ */ new Map();
+  keptInclude.forEach((item, index) => {
+    kept.set(keyOf(item.kind, false, item.kind === "word" ? item.term : item.title.toLowerCase()), index);
+  });
+  for (const item of keptExclude) {
+    kept.set(keyOf(item.kind, true, item.kind === "word" ? item.term : item.title.toLowerCase()), -1);
+  }
+  for (const item of keptScopes) {
+    kept.set(keyOf("scope", false, item.title.toLowerCase()), -1);
+  }
+  const spans = tokens.map((token) => {
+    const key = keyOf(token.kind, token.excluded, token.term);
+    const index = kept.get(key);
+    return {
+      start: token.start,
+      end: token.end,
+      kind: token.kind,
+      excluded: token.excluded,
+      quoted: token.quoted,
+      term: token.kind === "word" ? token.term : token.title,
+      index: index === void 0 ? -1 : index,
+      ignored: index === void 0
+    };
+  });
+  return {
+    include: keptInclude.filter((item) => item.kind === "word").map((item) => item.term),
+    stems: terms.filter((item) => item.kind === "word").map((item) => item.stem ?? item.term),
+    exclude: keptExclude.filter((item) => item.kind === "word").map((item) => item.term),
+    refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
+    refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
+    scopes: keptScopes.map((item) => item.title),
+    terms,
+    spans,
+    ignored
+  };
+}
+
 // src/settings.js
 var SETTING_IDS = Object.freeze({
   levels: "levels",
@@ -241,7 +560,7 @@ function formatResult(item) {
       uid: ev.uid,
       text: clipText(ev.text),
       levels_down: ev.mark,
-      terms: [...ev.terms],
+      terms: (ev.terms || []).map((t) => isPatternTerm(t) ? t.pattern : t),
       via_reference: Boolean(ev.viaRef),
       quality: ev.quality ?? null
     }))
@@ -424,7 +743,7 @@ function cleanDisplayText(text) {
 }
 function findAllMatchRanges(source, needle) {
   const ranges = [];
-  const re = new RegExp(escapeRegExp(needle), "gi");
+  const re = isPatternTerm(needle) ? new RegExp(needle.pattern, "gi") : new RegExp(escapeRegExp(needle), "gi");
   let match;
   while ((match = re.exec(source)) !== null) {
     if (match[0].length === 0) {
@@ -444,17 +763,18 @@ function highlightSegments(text, terms) {
   const rawTerms = terms || [];
   for (let i = 0; i < rawTerms.length; i += 1) {
     const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
-    needles.push({ raw, term: i });
+    needles.push({ raw, term: i, isPattern });
   }
   if (needles.length === 0) return [{ text: source, match: false }];
   const ranges = [];
-  for (const { raw, term } of needles) {
+  for (const { raw, term, isPattern } of needles) {
     let termRanges = findAllMatchRanges(source, raw);
-    if (termRanges.length === 0) {
+    if (termRanges.length === 0 && !isPattern) {
       const cleaned = cleanDisplayText(raw);
       if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
         termRanges = findAllMatchRanges(source, cleaned);
@@ -496,12 +816,16 @@ function findTextMatches(texts, terms, maxPerTerm = MAX_PREVIEW_RANGES_PER_TERM)
   const seen = /* @__PURE__ */ new Set();
   for (let i = 0; i < rawTerms.length; i += 1) {
     const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
-    const cleaned = cleanDisplayText(raw);
-    const fallback = cleaned.length > 0 && cleaned.toLowerCase() !== key ? cleaned : null;
+    let fallback = null;
+    if (!isPattern) {
+      const cleaned = cleanDisplayText(raw);
+      fallback = cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase() ? cleaned : null;
+    }
     needles.push({ raw, fallback, term: i });
   }
   if (needles.length === 0) return [];
@@ -546,7 +870,7 @@ function normalizeLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
 function findFirstMatch(text, needle) {
-  const re = new RegExp(escapeRegExp(needle), "i");
+  const re = isPatternTerm(needle) ? new RegExp(needle.pattern, "i") : new RegExp(escapeRegExp(needle), "i");
   const match = re.exec(text);
   if (match && match[0].length > 0) {
     return { start: match.index, end: match.index + match[0].length };
@@ -557,14 +881,15 @@ function findFirstMatchRanges(text, terms) {
   const seen = /* @__PURE__ */ new Set();
   const matches = [];
   for (const raw of terms || []) {
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
     let found = findFirstMatch(text, raw);
-    if (!found) {
+    if (!found && !isPattern) {
       const cleaned = cleanDisplayText(raw);
-      if (cleaned.length > 0 && cleaned.toLowerCase() !== key) {
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
         found = findFirstMatch(text, cleaned);
       }
     }
@@ -1017,7 +1342,7 @@ function createRevealController({
     const highlights = registry();
     if (!ownerDoc || !highlights || !highlightCtor()) return;
     const uids = (plan?.evidenceUids || []).filter((uid) => typeof uid === "string" && uid.length > 0);
-    const terms = (plan?.terms || []).filter((term) => typeof term === "string");
+    const terms = (plan?.terms || []).filter((term) => typeof term === "string" || isPatternTerm(term));
     if (uids.length === 0 || terms.length === 0) return;
     const normalized = { resultUid: plan.resultUid, evidenceUids: uids, terms };
     const myGen = generation;
@@ -1077,6 +1402,9 @@ var OPEN_STATE_PATTERN = "[:db/id :block/uid :block/open :node/title]";
 var CODE_BLOCKS_PATTERN = "^\\s*```";
 var PULL_PATTERN = "[:db/id :block/uid :block/string :node/title {:block/page [:node/title :block/uid]}]";
 function escapeTermPattern(term) {
+  if (isPatternTerm(term)) {
+    return `(?i)${term.pattern}`;
+  }
   return `(?i)${String(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
 }
 function resolveQueryFn(roamApi) {
@@ -1596,301 +1924,6 @@ function rank({
   return { results, total: results.length, missing: [] };
 }
 
-// src/query.js
-var MAX_INCLUDE_TERMS = 8;
-var MAX_EXCLUDE_TERMS = 4;
-var MAX_SCOPES = 4;
-var STOP_WORDS = /* @__PURE__ */ new Set([
-  "a",
-  "an",
-  "and",
-  "are",
-  "as",
-  "at",
-  "be",
-  "by",
-  "for",
-  "from",
-  "in",
-  "is",
-  "it",
-  "of",
-  "on",
-  "or",
-  "that",
-  "the",
-  "this",
-  "to",
-  "was",
-  "with"
-]);
-var TAG_TRAILING = ".,;:!?)";
-var PLAIN_WORD = /^[a-z]+$/;
-var VOWELS = "aeiou";
-function collapseDouble(stem) {
-  const n = stem.length;
-  if (n - 1 >= 4 && stem[n - 1] === stem[n - 2] && !VOWELS.includes(stem[n - 1])) {
-    return stem.slice(0, -1);
-  }
-  return stem;
-}
-function stemTerm(word) {
-  if (typeof word !== "string" || !PLAIN_WORD.test(word)) return word;
-  let stem = word;
-  if (word.endsWith("ies")) {
-    if (word.length - 3 >= 5) stem = word.slice(0, -3);
-  } else if (word.endsWith("ing")) {
-    if (word.length - 3 >= 4) stem = collapseDouble(word.slice(0, -3));
-  } else if (word.endsWith("ed")) {
-    if (word.length - 2 >= 4) stem = collapseDouble(word.slice(0, -2));
-  } else if (/(ch|sh|ss|x|z)es$/.test(word)) {
-    if (word.length - 2 >= 4) stem = word.slice(0, -2);
-  } else if (/[^sui]s$/.test(word)) {
-    if (word.length - 1 >= 4) stem = word.slice(0, -1);
-  } else if (word.endsWith("ly")) {
-    if (word.length - 2 >= 5) stem = word.slice(0, -2);
-  }
-  return STOP_WORDS.has(stem) ? word : stem;
-}
-function isSpace(ch) {
-  return /\s/.test(ch);
-}
-function findClosingBrackets(text, open) {
-  let depth = 1;
-  let i = open + 2;
-  while (i < text.length) {
-    if (text.startsWith("[[", i)) {
-      depth += 1;
-      i += 2;
-    } else if (text.startsWith("]]", i)) {
-      depth -= 1;
-      i += 2;
-      if (depth === 0) return i;
-    } else {
-      i += 1;
-    }
-  }
-  return -1;
-}
-function readRef(text, at) {
-  const length = text.length;
-  if (text.startsWith("#[[", at)) {
-    const close = findClosingBrackets(text, at + 1);
-    if (close < 0) return null;
-    const title = text.slice(at + 3, close - 2);
-    return title.trim().length === 0 ? null : { title, end: close };
-  }
-  if (text.startsWith("[[", at)) {
-    const close = findClosingBrackets(text, at);
-    if (close < 0) return null;
-    const title = text.slice(at + 2, close - 2);
-    return title.trim().length === 0 ? null : { title, end: close };
-  }
-  if (text[at] === "#" && at + 1 < length && !isSpace(text[at + 1])) {
-    let end = at + 1;
-    while (end < length && !isSpace(text[end])) end += 1;
-    let tagEnd = end;
-    while (tagEnd > at + 1 && TAG_TRAILING.includes(text[tagEnd - 1])) tagEnd -= 1;
-    const title = text.slice(at + 1, tagEnd);
-    return title.length === 0 ? null : { title, end };
-  }
-  return null;
-}
-function tokenize(text) {
-  const tokens = [];
-  const length = text.length;
-  let i = 0;
-  while (i < length) {
-    while (i < length && isSpace(text[i])) i += 1;
-    if (i >= length) break;
-    const start = i;
-    let excluded = false;
-    if (text[i] === "-" && i + 1 < length && !isSpace(text[i + 1])) {
-      excluded = true;
-      i += 1;
-    }
-    const isScope = !excluded && text.slice(i, i + 3).toLowerCase() === "in:";
-    const refAt = isScope ? i + 3 : i;
-    const ref = readRef(text, refAt);
-    if (ref) {
-      tokens.push({
-        kind: isScope ? "scope" : "ref",
-        title: ref.title,
-        term: ref.title.toLowerCase(),
-        raw: text.slice(start, ref.end),
-        excluded,
-        quoted: false,
-        start,
-        end: ref.end
-      });
-      i = ref.end;
-      continue;
-    }
-    let quoted = false;
-    let raw = "";
-    if (text[i] === '"') {
-      quoted = true;
-      i += 1;
-      const phraseStart = i;
-      while (i < length && text[i] !== '"') i += 1;
-      raw = text.slice(phraseStart, i);
-      if (i < length && text[i] === '"') i += 1;
-    } else {
-      const wordStart = i;
-      while (i < length && !isSpace(text[i])) i += 1;
-      raw = text.slice(wordStart, i);
-    }
-    if (raw.trim().length === 0) continue;
-    tokens.push({
-      kind: "word",
-      term: raw.toLowerCase(),
-      raw: text.slice(start, i),
-      excluded,
-      quoted,
-      start,
-      end: i
-    });
-  }
-  return tokens;
-}
-function dedupeWords(tokens) {
-  const map = /* @__PURE__ */ new Map();
-  for (const token of tokens) {
-    const existing = map.get(token.term);
-    if (existing) {
-      if (token.quoted) existing.quoted = true;
-    } else {
-      map.set(token.term, { term: token.term, quoted: token.quoted, start: token.start, raw: token.raw });
-    }
-  }
-  return [...map.values()];
-}
-function dedupeRefs(tokens) {
-  const map = /* @__PURE__ */ new Map();
-  for (const token of tokens) {
-    if (!map.has(token.term)) {
-      map.set(token.term, { title: token.title, term: token.term, start: token.start, raw: token.raw });
-    }
-  }
-  return [...map.values()];
-}
-function emptyQuery() {
-  return {
-    include: [],
-    exclude: [],
-    refInclude: [],
-    refExclude: [],
-    scopes: [],
-    stems: [],
-    terms: [],
-    spans: [],
-    ignored: []
-  };
-}
-function parseQuery(text) {
-  if (typeof text !== "string" || text.trim().length === 0) {
-    return emptyQuery();
-  }
-  const tokens = tokenize(text);
-  const rawInclude = dedupeWords(tokens.filter((t) => t.kind === "word" && !t.excluded));
-  const rawExclude = dedupeWords(tokens.filter((t) => t.kind === "word" && t.excluded));
-  const rawRefInclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && !t.excluded));
-  const rawRefExclude = dedupeRefs(tokens.filter((t) => t.kind === "ref" && t.excluded));
-  const rawScopes = dedupeRefs(tokens.filter((t) => t.kind === "scope"));
-  const ignored = [];
-  const ignoredSet = /* @__PURE__ */ new Set();
-  const addIgnored = (label) => {
-    if (!ignoredSet.has(label)) {
-      ignoredSet.add(label);
-      ignored.push(label);
-    }
-  };
-  const sizedInclude = [];
-  for (const item of rawInclude) {
-    if (!item.quoted && item.term.length < 2) {
-      addIgnored(item.term);
-    } else {
-      sizedInclude.push(item);
-    }
-  }
-  const hasNonStopInclude = rawRefInclude.length > 0 || sizedInclude.some(
-    (item) => item.quoted || !STOP_WORDS.has(item.term)
-  );
-  const filteredInclude = [];
-  for (const item of sizedInclude) {
-    if (hasNonStopInclude && !item.quoted && STOP_WORDS.has(item.term)) {
-      addIgnored(item.term);
-    } else {
-      filteredInclude.push({ kind: "word", ...item });
-    }
-  }
-  const combinedInclude = [
-    ...filteredInclude,
-    ...rawRefInclude.map((item) => ({ kind: "ref", ...item }))
-  ].sort((a, b) => a.start - b.start);
-  const keptInclude = combinedInclude.slice(0, MAX_INCLUDE_TERMS);
-  for (const extra of combinedInclude.slice(MAX_INCLUDE_TERMS)) {
-    addIgnored(extra.kind === "word" ? extra.term : extra.raw);
-  }
-  const filteredExclude = [];
-  for (const item of rawExclude) {
-    if (!item.quoted && (item.term.length < 2 || STOP_WORDS.has(item.term))) {
-      addIgnored(`-${item.term}`);
-    } else {
-      filteredExclude.push({ kind: "word", ...item });
-    }
-  }
-  const combinedExclude = [
-    ...filteredExclude,
-    ...rawRefExclude.map((item) => ({ kind: "ref", ...item }))
-  ].sort((a, b) => a.start - b.start);
-  const keptExclude = combinedExclude.slice(0, MAX_EXCLUDE_TERMS);
-  for (const extra of combinedExclude.slice(MAX_EXCLUDE_TERMS)) {
-    addIgnored(extra.kind === "word" ? `-${extra.term}` : extra.raw);
-  }
-  const keptScopes = rawScopes.slice(0, MAX_SCOPES);
-  for (const extra of rawScopes.slice(MAX_SCOPES)) {
-    addIgnored(extra.raw);
-  }
-  const terms = keptInclude.map((item) => item.kind === "word" ? item.quoted ? { kind: "word", term: item.term, quoted: true } : { kind: "word", term: item.term, quoted: false, stem: stemTerm(item.term) } : { kind: "ref", term: item.title, title: item.title, raw: item.raw });
-  const keyOf = (kind, excluded, term) => `${kind}|${excluded ? "-" : "+"}|${term}`;
-  const kept = /* @__PURE__ */ new Map();
-  keptInclude.forEach((item, index) => {
-    kept.set(keyOf(item.kind, false, item.kind === "word" ? item.term : item.title.toLowerCase()), index);
-  });
-  for (const item of keptExclude) {
-    kept.set(keyOf(item.kind, true, item.kind === "word" ? item.term : item.title.toLowerCase()), -1);
-  }
-  for (const item of keptScopes) {
-    kept.set(keyOf("scope", false, item.title.toLowerCase()), -1);
-  }
-  const spans = tokens.map((token) => {
-    const key = keyOf(token.kind, token.excluded, token.term);
-    const index = kept.get(key);
-    return {
-      start: token.start,
-      end: token.end,
-      kind: token.kind,
-      excluded: token.excluded,
-      quoted: token.quoted,
-      term: token.kind === "word" ? token.term : token.title,
-      index: index === void 0 ? -1 : index,
-      ignored: index === void 0
-    };
-  });
-  return {
-    include: keptInclude.filter((item) => item.kind === "word").map((item) => item.term),
-    stems: terms.filter((item) => item.kind === "word").map((item) => item.stem ?? item.term),
-    exclude: keptExclude.filter((item) => item.kind === "word").map((item) => item.term),
-    refInclude: keptInclude.filter((item) => item.kind === "ref").map((item) => item.title),
-    refExclude: keptExclude.filter((item) => item.kind === "ref").map((item) => item.title),
-    scopes: keptScopes.map((item) => item.title),
-    terms,
-    spans,
-    ignored
-  };
-}
-
 // src/suggest.js
 var SUGGEST_CHUNK_SIZE = 5e3;
 var URL_PATTERN = /(?:https?:\/\/|www\.)\S+/giu;
@@ -2015,11 +2048,12 @@ function escapeRegExp2(str) {
 }
 function matchQuality(text, term) {
   const source = String(text ?? "");
-  const needle = String(term ?? "");
+  const isPattern = isPatternTerm(term);
+  const needle = isPattern ? term.pattern : String(term ?? "");
   if (needle.length === 0 || source.length === 0) return 1;
-  const startsWithWord = WORD_START.test(needle);
-  const endsWithWord = WORD_END.test(needle);
-  const re = new RegExp(escapeRegExp2(needle), "giu");
+  const startsWithWord = isPattern ? true : WORD_START.test(needle);
+  const endsWithWord = isPattern ? true : WORD_END.test(needle);
+  const re = new RegExp(isPattern ? needle : escapeRegExp2(needle), "giu");
   let best = 1;
   let match;
   while ((match = re.exec(source)) !== null) {
@@ -2116,11 +2150,16 @@ function emptyEntry() {
 function entryRows(entry) {
   return entry.blocks.length + entry.pages.length;
 }
-function lowerCaseIncludes(term) {
-  return (text) => String(text ?? "").toLowerCase().includes(term);
+function matcherFor(term) {
+  if (isPatternTerm(term)) {
+    const re = new RegExp(term.pattern, "i");
+    return (text) => re.test(String(text ?? ""));
+  }
+  const lower = String(term).toLowerCase();
+  return (text) => String(text ?? "").toLowerCase().includes(lower);
 }
 function filterEntry(source, term) {
-  const test = lowerCaseIncludes(term);
+  const test = matcherFor(term);
   const out = emptyEntry();
   for (let i = 0; i < source.blocks.length; i += 1) {
     if (!test(source.blockTexts[i])) continue;
@@ -2153,7 +2192,8 @@ function normalizeScan(scanned) {
 }
 function qualityMapFor(entry, term) {
   if (!entry.hasTexts) return null;
-  if (entry.quality && entry.qualityTerm === term) return entry.quality;
+  const key = termKey(term);
+  if (entry.quality && entry.qualityKey === key) return entry.quality;
   const map = /* @__PURE__ */ new Map();
   for (let i = 0; i < entry.blocks.length; i += 1) {
     map.set(entry.blocks[i], matchQuality(entry.blockTexts[i], term));
@@ -2162,7 +2202,7 @@ function qualityMapFor(entry, term) {
     map.set(entry.pages[i], matchQuality(entry.pageTexts[i], term));
   }
   entry.quality = map;
-  entry.qualityTerm = term;
+  entry.qualityKey = key;
   return map;
 }
 function timeMapFor(entry) {
@@ -2341,19 +2381,35 @@ function createSearchSession({
     index.pageCount = count;
     return count;
   }
+  function canDeriveFrom(cachedTerm, targetTerm) {
+    const cachedIsPat = isPatternTerm(cachedTerm);
+    const targetIsPat = isPatternTerm(targetTerm);
+    if (!cachedIsPat && !targetIsPat) {
+      return String(targetTerm).includes(String(cachedTerm));
+    }
+    if (!cachedIsPat && targetIsPat) {
+      return targetTerm.base.includes(String(cachedTerm));
+    }
+    if (cachedIsPat && !targetIsPat) {
+      return new RegExp(cachedTerm.pattern, "i").test(String(targetTerm));
+    }
+    return targetTerm.base.endsWith(cachedTerm.base);
+  }
   function deriveEntry(term) {
+    const key = termKey(term);
     let source = null;
-    for (const [cachedTerm, entry] of termCache) {
-      if (cachedTerm === term || !term.includes(cachedTerm)) continue;
+    for (const [cachedKey, entry] of termCache) {
+      if (cachedKey === key || !canDeriveFrom(entry.term, term)) continue;
       if (!entry.hasTexts || now() - entry.fetchedAt >= termTtlMs) continue;
       if (!source || entryRows(entry) < entryRows(source)) source = entry;
     }
     if (!source) return null;
-    const derived = { ...filterEntry(source, term), fetchedAt: source.fetchedAt, hasTexts: true };
+    const derived = { ...filterEntry(source, term), term, fetchedAt: source.fetchedAt, hasTexts: true };
     return derived;
   }
   async function scanWithCache(term, isCancelled) {
-    const cached = termCache.get(term);
+    const key = termKey(term);
+    const cached = termCache.get(key);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       touch(cached);
       return cached;
@@ -2361,17 +2417,17 @@ function createSearchSession({
     const derived = deriveEntry(term);
     if (derived) {
       touch(derived);
-      termCache.set(term, derived);
+      termCache.set(key, derived);
       enforceBudget(derived);
       return derived;
     }
     const scanEpoch = cacheEpoch;
     const scanned = await adapter.scanTerm(term);
     if (isCancelled()) return null;
-    const entry = { ...normalizeScan(scanned), fetchedAt: now() };
+    const entry = { ...normalizeScan(scanned), term, fetchedAt: now() };
     touch(entry);
     if (scanEpoch === cacheEpoch) {
-      termCache.set(term, entry);
+      termCache.set(key, entry);
       enforceBudget(entry);
     }
     await yieldTurn();
@@ -2381,7 +2437,8 @@ function createSearchSession({
     const epoch = cacheEpoch;
     const stemScan = await scanWithCache(stem, isCancelled);
     if (!stemScan || isCancelled()) return null;
-    const cached = termCache.get(word);
+    const wordKey = termKey(word);
+    const cached = termCache.get(wordKey);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       touch(cached);
       return { exact: cached, stem: stemScan };
@@ -2390,10 +2447,10 @@ function createSearchSession({
       const exact2 = await scanWithCache(word, isCancelled);
       return exact2 ? { exact: exact2, stem: stemScan } : null;
     }
-    const exact = { ...filterEntry(stemScan, word), fetchedAt: stemScan.fetchedAt, hasTexts: true };
+    const exact = { ...filterEntry(stemScan, word), term: word, fetchedAt: stemScan.fetchedAt, hasTexts: true };
     touch(exact);
     if (epoch === cacheEpoch) {
-      termCache.set(word, exact);
+      termCache.set(wordKey, exact);
       enforceBudget(exact);
     }
     return { exact, stem: stemScan };
@@ -3074,14 +3131,15 @@ function getNodeText(node) {
 function buildMatchedTermKeys(matches, terms) {
   const keys = /* @__PURE__ */ new Set();
   for (let i = 0; i < matches.length; i += 1) {
-    const raw = terms[matches[i].term];
-    if (typeof raw === "string" && raw.length > 0) keys.add(raw.toLowerCase());
+    const key = termKey(terms[matches[i].term]);
+    if (key) keys.add(key);
   }
   return keys;
 }
 function isTermPresentIn(term, texts, matchedKeys) {
-  if (typeof term !== "string" || term.length === 0) return true;
-  if (matchedKeys.has(term.toLowerCase())) return true;
+  const key = termKey(term);
+  if (!key) return true;
+  if (matchedKeys.has(key)) return true;
   return findTextMatches(texts, [term], 1).length > 0;
 }
 function scrollRangeIntoView(scrollEl, range) {
@@ -3349,10 +3407,11 @@ function createPreviewController({
       if (extraHosts.length >= MAX_EXTRA_MOUNTS) break;
       if (matchedTermIndices.has(i)) continue;
       const term = mountedTerms[i];
-      if (!term) continue;
+      const key = termKey(term);
+      if (!key) continue;
       if (findTextMatches(texts, [term], 1).length > 0) continue;
       const ev = evidenceList.find(
-        (item) => item?.uid && item.uid !== mountedResult.uid && !mountedExtraUids.has(item.uid) && Array.isArray(item.terms) && item.terms.includes(term)
+        (item) => item?.uid && item.uid !== mountedResult.uid && !mountedExtraUids.has(item.uid) && Array.isArray(item.terms) && item.terms.some((t) => termKey(t) === key)
       );
       if (!ev) continue;
       if (mountExtraEvidence(ev, myGen)) {
@@ -3481,7 +3540,7 @@ function createPreviewController({
       return;
     }
     const nextTerms = Array.isArray(terms) ? [...terms] : [];
-    const nextTermsKey = nextTerms.join("\0");
+    const nextTermsKey = nextTerms.map(termKey).join("\0");
     if (result.uid === mountedUid && nextTermsKey === mountedTermsKey && timerId === null) return;
     if (result.uid === pendingUid && nextTermsKey === pendingTermsKey) return;
     cancelTimer();

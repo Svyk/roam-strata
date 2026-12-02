@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { isPatternTerm, makePatternStem } from "../src/query.js";
 import { createRoamDataAdapter, escapeTermPattern } from "../src/roam-data.js";
 import { createSearchSession, matchQuality, mergeNearMissRuns } from "../src/search.js";
 
@@ -59,10 +60,12 @@ function createFakeOutline(initialNodes, initialRefs = []) {
     async scanTerm(term) {
       stats.scanCalls.push(term);
       if (scanHook) await scanHook(term);
-      const needle = term.toLowerCase();
+      const isPattern = isPatternTerm(term);
+      const re = isPattern ? new RegExp(term.pattern, "i") : null;
+      const needle = isPattern ? "" : term.toLowerCase();
       const out = { blocks: [], blockTexts: [], blockTimes: [], pages: [], pageTexts: [], pageTimes: [] };
       for (const node of nodes.values()) {
-        if (node.text.toLowerCase().includes(needle)) {
+        if (isPattern ? re.test(node.text) : node.text.toLowerCase().includes(needle)) {
           const side = node.isPage ? "page" : "block";
           out[`${side}s`].push(node.id);
           out[`${side}Texts`].push(node.text);
@@ -2018,4 +2021,58 @@ test("v0.3.1 word forms: uidsOnly lists the exact uids first, then the forms-onl
   assert.deepEqual(lean.topUids, ["b2", "b3", "b4"]);
   assert.equal(lean.total, 3);
   assert.equal(lean.formTotal, 2);
+});
+
+test("v0.4 pattern stems: escapeTermPattern, matchQuality, single scan, narrowing and literal safety", async () => {
+  const stud = makePatternStem("stud");
+  assert.equal(escapeTermPattern(stud), "(?i)stud(?:y|ie)");
+  assert.equal(escapeTermPattern("stud(?:y|ie)"), "(?i)stud\\(\\?:y\\|ie\\)");
+
+  assert.equal(matchQuality("a study of sleep", stud), 3);
+  assert.equal(matchQuality("studies of sleep", stud), 2);
+  assert.equal(matchQuality("restudy later", stud), 1);
+
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "clinical studies review", parentId: 1, time: 10 },
+    { id: 3, uid: "b3", text: "sleep study protocol", parentId: 1, time: 20 },
+    { id: 4, uid: "b4", text: "studied yesterday", parentId: 1, time: 15 },
+    { id: 5, uid: "b5", text: "student in a studio", parentId: 1, time: 30 },
+  ]);
+  const session = newSession(outline);
+
+  const res = await session.search("studies");
+  assert.deepEqual(uids(res), ["b2", "b3", "b4"], "exact first, then study/studied; student/studio excluded");
+  assert.equal(res.exactTotal, 1);
+  assert.equal(res.formTotal, 2);
+  assert.equal(outline.stats.scanCalls.length, 1, "one scanTerm call for pattern stem");
+  assert.equal(isPatternTerm(outline.stats.scanCalls[0]), true);
+  assert.equal(res.results[1].wordForm, true);
+  assert.equal(isPatternTerm(res.results[1].terms[0]), true);
+  assert.equal(res.results[1].terms[0].pattern, "stud(?:y|ie)");
+
+  // Searching 'study' reuses the cached pattern stem entry with zero extra scans
+  const res2 = await session.search("study");
+  assert.deepEqual(uids(res2), ["b3", "b4", "b2"]);
+  assert.equal(res2.exactTotal, 1);
+  assert.equal(res2.formTotal, 2);
+  assert.equal(outline.stats.scanCalls.length, 1, "reuses cached pattern stem scan");
+
+  // Narrowing: scanning 'stud' first then 'study' derives the pattern stem without a second scan
+  const outline2 = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "sleep study protocol", parentId: 1 },
+    { id: 3, uid: "b3", text: "clinical studies review", parentId: 1 },
+    { id: 4, uid: "b4", text: "student notes", parentId: 1 },
+  ]);
+  const session2 = newSession(outline2);
+  await session2.search("stud");
+  assert.deepEqual(outline2.stats.scanCalls, ["stud"]);
+  const narrowed = await session2.search("study");
+  assert.deepEqual(outline2.stats.scanCalls, ["stud"], "pattern stem derived from cached 'stud'");
+  assert.deepEqual(uids(narrowed), ["b2", "b3"]);
+
+  // Literal regex input is never treated as a pattern stem
+  const literal = await session2.search("stud(?:y|ie)");
+  assert.equal(literal.total, 0);
 });

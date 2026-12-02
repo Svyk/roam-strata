@@ -1,3 +1,5 @@
+import { isPatternTerm, termKey } from "./query.js";
+
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -8,7 +10,9 @@ function cleanDisplayText(text) {
 
 function findAllMatchRanges(source, needle) {
   const ranges = [];
-  const re = new RegExp(escapeRegExp(needle), "gi");
+  const re = isPatternTerm(needle)
+    ? new RegExp(needle.pattern, "gi")
+    : new RegExp(escapeRegExp(needle), "gi");
   let match;
   while ((match = re.exec(source)) !== null) {
     if (match[0].length === 0) {
@@ -30,19 +34,20 @@ export function highlightSegments(text, terms) {
   const rawTerms = terms || [];
   for (let i = 0; i < rawTerms.length; i += 1) {
     const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
-    needles.push({ raw, term: i });
+    needles.push({ raw, term: i, isPattern });
   }
 
   if (needles.length === 0) return [{ text: source, match: false }];
 
   const ranges = [];
-  for (const { raw, term } of needles) {
+  for (const { raw, term, isPattern } of needles) {
     let termRanges = findAllMatchRanges(source, raw);
-    if (termRanges.length === 0) {
+    if (termRanges.length === 0 && !isPattern) {
       const cleaned = cleanDisplayText(raw);
       if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
         termRanges = findAllMatchRanges(source, cleaned);
@@ -91,12 +96,16 @@ export function findTextMatches(texts, terms, maxPerTerm = MAX_PREVIEW_RANGES_PE
   const seen = new Set();
   for (let i = 0; i < rawTerms.length; i += 1) {
     const raw = rawTerms[i];
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
-    const cleaned = cleanDisplayText(raw);
-    const fallback = cleaned.length > 0 && cleaned.toLowerCase() !== key ? cleaned : null;
+    let fallback = null;
+    if (!isPattern) {
+      const cleaned = cleanDisplayText(raw);
+      fallback = cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase() ? cleaned : null;
+    }
     needles.push({ raw, fallback, term: i });
   }
   if (needles.length === 0) return [];
@@ -152,7 +161,9 @@ export function normalizeLine(text) {
 }
 
 function findFirstMatch(text, needle) {
-  const re = new RegExp(escapeRegExp(needle), "i");
+  const re = isPatternTerm(needle)
+    ? new RegExp(needle.pattern, "i")
+    : new RegExp(escapeRegExp(needle), "i");
   const match = re.exec(text);
   if (match && match[0].length > 0) {
     return { start: match.index, end: match.index + match[0].length };
@@ -164,14 +175,15 @@ function findFirstMatchRanges(text, terms) {
   const seen = new Set();
   const matches = [];
   for (const raw of terms || []) {
-    if (typeof raw !== "string" || raw.length === 0) continue;
-    const key = raw.toLowerCase();
+    const isPattern = isPatternTerm(raw);
+    if (!isPattern && (typeof raw !== "string" || raw.length === 0)) continue;
+    const key = termKey(raw);
     if (seen.has(key)) continue;
     seen.add(key);
     let found = findFirstMatch(text, raw);
-    if (!found) {
+    if (!found && !isPattern) {
       const cleaned = cleanDisplayText(raw);
-      if (cleaned.length > 0 && cleaned.toLowerCase() !== key) {
+      if (cleaned.length > 0 && cleaned.toLowerCase() !== raw.toLowerCase()) {
         found = findFirstMatch(text, cleaned);
       }
     }

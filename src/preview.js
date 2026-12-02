@@ -1,3 +1,4 @@
+import { termKey } from "./query.js";
 import { findTextMatches } from "./view.js";
 
 export const PREVIEW_DELAY_MS = 150;
@@ -45,15 +46,16 @@ function getNodeText(node) {
 function buildMatchedTermKeys(matches, terms) {
   const keys = new Set();
   for (let i = 0; i < matches.length; i += 1) {
-    const raw = terms[matches[i].term];
-    if (typeof raw === "string" && raw.length > 0) keys.add(raw.toLowerCase());
+    const key = termKey(terms[matches[i].term]);
+    if (key) keys.add(key);
   }
   return keys;
 }
 
 function isTermPresentIn(term, texts, matchedKeys) {
-  if (typeof term !== "string" || term.length === 0) return true;
-  if (matchedKeys.has(term.toLowerCase())) return true;
+  const key = termKey(term);
+  if (!key) return true;
+  if (matchedKeys.has(key)) return true;
   return findTextMatches(texts, [term], 1).length > 0;
 }
 
@@ -356,7 +358,8 @@ export function createPreviewController({
       if (extraHosts.length >= MAX_EXTRA_MOUNTS) break;
       if (matchedTermIndices.has(i)) continue;
       const term = mountedTerms[i];
-      if (!term) continue;
+      const key = termKey(term);
+      if (!key) continue;
       if (findTextMatches(texts, [term], 1).length > 0) continue;
 
       const ev = evidenceList.find(
@@ -365,7 +368,7 @@ export function createPreviewController({
           && item.uid !== mountedResult.uid
           && !mountedExtraUids.has(item.uid)
           && Array.isArray(item.terms)
-          && item.terms.includes(term)
+          && item.terms.some((t) => termKey(t) === key)
         ),
       );
       if (!ev) continue;
@@ -516,7 +519,7 @@ export function createPreviewController({
     }
 
     const nextTerms = Array.isArray(terms) ? [...terms] : [];
-    const nextTermsKey = nextTerms.join("\0");
+    const nextTermsKey = nextTerms.map(termKey).join("\0");
 
     if (result.uid === mountedUid && nextTermsKey === mountedTermsKey && timerId === null) return;
     if (result.uid === pendingUid && nextTermsKey === pendingTermsKey) return;

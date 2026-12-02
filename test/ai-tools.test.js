@@ -10,6 +10,7 @@ import {
   MAX_GUIDE_LENGTH,
   MAX_TEXT_LENGTH,
 } from "../src/ai-tools.js";
+import { isPatternTerm } from "../src/query.js";
 import { createSearchSession } from "../src/search.js";
 
 function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, followRefs: true }, refPairs = []) {
@@ -39,10 +40,12 @@ function makeRuntime(nodesList, settings = { levels: 4, searchCode: false, follo
       return { parents: new Map(parents), referrers: clonedRefs, codeBlocks: new Set(codeBlocks) };
     },
     async scanTerm(term) {
-      const needle = term.toLowerCase();
+      const isPattern = isPatternTerm(term);
+      const re = isPattern ? new RegExp(term.pattern, "i") : null;
+      const needle = isPattern ? "" : term.toLowerCase();
       const out = { blocks: [], blockTexts: [], blockTimes: [], pages: [], pageTexts: [], pageTimes: [] };
       for (const n of nodes.values()) {
-        if (n.text.toLowerCase().includes(needle)) {
+        if (isPattern ? re.test(n.text) : n.text.toLowerCase().includes(needle)) {
           const side = n.isPage ? "page" : "block";
           out[`${side}s`].push(n.id);
           out[`${side}Texts`].push(n.text);

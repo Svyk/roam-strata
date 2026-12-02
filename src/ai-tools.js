@@ -1,3 +1,4 @@
+import { isPatternTerm } from "./query.js";
 import { LEVEL_MAX, LEVEL_MIN } from "./settings.js";
 
 export const EXTENSION_TOOLS_KEY = "roam-strata";
@@ -89,7 +90,7 @@ function formatResult(item) {
       uid: ev.uid,
       text: clipText(ev.text),
       levels_down: ev.mark,
-      terms: [...ev.terms],
+      terms: (ev.terms || []).map((t) => (isPatternTerm(t) ? t.pattern : t)),
       via_reference: Boolean(ev.viaRef),
       quality: ev.quality ?? null,
     })),

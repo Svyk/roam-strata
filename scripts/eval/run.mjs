@@ -5,7 +5,7 @@ import { basename, dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
-import { STOP_WORDS } from "../../src/query.js";
+import { isPatternTerm, STOP_WORDS } from "../../src/query.js";
 import { createSearchSession } from "../../src/search.js";
 
 // Keep ranking key names in one constant so host can reconcile if src/engine.js names differ.
@@ -181,13 +181,15 @@ export function createSnapshotAdapter(snapshot) {
     },
 
     async scanTerm(term) {
-      const needle = String(term).toLowerCase();
+      const isPattern = isPatternTerm(term);
+      const re = isPattern ? new RegExp(term.pattern, "i") : null;
+      const needle = isPattern ? "" : String(term).toLowerCase();
       const blocks = [];
       const blockTexts = [];
       const blockTimes = [];
       for (let i = 0; i < blocksList.length; i += 1) {
         const b = blocksList[i];
-        if (b.lowerText.includes(needle)) {
+        if (isPattern ? re.test(b.text) : b.lowerText.includes(needle)) {
           blocks.push(b.id);
           blockTexts.push(b.text);
           blockTimes.push(b.time);
@@ -199,7 +201,7 @@ export function createSnapshotAdapter(snapshot) {
       const pageTimes = [];
       for (let i = 0; i < pagesList.length; i += 1) {
         const p = pagesList[i];
-        if (p.lowerText.includes(needle)) {
+        if (isPattern ? re.test(p.text) : p.lowerText.includes(needle)) {
           pages.push(p.id);
           pageTexts.push(p.text);
           pageTimes.push(p.time);

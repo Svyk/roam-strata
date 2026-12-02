@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { STOP_WORDS } from "../src/query.js";
+import { makePatternStem, STOP_WORDS } from "../src/query.js";
 import {
   exportGraph,
   pickPageTarget,
@@ -96,6 +96,21 @@ test("snapshot adapter implements the full spec §2 contract accurately", async 
   // Regex metacharacters in scanTerm are matched literally.
   const bracketScan = await adapter.scanTerm("[[Botanical");
   assert.deepEqual(bracketScan.blocks, [uidMap.get("b-cross-pageref")]);
+
+  // Pattern stems match regex case-insensitively while literal regex strings stay literal.
+  const patAdapter = createSnapshotAdapter({
+    nodes: [
+      { id: 1, uid: "p1", parent: null, text: "Case Study", isPage: true, time: 1, refs: [] },
+      { id: 2, uid: "b2", parent: 1, text: "New studies published", isPage: false, time: 2, refs: [] },
+      { id: 3, uid: "b3", parent: 1, text: "A student in studio", isPage: false, time: 3, refs: [] },
+    ],
+  });
+  const patScan = await patAdapter.scanTerm(makePatternStem("stud"));
+  assert.deepEqual(patScan.pages, [1]);
+  assert.deepEqual(patScan.blocks, [2]);
+  const litScan = await patAdapter.scanTerm("stud(?:y|ie)");
+  assert.deepEqual(litScan.pages, []);
+  assert.deepEqual(litScan.blocks, []);
 
   // pullNodes resolves pageTitle/pageUid up the outline tree and deduplicates ids.
   const deepId = uidMap.get("b-botany-0-0-sub");

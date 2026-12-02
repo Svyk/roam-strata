@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { makePatternStem } from "../src/query.js";
 import { createRevealController, FLASH_MS, REVEAL_WAIT_MS } from "../src/reveal.js";
 
 function createNode(tag, classes = []) {
@@ -273,4 +274,17 @@ test("the first uid that is on screen is the one waited for and scrolled to", ()
   assert.equal(env.observers.length, 0, "no wait: a later uid was already rendered");
   assert.equal(env.highlights.get("strata-flash-t0").ranges.length, 1);
   assert.equal(block.scrolled, 1, "scrolled to the rendered block");
+});
+
+test("v0.4: reveal flashes pattern stems in evidence blocks with the right color index", () => {
+  const article = createArticle([
+    blockWithText("ev1", "Clinical Study of sleep"),
+    blockWithText("ev2", "Two studies on student habits"),
+  ]);
+  const env = createEnv({ article });
+  const stud = makePatternStem("stud");
+
+  env.controller.start({ resultUid: "res", evidenceUids: ["ev1", "ev2"], terms: ["sleep", stud] });
+  assert.equal(env.highlights.get("strata-flash-t0").ranges.length, 1);
+  assert.equal(env.highlights.get("strata-flash-t1").ranges.length, 2, "Study and studie match; student does not");
 });

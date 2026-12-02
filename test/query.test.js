@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseQuery as parseFull, STOP_WORDS, stemTerm } from "../src/query.js";
+import { isPatternTerm, makePatternStem, parseQuery as parseFull, STOP_WORDS, stemTerm } from "../src/query.js";
 
 // The v0.2 shape: words only. Refs, scopes and spans are covered by the v0.3 tests below.
 function parseQuery(text) {
@@ -258,7 +258,6 @@ test("v0.3: empty input still returns every field", () => {
 test("v0.3.1: stemTerm strips the first applicable ending and keeps the word when its floor is not met", () => {
   const table = [
     ["categories", "categor"],
-    ["studies", "studies"],
     ["planning", "plan"],
     ["running", "runn"],
     ["seeing", "seeing"],
@@ -281,6 +280,61 @@ test("v0.3.1: stemTerm strips the first applicable ending and keeps the word whe
     ["salt", "salt"],
   ];
   for (const [word, stem] of table) assert.equal(stemTerm(word), stem, word);
+});
+
+test("v0.4: consonant + ies/ied (4-letter stem) and consonant + y (5+ letters) produce pattern stems", () => {
+  const patternCases = [
+    ["studies", "stud", "stud(?:y|ie)"],
+    ["studied", "stud", "stud(?:y|ie)"],
+    ["study", "stud", "stud(?:y|ie)"],
+    ["stories", "stor", "stor(?:y|ie)"],
+    ["story", "stor", "stor(?:y|ie)"],
+    ["parties", "part", "part(?:y|ie)"],
+    ["party", "part", "part(?:y|ie)"],
+    ["carried", "carr", "carr(?:y|ie)"],
+    ["carries", "carr", "carr(?:y|ie)"],
+    ["carry", "carr", "carr(?:y|ie)"],
+    ["category", "categor", "categor(?:y|ie)"],
+    ["memory", "memor", "memor(?:y|ie)"],
+  ];
+  for (const [word, base, pattern] of patternCases) {
+    const stem = stemTerm(word);
+    assert.equal(isPatternTerm(stem), true, `${word} should produce a pattern stem`);
+    assert.equal(stem.base, base, word);
+    assert.equal(stem.pattern, pattern, word);
+  }
+
+  // Too short or vowel + y stay unchanged; long -ies keeps plain stem; -ly still wins.
+  const plainCases = [
+    ["copies", "copies"],
+    ["copy", "copy"],
+    ["flies", "flies"],
+    ["city", "city"],
+    ["body", "body"],
+    ["delay", "delay"],
+    ["enjoy", "enjoy"],
+    ["money", "money"],
+    ["survey", "survey"],
+    ["categories", "categor"],
+    ["slowly", "slowly"],
+    ["quickly", "quick"],
+    ["stud(?:y|ie)", "stud(?:y|ie)"],
+  ];
+  for (const [word, expected] of plainCases) {
+    const stem = stemTerm(word);
+    assert.equal(isPatternTerm(stem), false, `${word} must not be a pattern stem`);
+    assert.equal(stem, expected, word);
+  }
+
+  // Quoted words, refs and excluded words never get pattern stems; user regex is never a pattern stem.
+  const q = parseFull('studies "stories" -parties [[Studies]] stud(?:y|ie)');
+  assert.equal(isPatternTerm(q.terms[0].stem), true);
+  assert.equal(q.terms[0].stem.pattern, "stud(?:y|ie)");
+  assert.equal(q.terms[1].stem, undefined);
+  assert.equal(q.terms[2].stem, undefined);
+  assert.equal(isPatternTerm(q.terms[3].stem), false);
+  assert.equal(q.terms[3].stem, "stud(?:y|ie)");
+  assert.deepEqual(makePatternStem("stud"), { base: "stud", pattern: "stud(?:y|ie)" });
 });
 
 test("v0.3.1: stemTerm leaves non-plain words alone and keeps a word whose stem is a stop word", () => {
