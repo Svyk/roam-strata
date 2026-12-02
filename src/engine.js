@@ -13,6 +13,7 @@ const UNITS_BY_MARK = [
 const POINTS_DIVISOR = 100_000;
 
 export const LINK_FAN_IN = 50;
+export const NEAR_FIRST_SURPRISE = 10;
 
 export function unitsForMark(mark) {
   if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
@@ -52,7 +53,7 @@ function qualityLookup(source) {
   return () => 1;
 }
 
-function makeCounter(childrenOf, memo) {
+export function createDepthCounter(childrenOf, memo) {
   const memos = memo || [];
   const count = (node, levels) => {
     if (levels <= 0 || typeof childrenOf !== "function") return 1;
@@ -72,6 +73,91 @@ function makeCounter(childrenOf, memo) {
     return total;
   };
   return count;
+}
+
+function bucketMapOf(bucket) {
+  if (!bucket) return null;
+  if (bucket instanceof Map) return bucket;
+  if (bucket.best instanceof Map) return bucket.best;
+  return null;
+}
+
+export function pairwiseAssociation(bucketA, bucketB, universe) {
+  const mapA = bucketMapOf(bucketA);
+  const mapB = bucketMapOf(bucketB);
+  if (!mapA || !mapB || !(universe > 0)) return 0;
+  const [small, large] = mapA.size <= mapB.size ? [mapA, mapB] : [mapB, mapA];
+  let overlap = 0;
+  for (const key of small.keys()) {
+    if (large.has(key)) overlap += 1;
+  }
+  const expected = (mapA.size * mapB.size) / universe;
+  return Math.log((overlap + 0.5) / (expected + 0.5));
+}
+
+const ODD_TIE_EPS = 1e-12;
+
+// §1 likely odd word: term with the uniquely lowest mean pairwise association
+// over the exact-pass buckets. Returns null on ties, <3 terms, or any empty term.
+export function findOddWord(buckets, universe) {
+  if (!Array.isArray(buckets) || buckets.length < 3 || !(universe > 0)) return null;
+  const k = buckets.length;
+  const maps = new Array(k);
+  for (let i = 0; i < k; i += 1) {
+    const raw = buckets[i];
+    if (raw && typeof raw.hitCount === "number" && raw.hitCount <= 0) return null;
+    const map = bucketMapOf(raw);
+    if (!map || map.size === 0) return null;
+    maps[i] = map;
+  }
+
+  const sums = new Float64Array(k);
+  for (let i = 0; i < k; i += 1) {
+    for (let j = i + 1; j < k; j += 1) {
+      const a = pairwiseAssociation(maps[i], maps[j], universe);
+      sums[i] += a;
+      sums[j] += a;
+    }
+  }
+
+  const scores = new Array(k);
+  let minIdx = -1;
+  let minScore = Number.POSITIVE_INFINITY;
+  let secondScore = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < k; i += 1) {
+    const score = sums[i] / (k - 1);
+    scores[i] = score;
+    if (score < minScore) {
+      secondScore = minScore;
+      minScore = score;
+      minIdx = i;
+    } else if (score < secondScore) {
+      secondScore = score;
+    }
+  }
+
+  if (minIdx === -1 || !Number.isFinite(minScore)) return null;
+  if (Math.abs(secondScore - minScore) <= ODD_TIE_EPS) return null;
+  return { index: minIdx, score: minScore, scores };
+}
+
+// §2 surprise(row) = -sum ln(1 - (1 - p_i)^n) over the terms the row has,
+// where n = count(node, Levels) by real children, itself included.
+export function rowSurprise({ nodeId, dropIndex = -1, logComplements, count, maxLevels }) {
+  if (!Array.isArray(logComplements) || logComplements.length === 0) return 0;
+  const n = typeof count === "function" ? Math.max(1, count(nodeId, maxLevels)) : 1;
+  let total = 0;
+  for (let i = 0; i < logComplements.length; i += 1) {
+    if (i === dropIndex) continue;
+    const lc = logComplements[i];
+    if (lc < 0) {
+      const prob = -Math.expm1(n * lc);
+      if (prob > 0 && prob < 1) {
+        total -= Math.log(prob);
+      }
+    }
+  }
+  return total;
 }
 
 function buildBucket(hits, parentsOf, maxLevels, qualityOf, pageLinkParentsOf = null) {
@@ -188,6 +274,7 @@ export function rank({
   timeOf = null,
   frecencyById = null,
   order = DEFAULT_ORDER,
+  returnBuckets = false,
 }) {
   if (!includeHits || includeHits.length === 0) {
     return { results: [], total: 0, missing: [] };
@@ -270,7 +357,7 @@ export function rank({
     const p = bucket.hitCount / universe;
     return p > 0 && p < 1 ? Math.log1p(-p) : 0;
   });
-  const count = makeCounter(childrenOf, countMemo);
+  const count = createDepthCounter(childrenOf, countMemo);
 
   const candidates = [];
   for (const [nodeId] of buckets[smallestIndex].best) {
@@ -392,5 +479,7 @@ export function rank({
     });
   }
 
-  return { results, total: results.length, missing: [] };
+  return returnBuckets
+    ? { results, total: results.length, missing: [], buckets }
+    : { results, total: results.length, missing: [] };
 }

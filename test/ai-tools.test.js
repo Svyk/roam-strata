@@ -474,7 +474,7 @@ test("v0.4 strata_search returns closest (merged near misses) when total is 0 an
     { id: 20, uid: "pg2", text: "Page 2", isPage: true },
     { id: 30, uid: "pg3", text: "Page 3", isPage: true },
   ];
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 9; i += 1) {
     weakNodes.push({ id: 100 + i, uid: `ab${i}`, text: "alpha beta", parentId: 10 });
   }
   weakNodes.push({ id: 200, uid: "bg0", text: "beta gamma", parentId: 20 });
