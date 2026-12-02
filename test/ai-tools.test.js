@@ -152,6 +152,11 @@ test("registry entry matches Tool Hub shape, group, readOnly flag, and length li
         default: 10,
         description: tool.parameters.properties.limit.description,
       },
+      autocorrect: {
+        type: "boolean",
+        default: true,
+        description: tool.parameters.properties.autocorrect.description,
+      },
     },
     required: ["query"],
     additionalProperties: false,
@@ -180,6 +185,7 @@ test("strata_search refuses invalid parameters instead of coercing them", async 
     { query: "pepper", limit: 0 },
     { query: "pepper", limit: 26 },
     { query: "pepper", limit: 2.5 },
+    { query: "pepper", autocorrect: "yes" },
     { query: "pepper", extra: true },
   ];
 
@@ -506,11 +512,21 @@ test("v0.3 strata_search returns did-you-mean suggestions and refs, and never us
   const typo = await spiedTool.execute({ query: "ezetimbe" });
   assert.equal(seen.frecency, false);
   assert.equal(seen.standalone, true);
-  assert.equal(typo.total, 0);
-  assert.deepEqual(typo.missing, ["ezetimbe"]);
-  assert.deepEqual(typo.suggestions, { ezetimbe: "ezetimibe" });
+  assert.equal(seen.autocorrect, true);
+  assert.equal(typo.total, 1);
+  assert.deepEqual(typo.corrected, { ezetimbe: "ezetimibe" });
+  assert.equal(typo.results[0].uid, "b2");
+  assert.deepEqual(typo.suggestions, {});
+
+  const noFix = await spiedTool.execute({ query: "ezetimbe", autocorrect: false });
+  assert.equal(seen.autocorrect, false);
+  assert.equal(noFix.total, 0);
+  assert.deepEqual(noFix.missing, ["ezetimbe"]);
+  assert.deepEqual(noFix.corrected, {});
+  assert.deepEqual(noFix.suggestions, { ezetimbe: "ezetimibe" });
 
   const refTypo = await tool.execute({ query: "stew [[Recipe]]" });
+  assert.deepEqual(refTypo.corrected, {});
   assert.deepEqual(refTypo.suggestions, { Recipe: "Recipes" });
   assert.deepEqual(refTypo.query.refs, ["Recipe"]);
 });

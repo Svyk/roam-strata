@@ -360,3 +360,41 @@ export function parseQuery(text) {
     ignored,
   };
 }
+
+function refToken(original, title) {
+  if (original.startsWith("#[[")) return `#[[${title}]]`;
+  if (original.startsWith("#")) {
+    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
+  }
+  return `[[${title}]]`;
+}
+
+// Replaces the exact span of every suggested token in `text` and returns the new text.
+// items: [{ term, suggestion, kind }] as returned by session.suggest().
+export function applySuggestions(text, items) {
+  const words = new Map();
+  const refs = new Map();
+  for (const item of items || []) {
+    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
+    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
+    else words.set(item.term, item.suggestion);
+  }
+  const edits = [];
+  for (const span of parseQuery(text).spans) {
+    if (span.excluded || span.ignored) continue;
+    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
+      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
+    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
+      edits.push({
+        start: span.start,
+        end: span.end,
+        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase())),
+      });
+    }
+  }
+  let out = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
+  }
+  return out;
+}

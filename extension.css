@@ -278,6 +278,12 @@
   cursor: pointer;
 }
 
+.strata-revert {
+  color: var(--strata-muted);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .strata-saved-heading {
   padding: 8px 14px 2px;
   font-size: 11px;

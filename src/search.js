@@ -1,5 +1,5 @@
 import { createComparator, DEFAULT_ORDER, rank } from "./engine.js";
-import { isPatternTerm, parseQuery, termKey } from "./query.js";
+import { applySuggestions, isPatternTerm, parseQuery, termKey } from "./query.js";
 import {
   bestSuggestion,
   bestTitleSuggestion,
@@ -541,6 +541,7 @@ export function createSearchSession({
       formTotal: 0,
       weak: false,
       groups: [],
+      corrected: {},
       missing: [],
       missingTerms: [],
       missingScopes: [],
@@ -682,6 +683,7 @@ export function createSearchSession({
         standalone = false,
         hiddenBranches = [],
         wordForms = true,
+        autocorrect = true,
         frecency = true,
         uidsOnly = false,
         order = DEFAULT_ORDER,
@@ -689,6 +691,7 @@ export function createSearchSession({
       } = options;
 
       let ownTargets = null;
+      let builtWordCounts = false;
       let myRunId = null;
       if (!standalone) {
         activeRunId += 1;
@@ -701,8 +704,8 @@ export function createSearchSession({
 
       if (standalone) activeStandalone += 1;
 
-      try {
-        const parsed = parseQuery(queryText);
+      async function runPass(passQueryText) {
+        const parsed = parseQuery(passQueryText);
         if (parsed.terms.length === 0) {
           return emptyResponse(parsed, maxLevels);
         }
@@ -1174,6 +1177,7 @@ export function createSearchSession({
           formTotal: resolved.formTotal,
           weak: isWeak,
           groups,
+          corrected: {},
           missing: effectiveMissing,
           missingTerms: effectiveMissing.map((i) => needles[i]),
           missingScopes: [],
@@ -1187,12 +1191,64 @@ export function createSearchSession({
           hasMore: !uidsOnly && cursor < activeResults.length,
           loadMore,
         };
+      }
+
+      try {
+        const first = await runPass(queryText);
+        if (!first || first.cancelled) return { cancelled: true };
+
+        if (autocorrect && !uidsOnly && ownTargets && ownTargets.length > 0) {
+          const wordTargets = ownTargets.filter(
+            (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term),
+          );
+          if (wordTargets.length > 0) {
+            builtWordCounts = true;
+            const counts = await ensureWordCounts(isCancelled);
+            if (isCancelled()) return { cancelled: true };
+            if (counts) {
+              const autoItems = [];
+              const corrected = {};
+              for (const target of wordTargets) {
+                const best = bestSuggestion(target.term, counts);
+                if (best && best.distance === 1) {
+                  corrected[target.term] = best.word;
+                  autoItems.push({
+                    term: target.term,
+                    suggestion: best.word,
+                    kind: "word",
+                    distance: 1,
+                    index: target.index,
+                  });
+                }
+              }
+              if (autoItems.length > 0) {
+                const correctedQuery = applySuggestions(queryText, autoItems);
+                if (correctedQuery !== queryText) {
+                  ownTargets = null;
+                  const fixed = await runPass(correctedQuery);
+                  if (!fixed || fixed.cancelled) return { cancelled: true };
+                  return { ...fixed, corrected };
+                }
+              }
+            }
+          }
+        }
+
+        return first;
       } finally {
         if (standalone) {
           activeStandalone -= 1;
           if (activeStandalone === 0 && !isWindowOpen()) {
             resetSearchCaches();
-            if (!ownTargets?.some((t) => t.unresolved)) titlesCache = null;
+            const hasRemainingWordTarget = ownTargets?.some(
+              (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term),
+            );
+            const hasRemainingRefTarget = ownTargets?.some((t) => t.unresolved);
+            if (builtWordCounts && !hasRemainingWordTarget && !hasRemainingRefTarget) {
+              resetSuggestCaches();
+            } else if (!hasRemainingRefTarget) {
+              titlesCache = null;
+            }
           }
         }
       }
@@ -1221,7 +1277,13 @@ export function createSearchSession({
               const best = bestTitleSuggestion(target.term, titles.exact.keys());
               if (best) {
                 suggestions[target.term] = best.title;
-                items.push({ term: target.term, suggestion: best.title, kind: "ref" });
+                items.push({
+                  term: target.term,
+                  suggestion: best.title,
+                  kind: "ref",
+                  distance: best.distance,
+                  index: target.index,
+                });
               }
             }
           }
@@ -1234,7 +1296,13 @@ export function createSearchSession({
             const best = bestSuggestion(target.term, counts);
             if (best) {
               suggestions[target.term] = best.word;
-              items.push({ term: target.term, suggestion: best.word, kind: "word" });
+              items.push({
+                term: target.term,
+                suggestion: best.word,
+                kind: "word",
+                distance: best.distance,
+                index: target.index,
+              });
             }
           }
         }

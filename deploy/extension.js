@@ -318,6 +318,40 @@ function parseQuery(text) {
     ignored
   };
 }
+function refToken(original, title) {
+  if (original.startsWith("#[[")) return `#[[${title}]]`;
+  if (original.startsWith("#")) {
+    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
+  }
+  return `[[${title}]]`;
+}
+function applySuggestions(text, items) {
+  const words = /* @__PURE__ */ new Map();
+  const refs = /* @__PURE__ */ new Map();
+  for (const item of items || []) {
+    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
+    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
+    else words.set(item.term, item.suggestion);
+  }
+  const edits = [];
+  for (const span of parseQuery(text).spans) {
+    if (span.excluded || span.ignored) continue;
+    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
+      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
+    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
+      edits.push({
+        start: span.start,
+        end: span.end,
+        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase()))
+      });
+    }
+  }
+  let out = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
+  }
+  return out;
+}
 
 // src/settings.js
 var SETTING_IDS = Object.freeze({
@@ -506,8 +540,8 @@ var MIN_TOOL_LIMIT = 1;
 var MAX_TOOL_LIMIT = 25;
 var DESCRIPTION = "Find where search words meet across a block and the blocks under it, when no single block holds them all.";
 var TOOL_DESCRIPTION = "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
-var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Weak 3+ word searches return groups (each without one word); suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.`;
-var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit"]);
+var GUIDE = `Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: "exact phrase", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Weak 3+ word searches return groups (each without one word). 1-edit word typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.`;
+var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["query", "levels", "limit", "autocorrect"]);
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
   if (text.length <= maxLen) return text;
@@ -545,7 +579,14 @@ function validateArgs(args) {
     }
     limit = args.limit;
   }
-  return { ok: true, query: args.query, levels, limit };
+  let autocorrect = true;
+  if (args.autocorrect !== void 0) {
+    if (typeof args.autocorrect !== "boolean") {
+      return { ok: false, error: "autocorrect must be a boolean." };
+    }
+    autocorrect = args.autocorrect;
+  }
+  return { ok: true, query: args.query, levels, limit, autocorrect };
 }
 function formatResult(item) {
   return {
@@ -590,6 +631,11 @@ function createSearchTool(runtime) {
           maximum: MAX_TOOL_LIMIT,
           default: DEFAULT_TOOL_LIMIT,
           description: "Maximum number of results to return (1 to 25, default 10)."
+        },
+        autocorrect: {
+          type: "boolean",
+          default: true,
+          description: "Auto-apply 1-edit typo fixes for missing words (default true)."
         }
       },
       required: ["query"],
@@ -611,12 +657,13 @@ function createSearchTool(runtime) {
           followRefs: settings.followRefs ?? true,
           hiddenBranches: settings.hiddenBranches ?? [],
           wordForms: settings.wordForms ?? true,
+          autocorrect: checked.autocorrect,
           frecency: false,
           limit: checked.limit,
           standalone: true
         });
         let suggestions = {};
-        if (typeof session.suggest === "function" && !response.cancelled) {
+        if (typeof session.suggest === "function" && !response.cancelled && (response.missing || []).length > 0) {
           const suggested = await session.suggest(response.query, { standalone: true });
           if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
         }
@@ -634,6 +681,7 @@ function createSearchTool(runtime) {
           missing: [...response.missingTerms || []],
           scopes: [...response.scopes || []],
           hidden: [...response.hidden || []],
+          corrected: { ...response.corrected || {} },
           suggestions,
           results: response.results.map(formatResult)
         };
@@ -2525,6 +2573,7 @@ function createSearchSession({
       formTotal: 0,
       weak: false,
       groups: [],
+      corrected: {},
       missing: [],
       missingTerms: [],
       missingScopes: [],
@@ -2654,12 +2703,14 @@ function createSearchSession({
         standalone = false,
         hiddenBranches = [],
         wordForms = true,
+        autocorrect = true,
         frecency = true,
         uidsOnly = false,
         order = DEFAULT_ORDER,
         isCancelled: externalCancelled = null
       } = options;
       let ownTargets = null;
+      let builtWordCounts = false;
       let myRunId = null;
       if (!standalone) {
         activeRunId += 1;
@@ -2667,8 +2718,8 @@ function createSearchSession({
       }
       const isCancelled = () => myRunId !== null && myRunId !== activeRunId || typeof externalCancelled === "function" && Boolean(externalCancelled());
       if (standalone) activeStandalone += 1;
-      try {
-        const parsed = parseQuery(queryText);
+      async function runPass(passQueryText) {
+        const parsed = parseQuery(passQueryText);
         if (parsed.terms.length === 0) {
           return emptyResponse(parsed, maxLevels);
         }
@@ -3073,6 +3124,7 @@ function createSearchSession({
           formTotal: resolved.formTotal,
           weak: isWeak,
           groups,
+          corrected: {},
           missing: effectiveMissing,
           missingTerms: effectiveMissing.map((i) => needles[i]),
           missingScopes: [],
@@ -3086,12 +3138,61 @@ function createSearchSession({
           hasMore: !uidsOnly && cursor < activeResults.length,
           loadMore
         };
+      }
+      try {
+        const first = await runPass(queryText);
+        if (!first || first.cancelled) return { cancelled: true };
+        if (autocorrect && !uidsOnly && ownTargets && ownTargets.length > 0) {
+          const wordTargets = ownTargets.filter(
+            (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
+          );
+          if (wordTargets.length > 0) {
+            builtWordCounts = true;
+            const counts = await ensureWordCounts(isCancelled);
+            if (isCancelled()) return { cancelled: true };
+            if (counts) {
+              const autoItems = [];
+              const corrected = {};
+              for (const target of wordTargets) {
+                const best = bestSuggestion(target.term, counts);
+                if (best && best.distance === 1) {
+                  corrected[target.term] = best.word;
+                  autoItems.push({
+                    term: target.term,
+                    suggestion: best.word,
+                    kind: "word",
+                    distance: 1,
+                    index: target.index
+                  });
+                }
+              }
+              if (autoItems.length > 0) {
+                const correctedQuery = applySuggestions(queryText, autoItems);
+                if (correctedQuery !== queryText) {
+                  ownTargets = null;
+                  const fixed = await runPass(correctedQuery);
+                  if (!fixed || fixed.cancelled) return { cancelled: true };
+                  return { ...fixed, corrected };
+                }
+              }
+            }
+          }
+        }
+        return first;
       } finally {
         if (standalone) {
           activeStandalone -= 1;
           if (activeStandalone === 0 && !isWindowOpen()) {
             resetSearchCaches();
-            if (!ownTargets?.some((t) => t.unresolved)) titlesCache = null;
+            const hasRemainingWordTarget = ownTargets?.some(
+              (t) => t.kind === "word" && !t.quoted && isSuggestibleWord(t.term)
+            );
+            const hasRemainingRefTarget = ownTargets?.some((t) => t.unresolved);
+            if (builtWordCounts && !hasRemainingWordTarget && !hasRemainingRefTarget) {
+              resetSuggestCaches();
+            } else if (!hasRemainingRefTarget) {
+              titlesCache = null;
+            }
           }
         }
       }
@@ -3117,7 +3218,13 @@ function createSearchSession({
               const best = bestTitleSuggestion(target.term, titles.exact.keys());
               if (best) {
                 suggestions[target.term] = best.title;
-                items.push({ term: target.term, suggestion: best.title, kind: "ref" });
+                items.push({
+                  term: target.term,
+                  suggestion: best.title,
+                  kind: "ref",
+                  distance: best.distance,
+                  index: target.index
+                });
               }
             }
           }
@@ -3129,7 +3236,13 @@ function createSearchSession({
             const best = bestSuggestion(target.term, counts);
             if (best) {
               suggestions[target.term] = best.word;
-              items.push({ term: target.term, suggestion: best.word, kind: "word" });
+              items.push({
+                term: target.term,
+                suggestion: best.word,
+                kind: "word",
+                distance: best.distance,
+                index: target.index
+              });
             }
           }
         }
@@ -3920,40 +4033,6 @@ function openTarget(roamApi, target, sidebar) {
     });
   }
 }
-function refToken(original, title) {
-  if (original.startsWith("#[[")) return `#[[${title}]]`;
-  if (original.startsWith("#")) {
-    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
-  }
-  return `[[${title}]]`;
-}
-function applySuggestions(text, items) {
-  const words = /* @__PURE__ */ new Map();
-  const refs = /* @__PURE__ */ new Map();
-  for (const item of items || []) {
-    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
-    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
-    else words.set(item.term, item.suggestion);
-  }
-  const edits = [];
-  for (const span of parseQuery(text).spans) {
-    if (span.excluded || span.ignored) continue;
-    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
-      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
-    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
-      edits.push({
-        start: span.start,
-        end: span.end,
-        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase()))
-      });
-    }
-  }
-  let out = text;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
-  }
-  return out;
-}
 function createSearchWindow({
   doc = globalThis.document,
   win = globalThis.window,
@@ -4041,6 +4120,8 @@ function createSearchWindow({
   let lastRendered = null;
   let pendingPinnedOpen = null;
   let suggestionItems = [];
+  let autoApplied = null;
+  let suppressAutoFix = false;
   let refreshTimer = null;
   let refreshToken = 0;
   let opening = false;
@@ -4077,15 +4158,53 @@ function createSearchWindow({
     }
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { legend, exclude, scopes, hidden, ignored, total, formTotal, groupCount, suggestions } = statusState;
-    for (let i = 0; i < legend.length; i += 1) {
-      if (i > 0) statusEl.append(doc.createTextNode(" "));
-      const span = doc.createElement("span");
-      span.className = `strata-mark strata-t${i % 8}`;
-      span.textContent = legend[i];
-      statusEl.append(span);
+    const {
+      legend,
+      exclude,
+      scopes,
+      hidden,
+      ignored,
+      total,
+      formTotal,
+      groupCount,
+      suggestions,
+      autoApplied: applied
+    } = statusState;
+    let hasLead = false;
+    if (applied && applied.items.length > 0) {
+      hasLead = true;
+      statusEl.append(doc.createTextNode("Showing results for "));
+      for (let i = 0; i < applied.items.length; i += 1) {
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const item = applied.items[i];
+        const span = doc.createElement("span");
+        const colorIdx = typeof item.index === "number" && item.index >= 0 ? item.index : i;
+        span.className = `strata-mark strata-t${colorIdx % 8}`;
+        span.textContent = item.suggestion;
+        statusEl.append(span);
+      }
+      statusEl.append(doc.createTextNode(" · "));
+      const revert = doc.createElement("span");
+      revert.className = "strata-revert";
+      revert.setAttribute("title", "Shift+Tab or click to search as typed");
+      const typedWords = applied.items.map((item) => item.term).join(" ");
+      revert.textContent = `search "${typedWords}" as typed`;
+      revert.addEventListener("click", (event) => {
+        event.stopPropagation?.();
+        revertAutoFix();
+      });
+      statusEl.append(revert);
+    } else {
+      for (let i = 0; i < legend.length; i += 1) {
+        hasLead = true;
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const span = doc.createElement("span");
+        span.className = `strata-mark strata-t${i % 8}`;
+        span.textContent = legend[i];
+        statusEl.append(span);
+      }
     }
-    const prefix = legend.length > 0 ? " · " : "";
+    const prefix = hasLead ? " · " : "";
     const exactTotal = total - formTotal;
     let countText = `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
     if (formTotal > 0) countText += ` · ${formTotal} by word form`;
@@ -4123,7 +4242,17 @@ function createSearchWindow({
     statusState = { kind: isHint ? "hint" : "text", text };
     renderStatus();
   }
-  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, groupCount = 0 }) {
+  function setQueryStatus({
+    legend,
+    exclude,
+    scopes = [],
+    hidden = [],
+    ignored,
+    total,
+    formTotal = 0,
+    groupCount = 0,
+    autoApplied: applied = null
+  }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
@@ -4135,6 +4264,7 @@ function createSearchWindow({
       total,
       formTotal,
       groupCount,
+      autoApplied: applied,
       suggestions: []
     };
     renderStatus();
@@ -4475,7 +4605,7 @@ function createSearchWindow({
     if ((response.missingTerms || []).length > 0) return `No block or page has "${response.missingTerms[0]}".`;
     return `These words never meet within ${response.levels} levels.`;
   }
-  function renderResults(response, queryText) {
+  function renderResults(response, queryText, { autoApplied: applied = null } = {}) {
     mode = "results";
     cancelRefresh();
     results = [...response.results];
@@ -4487,6 +4617,7 @@ function createSearchWindow({
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
     suggestionItems = [];
+    autoApplied = applied;
     lastRendered = { text: queryText, total: response.total, uids: results.slice(0, SEEN_MAX).map((item) => item.uid) };
     if ((response.missingScopes || []).length > 0) {
       lastRendered = null;
@@ -4506,13 +4637,14 @@ function createSearchWindow({
       return;
     }
     if (response.total === 0 && responseGroups.length === 0) {
-      setQueryStatus(queryStatusFor(response, 0, 0));
+      setQueryStatus({ ...queryStatusFor(response, 0, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
       return;
     }
     setQueryStatus({
       ...queryStatusFor(response, response.total, responseGroups.length),
-      formTotal: response.formTotal || 0
+      formTotal: response.formTotal || 0,
+      autoApplied: applied
     });
     listEl.replaceChildren();
     rowElements = [];
@@ -4543,10 +4675,11 @@ function createSearchWindow({
       searchCode: currentSettings.searchCode,
       followRefs: currentSettings.followRefs,
       hiddenBranches: currentSettings.hiddenBranches ?? [],
-      wordForms: currentSettings.wordForms ?? true
+      wordForms: currentSettings.wordForms ?? true,
+      autocorrect: false
     };
   }
-  async function loadSuggestions(response, myRunId) {
+  async function loadSuggestions(response, myRunId, queryText, { allowAutoApply = true } = {}) {
     if (typeof searchSession.suggest !== "function") return;
     try {
       const out = await searchSession.suggest(response.query, {
@@ -4555,6 +4688,21 @@ function createSearchWindow({
       if (closed || myRunId !== searchRunId || !out || out.cancelled) return;
       const items = (out.items || []).filter((item) => item && item.suggestion);
       if (items.length === 0 || statusState.kind !== "query") return;
+      const autoItems = allowAutoApply && !suppressAutoFix ? items.filter((item) => item.kind === "word" && item.distance === 1) : [];
+      if (autoItems.length > 0) {
+        const correctedQuery = applySuggestions(queryText, autoItems);
+        if (correctedQuery !== queryText) {
+          const currentSettings = getSettings();
+          const fixed = await searchSession.search(correctedQuery, searchOptions(currentSettings));
+          if (closed || myRunId !== searchRunId || !fixed || fixed.cancelled) return;
+          const applied = { items: autoItems, typedText: queryText.trim(), correctedQuery };
+          renderResults(fixed, queryText.trim(), { autoApplied: applied });
+          if ((fixed.missing || []).length > 0) {
+            void loadSuggestions(fixed, myRunId, correctedQuery, { allowAutoApply: false });
+          }
+          return;
+        }
+      }
       suggestionItems = items;
       statusState.suggestions = items;
       renderStatus();
@@ -4562,12 +4710,23 @@ function createSearchWindow({
     }
   }
   function acceptSuggestions() {
-    if (suggestionItems.length === 0) return false;
-    const next = applySuggestions(input.value, suggestionItems);
+    const combined = [...autoApplied?.items || [], ...suggestionItems];
+    if (combined.length === 0) return false;
+    const next = applySuggestions(input.value, combined);
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     if (next === input.value) return true;
     input.value = next;
     void runSearch(next);
+    input.focus();
+    return true;
+  }
+  function revertAutoFix() {
+    if (!autoApplied) return false;
+    autoApplied = null;
+    suppressAutoFix = true;
+    void runSearch(input.value);
     input.focus();
     return true;
   }
@@ -4606,6 +4765,7 @@ function createSearchWindow({
     const myRunId = ++searchRunId;
     loadingMore = false;
     suggestionItems = [];
+    autoApplied = null;
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
@@ -4621,7 +4781,7 @@ function createSearchWindow({
       inFlight = false;
       renderResults(response, trimmed);
       void completePinnedOpen(trimmed, response);
-      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId);
+      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId, queryText);
     } catch (error) {
       if (closed || myRunId !== searchRunId) return;
       inFlight = false;
@@ -4665,6 +4825,8 @@ function createSearchWindow({
     activeTerms = [];
     lastRendered = null;
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     savedRows = buildSavedRows(
       settingsApi ? loadPinned(settingsApi) : [],
       storage ? loadRecent(storage, recentStorageKey) : []
@@ -4723,6 +4885,7 @@ function createSearchWindow({
     const row = savedRows[index];
     if (!row) return;
     pendingPinnedOpen = row.kind === "pinned" ? row.query : null;
+    suppressAutoFix = false;
     input.value = row.query;
     void runSearch(row.query);
     input.focus();
@@ -4771,6 +4934,7 @@ function createSearchWindow({
     clearDebounce();
     cancelRefresh();
     pendingPinnedOpen = null;
+    suppressAutoFix = false;
     const text = input.value;
     if (!text.trim()) {
       void runSearch("");
@@ -4794,7 +4958,12 @@ function createSearchWindow({
       void handlePinKey();
       return;
     }
-    if (event.key === "Tab" && !event.shiftKey && suggestionItems.length > 0) {
+    if (event.key === "Tab" && event.shiftKey && autoApplied) {
+      event.preventDefault();
+      revertAutoFix();
+      return;
+    }
+    if (event.key === "Tab" && !event.shiftKey && (autoApplied || suggestionItems.length > 0)) {
       event.preventDefault();
       acceptSuggestions();
       return;

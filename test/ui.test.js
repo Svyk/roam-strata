@@ -1650,3 +1650,124 @@ test("v0.3.1 the word-forms setting reaches the search options, the pinned refre
   assert.equal(pinned.searches[0].options.wordForms, false);
   pinned.handle.close();
 });
+
+test("v0.4 auto-apply: distance-1 typo shows first response at once, replaces with corrected results without changing input, supports revert link/Shift+Tab, Tab, and records typed query", async () => {
+  const storage = fakeStorage();
+  const suggestGate = deferred();
+  let suggestCount = 0;
+  const env = openWindow({
+    storage,
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("lowers", "ezetimibe"), { results: [makeItem("b2", "ezetimibe lowers cholesterol")], total: 1, exactTotal: 1 })
+      : { ...makeResponse(words("lowers", "ezetimbe")), total: 0, exactTotal: 0, results: [], missing: [1], missingTerms: ["ezetimbe"] }),
+    session: {
+      async suggest() {
+        suggestCount += 1;
+        if (suggestCount === 1) await suggestGate.promise;
+        return {
+          cancelled: false,
+          suggestions: { ezetimbe: "ezetimibe" },
+          items: [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word", distance: 1, index: 1 }],
+        };
+      },
+    },
+  });
+
+  // First response is shown at once while word map / suggest is pending
+  await runQuery(env, "lowers ezetimbe");
+  assert.equal(env.searches[0].options.autocorrect, false, "UI runs first pass without blocking on word map");
+  assert.equal(env.statusText(), "lowers ezetimbe · 0 results");
+  assert.equal(env.input.value, "lowers ezetimbe");
+
+  // Resolve suggest -> auto-apply re-runs with ezetimibe without modifying input
+  suggestGate.resolve();
+  await flush();
+  await flush();
+  assert.equal(env.input.value, "lowers ezetimbe", "input text is unchanged");
+  assert.equal(env.searches.at(-1).text, "lowers ezetimibe");
+  assert.equal(findByClass(env.handle.dialog, "strata-row").length, 1);
+  assert.equal(
+    env.statusText(),
+    'Showing results for ezetimibe · search "ezetimbe" as typed · 1 result',
+  );
+  const replacedMark = findByClass(findByClass(env.handle.dialog, "strata-status")[0], "strata-mark")[0];
+  assert.equal(replacedMark.textContent, "ezetimibe");
+  assert.ok(replacedMark.classList.contains("strata-t1"), "replaced word uses its color index");
+
+  // Copying ref records the typed query, not the corrected one
+  env.key({ key: "Enter", altKey: true });
+  await flush();
+  const recentRaw = JSON.parse(storage.getItem("strata:recent:G") || "[]");
+  assert.equal(recentRaw[0].query, "lowers ezetimbe");
+
+  // Shift+Tab reverts to original query with auto-fix off until input changes
+  const shiftTab = env.key({ key: "Tab", shiftKey: true });
+  assert.equal(shiftTab.prevented, true);
+  await flush();
+  await flush();
+  assert.equal(env.input.value, "lowers ezetimbe");
+  assert.equal(env.searches.at(-1).text, "lowers ezetimbe");
+  assert.equal(findByClass(env.handle.dialog, "strata-row").length, 0);
+  assert.equal(findByClass(env.handle.dialog, "strata-revert").length, 0);
+
+  // Editing input re-enables auto-fix; clicking revert link also reverts; Tab writes corrected into input
+  env.input.value = "lowers ezetimbe ";
+  env.input.dispatchEvent({ type: "input" });
+  env.key({ key: "Enter" });
+  await flush();
+  await flush();
+  assert.equal(findByClass(env.handle.dialog, "strata-revert").length, 1);
+
+  const tab = env.key({ key: "Tab" });
+  assert.equal(tab.prevented, true);
+  assert.equal(env.input.value.trim(), "lowers ezetimibe");
+  await flush();
+  assert.equal(findByClass(env.handle.dialog, "strata-revert").length, 0);
+  env.handle.close();
+});
+
+test("v0.4 auto-apply: distance-2 suggestions keep offer behavior and click on revert link restores as-typed search", async () => {
+  const dist2 = openWindow({
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("ezetimibe"))
+      : { ...makeResponse(words("ezetmbe")), total: 0, exactTotal: 0, results: [], missing: [0], missingTerms: ["ezetmbe"] }),
+    session: {
+      suggest: async () => ({
+        cancelled: false,
+        suggestions: { ezetmbe: "ezetimibe" },
+        items: [{ term: "ezetmbe", suggestion: "ezetimibe", kind: "word", distance: 2, index: 0 }],
+      }),
+    },
+  });
+  await runQuery(dist2, "ezetmbe");
+  await flush();
+  await flush();
+  assert.equal(dist2.searches.length, 1, "distance-2 never auto-runs");
+  assert.equal(dist2.statusText(), 'ezetmbe · 0 results · no "ezetmbe" · did you mean ezetimibe?');
+  dist2.handle.close();
+
+  // Click on revert link
+  const clickRevert = openWindow({
+    respond: (text) => (text.includes("ezetimibe")
+      ? makeResponse(words("ezetimibe"))
+      : { ...makeResponse(words("ezetimbe")), total: 0, exactTotal: 0, results: [], missing: [0], missingTerms: ["ezetimbe"] }),
+    session: {
+      suggest: async () => ({
+        cancelled: false,
+        suggestions: { ezetimbe: "ezetimibe" },
+        items: [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word", distance: 1, index: 0 }],
+      }),
+    },
+  });
+  await runQuery(clickRevert, "ezetimbe");
+  await flush();
+  await flush();
+  const link = findByClass(clickRevert.handle.dialog, "strata-revert")[0];
+  assert.equal(link.textContent, 'search "ezetimbe" as typed');
+  link.dispatchEvent({ type: "click" });
+  await flush();
+  await flush();
+  assert.equal(clickRevert.searches.at(-1).text, "ezetimbe");
+  assert.equal(findByClass(clickRevert.handle.dialog, "strata-revert").length, 0);
+  clickRevert.handle.close();
+});

@@ -1377,12 +1377,12 @@ test("v0.3 suggest: a typo word gets the closest known word, quoted and short wo
     { id: 4, uid: "b4", text: "ezetimide is something else", parentId: 1 },
   ]);
   const session = newSession(outline);
-  const res = await session.search("ezetimbe");
+  const res = await session.search("ezetimbe", { autocorrect: false });
   assert.equal(res.total, 0);
   assert.deepEqual(res.missingTerms, ["ezetimbe"]);
   const hint = await session.suggest(res.query);
   assert.deepEqual(hint.suggestions, { ezetimbe: "ezetimibe" });
-  assert.deepEqual(hint.items, [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word" }]);
+  assert.deepEqual(hint.items, [{ term: "ezetimbe", suggestion: "ezetimibe", kind: "word", distance: 1, index: 0 }]);
 
   const quoted = await session.search('"ezetimbe"');
   assert.deepEqual((await session.suggest(quoted.query)).suggestions, {});
@@ -1411,7 +1411,7 @@ test("v0.3 suggest: the word map is built once per window, cancel drops the part
     { id: 2, uid: "b2", text: "ezetimibe lowers cholesterol", parentId: 1 },
   ]);
   const session = newSession(outline, { isWindowOpen: () => true });
-  const res = await session.search("ezetimbe");
+  const res = await session.search("ezetimbe", { autocorrect: false });
 
   let polls = 0;
   const cancelled = await session.suggest(res.query, { isCancelled: () => (polls += 1) > 2 });
@@ -1424,7 +1424,7 @@ test("v0.3 suggest: the word map is built once per window, cancel drops the part
   assert.equal(outline.stats.wordFetchCalls, fetchesAfterFirst, "cached for the window lifetime");
 
   session.clearAllCaches();
-  const again = await session.search("ezetimbe");
+  const again = await session.search("ezetimbe", { autocorrect: false });
   await session.suggest(again.query);
   assert.equal(outline.stats.wordFetchCalls, fetchesAfterFirst + 1, "clearAllCaches drops the word map");
 });
@@ -1436,7 +1436,7 @@ test("v0.3 suggest: a standalone call clears the word map when no window is open
   ]);
   const session = newSession(outline, { isWindowOpen: () => false });
   for (let i = 0; i < 2; i += 1) {
-    const res = await session.search("ezetimbe", { standalone: true });
+    const res = await session.search("ezetimbe", { standalone: true, autocorrect: false });
     const hint = await session.suggest(res.query, { standalone: true });
     assert.deepEqual(hint.suggestions, { ezetimbe: "ezetimibe" });
   }
@@ -1462,7 +1462,7 @@ test("v0.3 clearAllCaches drops ref scans, titles, the index with its children, 
   assert.equal(uidLookups, 1, "uid ids live on the index");
   assert.equal(outline.stats.buildIndexCalls, 1);
 
-  const typo = await session.search("ezetimbe");
+  const typo = await session.search("ezetimbe", { autocorrect: false });
   const blocker = {};
   blocker.promise = new Promise((resolve) => { blocker.resolve = resolve; });
   const realStrings = outline.adapter.allBlockStrings;
@@ -1483,7 +1483,7 @@ test("v0.3 clearAllCaches drops ref scans, titles, the index with its children, 
   assert.equal(outline.stats.titleCalls, 2);
   assert.equal(outline.stats.buildIndexCalls, 2, "the index, with its children and count memo, is rebuilt");
   assert.equal(uidLookups, 2, "uid ids are looked up again on the new index");
-  const fresh = await session.search("ezetimbe");
+  const fresh = await session.search("ezetimbe", { autocorrect: false });
   assert.deepEqual((await session.suggest(fresh.query)).suggestions, { ezetimbe: "ezetimibe" });
   assert.equal(outline.stats.wordFetchCalls, 2, "a new word build starts after the clear");
 });
@@ -1687,7 +1687,7 @@ test("v0.3 titles loaded without an index are not reused as the titles of an ind
     { id: 2, uid: "b2", text: "ezetimibe lowers cholesterol", parentId: 1 },
   ]);
   const session = newSession(outline, { isWindowOpen: () => true });
-  const typo = await session.search("ezetimbe");
+  const typo = await session.search("ezetimbe", { autocorrect: false });
   await session.suggest(typo.query);
   assert.equal(outline.stats.titleCalls, 1, "the word map loaded the titles for no index");
 
@@ -1707,8 +1707,8 @@ test("v0.3 suggest targets belong to the query object each search returned", asy
     { id: 2, uid: "b2", text: "ezetimibe lowers cholesterol", parentId: 1 },
   ]);
   const session = newSession(outline);
-  const first = await session.search("ezetimbe");
-  const second = await session.search("cholestrol");
+  const first = await session.search("ezetimbe", { autocorrect: false });
+  const second = await session.search("cholestrol", { autocorrect: false });
   assert.deepEqual((await session.suggest(first.query)).suggestions, { ezetimbe: "ezetimibe" });
   assert.deepEqual((await session.suggest(second.query)).suggestions, { cholestrol: "cholesterol" });
   session.clearAllCaches();
@@ -1920,7 +1920,7 @@ test("v0.3.1 word forms: a word with only stem hits is not missing and gets no s
   assert.equal(on.formTotal, 1);
   assert.deepEqual((await session.suggest(on.query)).suggestions, {});
 
-  const off = await session.search("statins therapy", { wordForms: false });
+  const off = await session.search("statins therapy", { wordForms: false, autocorrect: false });
   assert.deepEqual(off.missing, [0]);
   assert.deepEqual(off.missingTerms, ["statins"]);
 });
@@ -2103,4 +2103,53 @@ test("v0.4 pattern stems: escapeTermPattern, matchQuality, single scan, narrowin
   // Literal regex input is never treated as a pattern stem
   const literal = await session2.search("stud(?:y|ie)");
   assert.equal(literal.total, 0);
+});
+
+test("v0.4 autocorrect: auto-applies 1-edit missing words (including multiple together), leaves distance 2, quoted, short, refs and autocorrect:false alone", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Drugs", isPage: true },
+    { id: 2, uid: "b2", text: "ezetimibe lowers cholesterol", parentId: 1 },
+    { id: 3, uid: "b3", text: "statin therapy", parentId: 1 },
+  ]);
+  const session = newSession(outline, { isWindowOpen: () => true });
+
+  // Single 1-edit typo auto-applied by default
+  const one = await session.search("ezetimbe lowers");
+  assert.deepEqual(one.corrected, { ezetimbe: "ezetimibe" });
+  assert.deepEqual(uids(one), ["b2"]);
+  assert.equal(one.total, 1);
+
+  // Several 1-edit typos applied together
+  const both = await session.search("ezetimbe cholestrol");
+  assert.deepEqual(both.corrected, { ezetimbe: "ezetimibe", cholestrol: "cholesterol" });
+  assert.deepEqual(uids(both), ["b2"]);
+
+  // Distance 2 is NOT auto-applied (still offered via suggest)
+  const dist2 = await session.search("ezetmbe lowers");
+  assert.deepEqual(dist2.corrected, {});
+  assert.equal(dist2.total, 0);
+  assert.deepEqual(dist2.missingTerms, ["ezetmbe"]);
+  const offer = await session.suggest(dist2.query);
+  assert.deepEqual(offer.suggestions, { ezetmbe: "ezetimibe" });
+  assert.equal(offer.items[0].distance, 2);
+
+  // Quoted words, short words, and refs are never auto-applied
+  const quoted = await session.search('"ezetimbe"');
+  assert.deepEqual(quoted.corrected, {});
+  assert.equal(quoted.total, 0);
+
+  const refTypo = await session.search("[[Drug]]");
+  assert.deepEqual(refTypo.corrected, {});
+  assert.equal(refTypo.total, 0);
+
+  // autocorrect: false turns it off
+  const off = await session.search("ezetimbe", { autocorrect: false });
+  assert.deepEqual(off.corrected, {});
+  assert.equal(off.total, 0);
+  assert.deepEqual(off.missingTerms, ["ezetimbe"]);
+
+  // Word matched by word forms is not missing and never autocorrected
+  const form = await session.search("statins");
+  assert.deepEqual(form.corrected, {});
+  assert.deepEqual(uids(form), ["b3"]);
 });

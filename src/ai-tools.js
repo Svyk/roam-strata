@@ -17,9 +17,9 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Weak 3+ word searches return groups (each without one word); suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.";
+  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Weak 3+ word searches return groups (each without one word). 1-edit word typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.";
 
-const ALLOWED_PARAMS = new Set(["query", "levels", "limit"]);
+const ALLOWED_PARAMS = new Set(["query", "levels", "limit", "autocorrect"]);
 
 function clipText(value, maxLen = MAX_TEXT_LENGTH) {
   const text = String(value ?? "");
@@ -74,7 +74,15 @@ function validateArgs(args) {
     limit = args.limit;
   }
 
-  return { ok: true, query: args.query, levels, limit };
+  let autocorrect = true;
+  if (args.autocorrect !== undefined) {
+    if (typeof args.autocorrect !== "boolean") {
+      return { ok: false, error: "autocorrect must be a boolean." };
+    }
+    autocorrect = args.autocorrect;
+  }
+
+  return { ok: true, query: args.query, levels, limit, autocorrect };
 }
 
 function formatResult(item) {
@@ -122,6 +130,11 @@ function createSearchTool(runtime) {
           default: DEFAULT_TOOL_LIMIT,
           description: "Maximum number of results to return (1 to 25, default 10).",
         },
+        autocorrect: {
+          type: "boolean",
+          default: true,
+          description: "Auto-apply 1-edit typo fixes for missing words (default true).",
+        },
       },
       required: ["query"],
       additionalProperties: false,
@@ -146,13 +159,14 @@ function createSearchTool(runtime) {
           followRefs: settings.followRefs ?? true,
           hiddenBranches: settings.hiddenBranches ?? [],
           wordForms: settings.wordForms ?? true,
+          autocorrect: checked.autocorrect,
           frecency: false,
           limit: checked.limit,
           standalone: true,
         });
 
         let suggestions = {};
-        if (typeof session.suggest === "function" && !response.cancelled) {
+        if (typeof session.suggest === "function" && !response.cancelled && (response.missing || []).length > 0) {
           const suggested = await session.suggest(response.query, { standalone: true });
           if (suggested && !suggested.cancelled) suggestions = { ...suggested.suggestions };
         }
@@ -171,6 +185,7 @@ function createSearchTool(runtime) {
           missing: [...(response.missingTerms || [])],
           scopes: [...(response.scopes || [])],
           hidden: [...(response.hidden || [])],
+          corrected: { ...(response.corrected || {}) },
           suggestions,
           results: response.results.map(formatResult),
         };

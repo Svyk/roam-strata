@@ -119,6 +119,7 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
   );
   for (const name of [
     ".strata-suggest",
+    ".strata-revert",
     ".strata-saved-row",
     ".strata-saved-query",
     ".strata-saved-meta",

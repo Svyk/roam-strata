@@ -5,7 +5,7 @@ import {
   saveFrecency,
 } from "./frecency.js";
 import { createPreviewController } from "./preview.js";
-import { parseQuery } from "./query.js";
+import { applySuggestions } from "./query.js";
 import {
   buildSavedRows,
   canPin,
@@ -116,43 +116,7 @@ function openTarget(roamApi, target, sidebar) {
   }
 }
 
-function refToken(original, title) {
-  if (original.startsWith("#[[")) return `#[[${title}]]`;
-  if (original.startsWith("#")) {
-    return /[\s[\]]/.test(title) || /[.,;:!?)]$/.test(title) ? `#[[${title}]]` : `#${title}`;
-  }
-  return `[[${title}]]`;
-}
-
-// Replaces the exact span of every suggested token in `text` and returns the new text.
-// items: [{ term, suggestion, kind }] as returned by session.suggest().
-export function applySuggestions(text, items) {
-  const words = new Map();
-  const refs = new Map();
-  for (const item of items || []) {
-    if (!item || typeof item.term !== "string" || typeof item.suggestion !== "string") continue;
-    if (item.kind === "ref") refs.set(item.term.toLowerCase(), item.suggestion);
-    else words.set(item.term, item.suggestion);
-  }
-  const edits = [];
-  for (const span of parseQuery(text).spans) {
-    if (span.excluded || span.ignored) continue;
-    if (span.kind === "word" && !span.quoted && words.has(span.term)) {
-      edits.push({ start: span.start, end: span.end, value: words.get(span.term) });
-    } else if (span.kind === "ref" && refs.has(String(span.term).toLowerCase())) {
-      edits.push({
-        start: span.start,
-        end: span.end,
-        value: refToken(text.slice(span.start, span.end), refs.get(String(span.term).toLowerCase())),
-      });
-    }
-  }
-  let out = text;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
-  }
-  return out;
-}
+export { applySuggestions };
 
 export function createSearchWindow({
   doc = globalThis.document,
@@ -259,6 +223,8 @@ export function createSearchWindow({
   let lastRendered = null;
   let pendingPinnedOpen = null;
   let suggestionItems = [];
+  let autoApplied = null;
+  let suppressAutoFix = false;
   let refreshTimer = null;
   let refreshToken = 0;
   let opening = false;
@@ -300,17 +266,55 @@ export function createSearchWindow({
 
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { legend, exclude, scopes, hidden, ignored, total, formTotal, groupCount, suggestions } = statusState;
+    const {
+      legend,
+      exclude,
+      scopes,
+      hidden,
+      ignored,
+      total,
+      formTotal,
+      groupCount,
+      suggestions,
+      autoApplied: applied,
+    } = statusState;
 
-    for (let i = 0; i < legend.length; i += 1) {
-      if (i > 0) statusEl.append(doc.createTextNode(" "));
-      const span = doc.createElement("span");
-      span.className = `strata-mark strata-t${i % 8}`;
-      span.textContent = legend[i];
-      statusEl.append(span);
+    let hasLead = false;
+    if (applied && applied.items.length > 0) {
+      hasLead = true;
+      statusEl.append(doc.createTextNode("Showing results for "));
+      for (let i = 0; i < applied.items.length; i += 1) {
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const item = applied.items[i];
+        const span = doc.createElement("span");
+        const colorIdx = typeof item.index === "number" && item.index >= 0 ? item.index : i;
+        span.className = `strata-mark strata-t${colorIdx % 8}`;
+        span.textContent = item.suggestion;
+        statusEl.append(span);
+      }
+      statusEl.append(doc.createTextNode(" · "));
+      const revert = doc.createElement("span");
+      revert.className = "strata-revert";
+      revert.setAttribute("title", "Shift+Tab or click to search as typed");
+      const typedWords = applied.items.map((item) => item.term).join(" ");
+      revert.textContent = `search "${typedWords}" as typed`;
+      revert.addEventListener("click", (event) => {
+        event.stopPropagation?.();
+        revertAutoFix();
+      });
+      statusEl.append(revert);
+    } else {
+      for (let i = 0; i < legend.length; i += 1) {
+        hasLead = true;
+        if (i > 0) statusEl.append(doc.createTextNode(" "));
+        const span = doc.createElement("span");
+        span.className = `strata-mark strata-t${i % 8}`;
+        span.textContent = legend[i];
+        statusEl.append(span);
+      }
     }
 
-    const prefix = legend.length > 0 ? " · " : "";
+    const prefix = hasLead ? " · " : "";
     const exactTotal = total - formTotal;
     let countText = `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
     if (formTotal > 0) countText += ` · ${formTotal} by word form`;
@@ -355,7 +359,17 @@ export function createSearchWindow({
     renderStatus();
   }
 
-  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, groupCount = 0 }) {
+  function setQueryStatus({
+    legend,
+    exclude,
+    scopes = [],
+    hidden = [],
+    ignored,
+    total,
+    formTotal = 0,
+    groupCount = 0,
+    autoApplied: applied = null,
+  }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
@@ -367,6 +381,7 @@ export function createSearchWindow({
       total,
       formTotal,
       groupCount,
+      autoApplied: applied,
       suggestions: [],
     };
     renderStatus();
@@ -761,7 +776,7 @@ export function createSearchWindow({
     return `These words never meet within ${response.levels} levels.`;
   }
 
-  function renderResults(response, queryText) {
+  function renderResults(response, queryText, { autoApplied: applied = null } = {}) {
     mode = "results";
     cancelRefresh();
     results = [...response.results];
@@ -773,6 +788,7 @@ export function createSearchWindow({
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
     suggestionItems = [];
+    autoApplied = applied;
     lastRendered = { text: queryText, total: response.total, uids: results.slice(0, SEEN_MAX).map((item) => item.uid) };
 
     if ((response.missingScopes || []).length > 0) {
@@ -802,7 +818,7 @@ export function createSearchWindow({
     }
 
     if (response.total === 0 && responseGroups.length === 0) {
-      setQueryStatus(queryStatusFor(response, 0, 0));
+      setQueryStatus({ ...queryStatusFor(response, 0, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
       return;
     }
@@ -810,6 +826,7 @@ export function createSearchWindow({
     setQueryStatus({
       ...queryStatusFor(response, response.total, responseGroups.length),
       formTotal: response.formTotal || 0,
+      autoApplied: applied,
     });
 
     listEl.replaceChildren();
@@ -846,10 +863,11 @@ export function createSearchWindow({
       followRefs: currentSettings.followRefs,
       hiddenBranches: currentSettings.hiddenBranches ?? [],
       wordForms: currentSettings.wordForms ?? true,
+      autocorrect: false,
     };
   }
 
-  async function loadSuggestions(response, myRunId) {
+  async function loadSuggestions(response, myRunId, queryText, { allowAutoApply = true } = {}) {
     if (typeof searchSession.suggest !== "function") return;
     try {
       const out = await searchSession.suggest(response.query, {
@@ -858,6 +876,25 @@ export function createSearchWindow({
       if (closed || myRunId !== searchRunId || !out || out.cancelled) return;
       const items = (out.items || []).filter((item) => item && item.suggestion);
       if (items.length === 0 || statusState.kind !== "query") return;
+
+      const autoItems = allowAutoApply && !suppressAutoFix
+        ? items.filter((item) => item.kind === "word" && item.distance === 1)
+        : [];
+      if (autoItems.length > 0) {
+        const correctedQuery = applySuggestions(queryText, autoItems);
+        if (correctedQuery !== queryText) {
+          const currentSettings = getSettings();
+          const fixed = await searchSession.search(correctedQuery, searchOptions(currentSettings));
+          if (closed || myRunId !== searchRunId || !fixed || fixed.cancelled) return;
+          const applied = { items: autoItems, typedText: queryText.trim(), correctedQuery };
+          renderResults(fixed, queryText.trim(), { autoApplied: applied });
+          if ((fixed.missing || []).length > 0) {
+            void loadSuggestions(fixed, myRunId, correctedQuery, { allowAutoApply: false });
+          }
+          return;
+        }
+      }
+
       suggestionItems = items;
       statusState.suggestions = items;
       renderStatus();
@@ -867,12 +904,24 @@ export function createSearchWindow({
   }
 
   function acceptSuggestions() {
-    if (suggestionItems.length === 0) return false;
-    const next = applySuggestions(input.value, suggestionItems);
+    const combined = [...(autoApplied?.items || []), ...suggestionItems];
+    if (combined.length === 0) return false;
+    const next = applySuggestions(input.value, combined);
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     if (next === input.value) return true;
     input.value = next;
     void runSearch(next);
+    input.focus();
+    return true;
+  }
+
+  function revertAutoFix() {
+    if (!autoApplied) return false;
+    autoApplied = null;
+    suppressAutoFix = true;
+    void runSearch(input.value);
     input.focus();
     return true;
   }
@@ -915,6 +964,7 @@ export function createSearchWindow({
     const myRunId = ++searchRunId;
     loadingMore = false;
     suggestionItems = [];
+    autoApplied = null;
     const trimmed = queryText.trim();
     if (!trimmed) {
       searchSession.cancel();
@@ -931,7 +981,7 @@ export function createSearchWindow({
       inFlight = false;
       renderResults(response, trimmed);
       void completePinnedOpen(trimmed, response);
-      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId);
+      if ((response.missing || []).length > 0) void loadSuggestions(response, myRunId, queryText);
     } catch (error) {
       if (closed || myRunId !== searchRunId) return;
       inFlight = false;
@@ -981,6 +1031,8 @@ export function createSearchWindow({
     activeTerms = [];
     lastRendered = null;
     suggestionItems = [];
+    autoApplied = null;
+    suppressAutoFix = false;
     savedRows = buildSavedRows(
       settingsApi ? loadPinned(settingsApi) : [],
       storage ? loadRecent(storage, recentStorageKey) : [],
@@ -1044,6 +1096,7 @@ export function createSearchWindow({
     const row = savedRows[index];
     if (!row) return;
     pendingPinnedOpen = row.kind === "pinned" ? row.query : null;
+    suppressAutoFix = false;
     input.value = row.query;
     void runSearch(row.query);
     input.focus();
@@ -1094,6 +1147,7 @@ export function createSearchWindow({
     clearDebounce();
     cancelRefresh();
     pendingPinnedOpen = null;
+    suppressAutoFix = false;
     const text = input.value;
     if (!text.trim()) {
       void runSearch("");
@@ -1121,7 +1175,13 @@ export function createSearchWindow({
       return;
     }
 
-    if (event.key === "Tab" && !event.shiftKey && suggestionItems.length > 0) {
+    if (event.key === "Tab" && event.shiftKey && autoApplied) {
+      event.preventDefault();
+      revertAutoFix();
+      return;
+    }
+
+    if (event.key === "Tab" && !event.shiftKey && (autoApplied || suggestionItems.length > 0)) {
       event.preventDefault();
       acceptSuggestions();
       return;
