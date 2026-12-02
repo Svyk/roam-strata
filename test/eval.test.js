@@ -15,6 +15,17 @@ import {
   writeSnapshotFile,
 } from "../scripts/eval/export.mjs";
 import {
+  buildDisplayedLayout,
+  buildLiveSetupExpression,
+  findSubtreeHitRank,
+  formatLiveTable,
+  isHitInSubtree,
+  parseArgs as parseLiveArgs,
+  parseParaphraseQueries,
+  runLiveEval,
+  summarizeLiveOutcomes,
+} from "../scripts/eval/live.mjs";
+import {
   ORDER_VARIANTS,
   SCENARIO_NAMES,
   buildSnapshotGraph,
@@ -131,7 +142,9 @@ test("snapshot adapter implements the full spec §2 contract accurately", async 
     text: "Subnote verifying botanyfield calibration sample",
     pageTitle: "Botanical Archive",
     pageUid: "p-botany",
+    time: pulled.get(deepId).time,
   });
+  assert.equal(typeof pulled.get(deepId).time, "number");
   assert.deepEqual(pulled.get(pageId), {
     id: pageId,
     uid: "p-botany",
@@ -139,6 +152,7 @@ test("snapshot adapter implements the full spec §2 contract accurately", async 
     text: "Botanical Archive",
     pageTitle: "Botanical Archive",
     pageUid: "p-botany",
+    time: pulled.get(pageId).time,
   });
 });
 
@@ -683,4 +697,295 @@ test("v0.5 eval: snapshot adapter builds pageReferrers, and link + gist-date sce
   assert.equal(report.scenarios.length, 2);
   assert.ok(report.scenarios[0].metrics.successAt10 > 0.5, "link scenario finds linked targets via third pass");
   assert.ok(report.scenarios[1].metrics.successAt10 > 0.5, "gist-date scenario finds targets inside target month");
+});
+
+test("v0.6 eval: live.mjs argument parsing, paraphrase validation, subtree-4 hit matching, and displayed layout", () => {
+  const parsed = parseLiveArgs([
+    "--graph", "Readwisenotes",
+    "--file", "/tmp/paraphrase.json",
+    "--levels", "4",
+    "--subtree-depth", "4",
+    "--json",
+  ]);
+  assert.equal(parsed.graph, "Readwisenotes");
+  assert.equal(parsed.file, "/tmp/paraphrase.json");
+  assert.equal(parsed.levels, 4);
+  assert.equal(parsed.subtreeDepth, 4);
+  assert.equal(parsed.json, true);
+  assert.throws(() => parseLiveArgs(["--unknown"]));
+  assert.throws(() => parseLiveArgs(["--levels", "0"]));
+
+  assert.deepEqual(
+    parseParaphraseQueries(JSON.stringify([{ targetUid: "u1", query: "how to sleep better" }])),
+    [{ targetUid: "u1", query: "how to sleep better" }],
+  );
+  assert.deepEqual(
+    parseParaphraseQueries({ queries: [{ targetUid: "u2", query: "morning light" }] }),
+    [{ targetUid: "u2", query: "morning light" }],
+  );
+  assert.throws(() => parseParaphraseQueries("[{}]"), /Invalid paraphrase entry/);
+
+  // Tree: 1 (root) -> 2 (target) -> 3 (d1) -> 4 (d2) -> 5 (d3) -> 6 (d4) -> 7 (d5)
+  const parents = new Map([[2, 1], [3, 2], [4, 3], [5, 4], [6, 5], [7, 6]]);
+  const uidToId = new Map([
+    ["u-root", 1],
+    ["u-target", 2],
+    ["u-d1", 3],
+    ["u-d2", 4],
+    ["u-d3", 5],
+    ["u-d4", 6],
+    ["u-d5", 7],
+  ]);
+  assert.equal(isHitInSubtree(2, 2, parents, 4), true, "depth 0 (target itself)");
+  assert.equal(isHitInSubtree(3, 2, parents, 4), true, "depth 1");
+  assert.equal(isHitInSubtree(6, 2, parents, 4), true, "depth 4");
+  assert.equal(isHitInSubtree(7, 2, parents, 4), false, "depth 5 is outside 4 levels");
+  assert.equal(isHitInSubtree(1, 2, parents, 4), false, "ancestor of target is not inside target subtree");
+  assert.equal(findSubtreeHitRank(["u-root", "u-d5", "u-d4"], "u-target", uidToId, parents, 4), 3);
+
+  // Displayed layout: Strata 1..10, then deduped meaning (up to 10), then Strata 11+
+  const strata12 = Array.from({ length: 12 }, (_, i) => `s${i + 1}`);
+  const sem12 = ["s2", ...Array.from({ length: 12 }, (_, i) => `m${i + 1}`)]; // s2 already in top 10
+  const layout = buildDisplayedLayout(strata12, sem12);
+  assert.deepEqual(layout.slice(0, 10), strata12.slice(0, 10));
+  assert.deepEqual(layout.slice(10, 20), Array.from({ length: 10 }, (_, i) => `m${i + 1}`));
+  assert.deepEqual(layout.slice(20), ["s11", "s12"]);
+
+  // Fewer than 10 Strata rows: Strata rows, then meaning rows
+  assert.deepEqual(buildDisplayedLayout(["s1", "s2"], ["s1", "m1", "m2"]), ["s1", "s2", "m1", "m2"]);
+
+  const summary = summarizeLiveOutcomes([
+    { strataRank: null, semanticRank: 1, layoutRank: 1, strataMs: 5, semanticMs: 900, layoutMs: 905, meaningAvailable: true },
+    { strataRank: 2, semanticRank: 4, layoutRank: 2, strataMs: 10, semanticMs: 850, layoutMs: 860, meaningAvailable: true },
+  ]);
+  assert.equal(summary.strata.successAt10, 0.5);
+  assert.equal(summary.semantic.successAt1, 0.5);
+  assert.equal(summary.layout.successAt10, 1);
+  const table = formatLiveTable({
+    scenario: "paraphrase",
+    graph: "TestGraph",
+    config: { queries: 2, levels: 4, subtreeDepth: 4 },
+    modes: { strata: summary.strata, semantic: summary.semantic, layout: summary.layout },
+    unavailableCount: 0,
+  });
+  assert.ok(table.includes("strata") && table.includes("semantic") && table.includes("layout"));
+  assert.ok(table.includes("S@1") && table.includes("S@10") && table.includes("MRR"));
+});
+
+test("v0.6 eval: runLiveEval executes built extension.js over mock CDP, scores strata/semantic/layout, and restores globals on unload", async () => {
+  const bundleCode = await readFile(resolve(rootPath, "extension.js"), "utf8");
+  const previousWindow = globalThis.window;
+  const previousCreateObjectURL = URL.createObjectURL;
+  const previousRevokeObjectURL = URL.revokeObjectURL;
+
+  const originalTool = { name: "ExistingStrata", version: "existing" };
+  const revokedUrls = [];
+  const fakeWindow = {
+    __ROAM_STRATA_VERSION: "existing-version",
+    RoamExtensionTools: { "roam-strata": originalTool },
+    roamAlphaAPI: {
+      graph: { name: "MockLiveGraph" },
+      data: {
+        semanticSearchEnabled: { nonBooleanTruthy: true },
+        async: {
+          fast: {
+            async q(query, ...inputs) {
+              if (query.includes(":block/children")) {
+                // 1 (page) -> 2 (target) -> 3 (d1) -> 4 (d2) -> 5 (d3) -> 6 (d4) -> 7 (d5)
+                return [[2, 1], [3, 2], [4, 3], [5, 4], [6, 5], [7, 6]];
+              }
+              if (query.includes(":block/refs")) return [];
+              if (query.includes(":node/title ?title")) return [[1, "Sleep Guide"]];
+              if (query.includes("(count ?p)")) return [[1]];
+              if (query.includes("[?e :block/uid ?u]")) {
+                const map = new Map([
+                  ["pg-1", 1],
+                  ["u-target", 2],
+                  ["u-d1", 3],
+                  ["u-d2", 4],
+                  ["u-d3", 5],
+                  ["u-d4", 6],
+                  ["u-d5", 7],
+                ]);
+                return (inputs[0] || []).filter((u) => map.has(u)).map((u) => [u, map.get(u)]);
+              }
+              if (query.includes(":block/string ?s") && inputs.length === 0) {
+                return [
+                  [2, "melatonin circadian target"],
+                  [6, "depth four leaf note"],
+                  [7, "depth five leaf note"],
+                ];
+              }
+              if (typeof inputs[0] === "string") {
+                const re = new RegExp(inputs[0].replace(/^\(\?i\)/, ""), "i");
+                if (query.includes(":node/title")) {
+                  return re.test("Sleep Guide") ? [[1, "Sleep Guide", 100]] : [];
+                }
+                const blocks = [
+                  [2, "melatonin circadian target", 100],
+                  [6, "depth four leaf note", 100],
+                  [7, "depth five leaf note", 100],
+                ];
+                return blocks.filter(([, s]) => re.test(s));
+              }
+              return [];
+            },
+          },
+          async pull_many(_pattern, ids) {
+            const byId = new Map([
+              [1, { ":db/id": 1, ":block/uid": "pg-1", ":node/title": "Sleep Guide", ":edit/time": 100 }],
+              [2, { ":db/id": 2, ":block/uid": "u-target", ":block/string": "melatonin circadian target", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
+              [3, { ":db/id": 3, ":block/uid": "u-d1", ":block/string": "level 1", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
+              [4, { ":db/id": 4, ":block/uid": "u-d2", ":block/string": "level 2", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
+              [5, { ":db/id": 5, ":block/uid": "u-d3", ":block/string": "level 3", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
+              [6, { ":db/id": 6, ":block/uid": "u-d4", ":block/string": "depth four leaf note", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
+              [7, { ":db/id": 7, ":block/uid": "u-d5", ":block/string": "depth five leaf note", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
+            ]);
+            return ids.map((id) => byId.get(id) ?? null);
+          },
+          async semanticSearch(arg) {
+            // Paraphrase query returns depth-4 child (counts as hit!) after depth-5 child (outside 4 levels!)
+            if (arg["search-str"].includes("rest")) {
+              return [
+                { type: "block", uid: "u-d5", topUids: ["u-d5"] },
+                { type: "chunk", uid: "u-d4", topUids: ["u-d4", "u-d1"] },
+              ];
+            }
+            return [{ type: "block", uid: "u-target", topUids: ["u-target"] }];
+          },
+        },
+      },
+    },
+  };
+
+  // Fake Blob URL backed by a Node-importable data: URL containing the real extension.js bundle
+  const blobRegistry = new Map();
+  let blobSeq = 0;
+  URL.createObjectURL = () => {
+    const url = `data:text/javascript;base64,${Buffer.from(bundleCode, "utf8").toString("base64")}#eval=${++blobSeq}`;
+    blobRegistry.set(url, true);
+    return url;
+  };
+  URL.revokeObjectURL = (url) => {
+    revokedUrls.push(url);
+    blobRegistry.delete(url);
+  };
+
+  // Mock CDP WebSocket that evaluates expressions in our fakeWindow context
+  const objects = new Map();
+  let objSeq = 0;
+  class MockCdpWebSocket {
+    constructor() {
+      this.listeners = new Map();
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    async send(raw) {
+      const msg = JSON.parse(raw);
+      try {
+        let result;
+        if (msg.method === "Runtime.evaluate") {
+          const val = await eval(msg.params.expression);
+          if (msg.params.returnByValue) {
+            result = { result: { value: val } };
+          } else {
+            const oid = `obj-${++objSeq}`;
+            objects.set(oid, val);
+            result = { result: { objectId: oid } };
+          }
+        } else if (msg.method === "Runtime.callFunctionOn") {
+          const target = objects.get(msg.params.objectId);
+          const fn = eval(`(${msg.params.functionDeclaration})`);
+          const args = (msg.params.arguments || []).map((a) => a.value);
+          const val = await fn.apply(target, args);
+          result = { result: { value: val } };
+        } else if (msg.method === "Runtime.releaseObject") {
+          objects.delete(msg.params.objectId);
+          result = {};
+        }
+        this.emit("message", { data: JSON.stringify({ id: msg.id, result }) });
+      } catch (err) {
+        this.emit("message", {
+          data: JSON.stringify({
+            id: msg.id,
+            result: { exceptionDetails: { text: String(err?.message || err) } },
+          }),
+        });
+      }
+    }
+    close() {}
+  }
+
+  globalThis.window = fakeWindow;
+  try {
+    const report = await runLiveEval({
+      graphName: "MockLiveGraph",
+      queries: [
+        { targetUid: "u-target", query: "how to rest well" }, // 0 Strata rows, semantic hits u-d4 (depth 4) at rank 2 -> layout rank 2!
+        { targetUid: "u-target", query: "melatonin circadian" }, // Strata rank 1, semantic rank 1, layout rank 1
+      ],
+      bundleCode,
+      fetchImpl: async () => ({
+        ok: true,
+        async json() {
+          return [{ type: "page", title: "MockLiveGraph - Roam", webSocketDebuggerUrl: "ws://mock" }];
+        },
+      }),
+      wsImpl: MockCdpWebSocket,
+    });
+
+    assert.equal(report.graph, "MockLiveGraph");
+    assert.equal(report.config.queries, 2);
+    assert.equal(report.unavailableCount, 0);
+    // Query 1: strata=null, semantic=2 (u-d5 at depth 5 ignored, u-d4 at depth 4 counts!), layout=2
+    // Query 2: strata=1, semantic=1, layout=1
+    assert.equal(report.modes.strata.successAt1, 0.5);
+    assert.equal(report.modes.strata.successAt10, 0.5);
+    assert.equal(report.modes.semantic.successAt1, 0.5);
+    assert.equal(report.modes.semantic.successAt10, 1);
+    assert.equal(report.modes.semantic.mrr, 0.75);
+    assert.equal(report.modes.layout.successAt1, 0.5);
+    assert.equal(report.modes.layout.successAt10, 1);
+    assert.equal(report.modes.layout.mrr, 0.75);
+
+    // Globals restored & Blob URL revoked after teardown
+    assert.equal(fakeWindow.__ROAM_STRATA_VERSION, "existing-version");
+    assert.equal(fakeWindow.RoamExtensionTools["roam-strata"], originalTool);
+    assert.equal("__STRATA_TEST__" in fakeWindow, false);
+    assert.equal(revokedUrls.length, 1);
+    assert.equal(objects.size, 0);
+    assert.ok(buildLiveSetupExpression("export default {}").includes("Strata: Search across blocks"));
+  } finally {
+    URL.createObjectURL = previousCreateObjectURL;
+    URL.revokeObjectURL = previousRevokeObjectURL;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+test("v0.6 eval: run.mjs supports --scenarios paraphrase with --paraphrase <file> and subtree-4 matching", async () => {
+  assert.throws(
+    () => parseArgs(["--snapshot", "x.json", "--scenarios", "paraphrase"]),
+    /requires --paraphrase/,
+  );
+  const okArgs = parseArgs(["--snapshot", "x.json", "--scenarios", "paraphrase", "--paraphrase", "p.json"]);
+  assert.deepEqual(okArgs.scenarios, ["paraphrase"]);
+  assert.equal(okArgs.paraphrase, "p.json");
+
+  const report = await evaluateScenarios(fixtureSnapshot, {
+    scenarios: ["paraphrase"],
+    paraphraseQueries: [
+      { targetUid: "p-botany", query: "botanyfield" },
+    ],
+  });
+  assert.equal(report.scenarios.length, 1);
+  assert.equal(report.scenarios[0].name, "paraphrase");
+  assert.equal(report.scenarios[0].metrics.count, 1);
+  assert.equal(report.scenarios[0].metrics.successAt10, 1, "hit inside p-botany subtree within 4 levels counts");
 });
