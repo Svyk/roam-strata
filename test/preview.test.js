@@ -806,3 +806,47 @@ test("v0.4: preview highlights pattern stems and mounts extra evidence matching 
   assert.equal(env.highlights.get("strata-t1").ranges.length, 1);
   controller.destroy();
 });
+
+test("v0.5: preview labels extra evidence reached via a page link as 'on a linked page'", async () => {
+  const env = createHighlightTestEnv();
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ uid, el }) {
+          if (uid === "b1") {
+            el.append(createTextNode("Consult [[Cardiology]]", 100));
+          } else if (uid === "ev-link") {
+            el.append(createTextNode("Statin reduces apoB", 200));
+          }
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+
+  const controller = createPreviewController({
+    roamApi,
+    mountEl: env.mountEl,
+    scrollEl: env.scrollEl,
+    counterEl: env.counterEl,
+    delayMs: 5,
+    doc: env.doc,
+    win: env.win,
+  });
+
+  controller.show(
+    {
+      uid: "b1",
+      isPage: false,
+      viaPageLink: true,
+      evidence: [{ uid: "ev-link", mark: 2, terms: ["statin"], viaRef: false, viaPageLink: true }],
+    },
+    ["consult", "statin"],
+  );
+  await wait(30);
+
+  const label = env.mountEl.children.find((c) => c.className === "strata-preview-extra")?.children?.[0];
+  assert.equal(label?.textContent, "on a linked page");
+  controller.destroy();
+});

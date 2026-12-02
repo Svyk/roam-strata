@@ -7,6 +7,7 @@ export const SETTING_IDS = Object.freeze({
   reveal: "reveal",
   wordForms: "word-forms",
   searchLog: "search-log",
+  followPageLinks: "follow-page-links",
 });
 
 export const SETTING_DEFAULTS = Object.freeze({
@@ -18,6 +19,7 @@ export const SETTING_DEFAULTS = Object.freeze({
   reveal: true,
   wordForms: true,
   searchLog: false,
+  followPageLinks: true,
 });
 
 export const LEVEL_MIN = 2;
@@ -87,6 +89,7 @@ export function readSettings(extensionAPI) {
   const rawReveal = get(SETTING_IDS.reveal);
   const rawWordForms = get(SETTING_IDS.wordForms);
   const rawSearchLog = get(SETTING_IDS.searchLog);
+  const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
 
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
@@ -97,6 +100,7 @@ export function readSettings(extensionAPI) {
     reveal: rawReveal == null ? SETTING_DEFAULTS.reveal : Boolean(rawReveal),
     wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
     searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
+    followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks),
   };
 }
 
@@ -126,6 +130,9 @@ export async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.searchLog) == null) {
     await extensionAPI.settings.set(SETTING_IDS.searchLog, SETTING_DEFAULTS.searchLog);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.followPageLinks) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.followPageLinks, SETTING_DEFAULTS.followPageLinks);
   }
 }
 
@@ -195,6 +202,14 @@ export function createSettingsPanel() {
         id: SETTING_IDS.searchLog,
         name: "Keep a private search log",
         description: "Record anonymous search counts and open ranks in this browser only. No query text, block ids or titles are stored.",
+        action: {
+          type: "switch",
+        },
+      },
+      {
+        id: SETTING_IDS.followPageLinks,
+        name: "Follow page links",
+        description: "Also find words across non-daily pages linked with [[Page]] (up to 50 links), after exact and word-form results.",
         action: {
           type: "switch",
         },

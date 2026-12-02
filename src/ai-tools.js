@@ -17,7 +17,7 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  "Roam's search matches one block at a time. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Use strata_search when concepts span parents, children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a branch, in:[[Page]] to scope to a branch. Evidence has levels_down, via_reference and quality (3 whole word, 2 start, 1 inside). Zero total returns closest (merged near misses for 3+ words); weak 3+ word matches (<50 pts) return groups (each without one word). 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions offers other fixes. levels 2 to 8; limit 1 to 25 (10). word_form results follow exact ones; form_total counts them.";
+  'Strata finds where words meet across a block and the blocks under it (block refs count 1 level down), ranked by distance: 1000 pts at mark 0, 100 at 1, 10 at 2, mark 3 = 1 point. Syntax: "phrase", -word, [[Page]]/#tag, -[[Page]], in:[[Page]], and local time filters after:/before:/during:YYYY[-MM[-DD]] or last:Nd/Nw/Nm (window: {from,to}). Results list exact, then word_form (form_total), then via_page_link across non-daily [[Page]] links (link_total). Evidence carries levels_down, via_reference, via_page_link, quality (3 whole, 2 start, 1 inside). Zero total returns closest (3+ words); weak 3+ word matches (<50 pts) return groups. 1-edit typos auto-fix (corrected; autocorrect: false disables); suggestions lists other fixes. levels 2-8; limit 1-25 (10).';
 
 const ALLOWED_PARAMS = new Set(["query", "levels", "limit", "autocorrect"]);
 
@@ -88,6 +88,7 @@ function validateArgs(args) {
 function formatResult(item) {
   return {
     ...(item.wordForm ? { word_form: true } : {}),
+    ...(item.viaPageLink ? { via_page_link: true } : {}),
     uid: item.uid,
     type: item.isPage ? "page" : "block",
     page: clipText(item.pageTitle),
@@ -100,6 +101,7 @@ function formatResult(item) {
       levels_down: ev.mark,
       terms: (ev.terms || []).map((t) => (isPatternTerm(t) ? t.pattern : t)),
       via_reference: Boolean(ev.viaRef),
+      ...(ev.viaPageLink ? { via_page_link: true } : {}),
       quality: ev.quality ?? null,
     })),
   };
@@ -115,7 +117,7 @@ function createSearchTool(runtime) {
       properties: {
         query: {
           type: "string",
-          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, and in:[[Page]] to search one page only.',
+          description: 'Search words, "exact phrases", -excluded terms, [[Page]] or #tag links, -[[Page]] to leave out a page and what it references, in:[[Page]] to scope to a page, and time filters after:/before:/during:/last:.',
         },
         levels: {
           type: "integer",
@@ -150,13 +152,21 @@ function createSearchTool(runtime) {
       try {
         const settings = typeof runtime.getSettings === "function"
           ? runtime.getSettings()
-          : { levels: 4, searchCode: false, followRefs: true, hiddenBranches: [], wordForms: true };
+          : {
+            levels: 4,
+            searchCode: false,
+            followRefs: true,
+            followPageLinks: true,
+            hiddenBranches: [],
+            wordForms: true,
+          };
         const levels = checked.levels ?? settings.levels;
         const session = runtime.getSession();
         const response = await session.search(checked.query, {
           maxLevels: levels,
           searchCode: settings.searchCode,
           followRefs: settings.followRefs ?? true,
+          followPageLinks: settings.followPageLinks ?? true,
           hiddenBranches: settings.hiddenBranches ?? [],
           wordForms: settings.wordForms ?? true,
           autocorrect: checked.autocorrect,
@@ -183,6 +193,7 @@ function createSearchTool(runtime) {
           levels,
           total,
           form_total: isClosest ? 0 : (response.formTotal ?? 0),
+          link_total: isClosest ? 0 : (response.linkTotal ?? 0),
           missing: [...(response.missingTerms || [])],
           scopes: [...(response.scopes || [])],
           hidden: [...(response.hidden || [])],
@@ -190,6 +201,9 @@ function createSearchTool(runtime) {
           suggestions,
           results: isClosest ? [] : response.results.map(formatResult),
         };
+        if (response.window) {
+          payload.window = { from: response.window.from, to: response.window.to };
+        }
         if (response.query.refInclude?.length > 0) payload.query.refs = [...response.query.refInclude];
         if (response.query.refExclude?.length > 0) payload.query.exclude_refs = [...response.query.refExclude];
         if (response.missingScopes?.length > 0) {

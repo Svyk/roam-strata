@@ -12,6 +12,8 @@ const UNITS_BY_MARK = [
 
 const POINTS_DIVISOR = 100_000;
 
+export const LINK_FAN_IN = 50;
+
 export function unitsForMark(mark) {
   if (mark >= 0 && mark < UNITS_BY_MARK.length) return UNITS_BY_MARK[mark];
   return Math.max(1, Math.round(10 ** (8 - mark)));
@@ -72,9 +74,11 @@ function makeCounter(childrenOf, memo) {
   return count;
 }
 
-function buildBucket(hits, parentsOf, maxLevels, qualityOf) {
+function buildBucket(hits, parentsOf, maxLevels, qualityOf, pageLinkParentsOf = null) {
   const best = new Map();
   const source = new Map();
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+  const usedLink = hasPageLinks ? new Map() : null;
   // Best match quality first, then descending id, makes evidence deterministic
   // while preserving the <= m early stop across cycles and shared parents.
   const ordered = [...hits].sort((a, b) => (qualityOf(b) - qualityOf(a)) || (b - a));
@@ -89,30 +93,73 @@ function buildBucket(hits, parentsOf, maxLevels, qualityOf) {
     if (existingHit !== undefined && existingHit <= 0) continue;
     best.set(hit, 0);
     source.set(hit, hit);
+    if (hasPageLinks) usedLink.set(hit, false);
     if (maxLevels <= 0) continue;
 
-    const queue = [hit, 0];
+    if (!hasPageLinks) {
+      const queue = [hit, 0];
+      let head = 0;
+      while (head < queue.length) {
+        const node = queue[head++];
+        const nextMark = queue[head++] + 1;
+        const parents = parentsOf(node);
+        if (!parents || parents.length === 0) continue;
+        for (let p = 0; p < parents.length; p += 1) {
+          const parent = parents[p];
+          if (parent === undefined) continue;
+          const existing = best.get(parent);
+          if (existing !== undefined && existing <= nextMark) continue;
+          best.set(parent, nextMark);
+          source.set(parent, hit);
+          if (nextMark < maxLevels) {
+            queue.push(parent, nextMark);
+          }
+        }
+      }
+      continue;
+    }
+
+    const queue = [hit, 0, false];
     let head = 0;
+    const relax = (parent, nextMark, nextUsedLink) => {
+      if (parent === undefined) return;
+      const existing = best.get(parent);
+      if (existing !== undefined) {
+        if (existing < nextMark) return;
+        if (existing === nextMark) {
+          if (source.get(parent) === hit && usedLink.get(parent) === true && !nextUsedLink) {
+            usedLink.set(parent, false);
+            if (nextMark < maxLevels) queue.push(parent, nextMark, false);
+          }
+          return;
+        }
+      }
+      best.set(parent, nextMark);
+      source.set(parent, hit);
+      usedLink.set(parent, nextUsedLink);
+      if (nextMark < maxLevels) queue.push(parent, nextMark, nextUsedLink);
+    };
+
     while (head < queue.length) {
       const node = queue[head++];
       const nextMark = queue[head++] + 1;
+      const nodeUsedLink = queue[head++];
       const parents = parentsOf(node);
-      if (!parents || parents.length === 0) continue;
-      for (let p = 0; p < parents.length; p += 1) {
-        const parent = parents[p];
-        if (parent === undefined) continue;
-        const existing = best.get(parent);
-        if (existing !== undefined && existing <= nextMark) continue;
-        best.set(parent, nextMark);
-        source.set(parent, hit);
-        if (nextMark < maxLevels) {
-          queue.push(parent, nextMark);
+      if (parents && parents.length > 0) {
+        for (let p = 0; p < parents.length; p += 1) {
+          relax(parents[p], nextMark, nodeUsedLink);
+        }
+      }
+      const linkParents = pageLinkParentsOf(node);
+      if (linkParents && linkParents.length > 0) {
+        for (let p = 0; p < linkParents.length; p += 1) {
+          relax(linkParents[p], nextMark, true);
         }
       }
     }
   }
 
-  return { best, source, hitCount };
+  return { best, source, usedLink, hitCount };
 }
 
 function isViaRef(resultId, evidenceId, mark, parentOf) {
@@ -129,6 +176,7 @@ export function rank({
   excludeHits = [],
   parentsOf,
   parentOf,
+  pageLinkParentsOf = null,
   maxLevels = 4,
   skip = null,
   excludedNodes = null,
@@ -152,6 +200,16 @@ export function rank({
       const parent = realParentOf(id);
       return parent === undefined ? [] : [parent];
     };
+  const hasPageLinks = typeof pageLinkParentsOf === "function";
+  const allParentsOf = hasPageLinks
+    ? (id) => {
+      const base = resolveParents(id);
+      const links = pageLinkParentsOf(id);
+      if (!links || links.length === 0) return base;
+      if (!base || base.length === 0) return links;
+      return [...base, ...links];
+    }
+    : resolveParents;
 
   const termCount = includeHits.length;
   const hasSkip = skip && skip.size > 0;
@@ -185,7 +243,13 @@ export function rank({
   const buckets = new Array(termCount);
   let smallestIndex = 0;
   for (let i = 0; i < termCount; i += 1) {
-    buckets[i] = buildBucket(cleanedInclude[i], resolveParents, maxLevels, qualityOfTerm[i]);
+    buckets[i] = buildBucket(
+      cleanedInclude[i],
+      resolveParents,
+      maxLevels,
+      qualityOfTerm[i],
+      hasPageLinks ? pageLinkParentsOf : null,
+    );
     if (buckets[i].best.size < buckets[smallestIndex].best.size) {
       smallestIndex = i;
     }
@@ -196,7 +260,7 @@ export function rank({
     if (!raw || raw.length === 0) continue;
     const kept = hasDrop ? raw.filter((id) => !dropHit(id)) : [...raw];
     if (kept.length > 0) {
-      excludeBuckets.push(buildBucket(kept, resolveParents, maxLevels, () => 0).best);
+      excludeBuckets.push(buildBucket(kept, allParentsOf, maxLevels, () => 0).best);
     }
   }
 
@@ -276,7 +340,7 @@ export function rank({
   const maxBelow = new Map();
   for (let i = 0; i < byUnits.length; i += 1) {
     const { id, units } = byUnits[i];
-    const parents = resolveParents(id);
+    const parents = allParentsOf(id);
     if (!parents || parents.length === 0) continue;
     const stack = [];
     for (let p = 0; p < parents.length; p += 1) {
@@ -287,7 +351,7 @@ export function rank({
     }
     while (stack.length > 0) {
       const cur = stack.pop();
-      const curParents = resolveParents(cur);
+      const curParents = allParentsOf(cur);
       if (!curParents || curParents.length === 0) continue;
       for (let p = 0; p < curParents.length; p += 1) {
         const parent = curParents[p];
@@ -307,12 +371,24 @@ export function rank({
     const bestBelow = maxBelow.get(candidate.id);
     if (bestBelow !== undefined && bestBelow > candidate.units) continue;
     const viaRef = new Array(termCount);
+    const viaPageLink = hasPageLinks ? new Array(termCount) : null;
     for (let t = 0; t < termCount; t += 1) {
-      viaRef[t] = isViaRef(candidate.id, candidate.evidence[t], candidate.marks[t], realParentOf);
+      const viaNonTree = isViaRef(candidate.id, candidate.evidence[t], candidate.marks[t], realParentOf);
+      if (!viaNonTree) {
+        viaRef[t] = false;
+        if (viaPageLink) viaPageLink[t] = false;
+      } else if (hasPageLinks && buckets[t].usedLink.get(candidate.id)) {
+        viaRef[t] = false;
+        viaPageLink[t] = true;
+      } else {
+        viaRef[t] = true;
+        if (viaPageLink) viaPageLink[t] = false;
+      }
     }
     results.push({
       ...candidate,
       viaRef,
+      ...(viaPageLink ? { viaPageLink } : {}),
     });
   }
 

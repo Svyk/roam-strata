@@ -6,6 +6,7 @@ import { createRoamDataAdapter, escapeTermPattern } from "../src/roam-data.js";
 import {
   createSearchSession,
   DEFAULT_WORD_COUNTS_TTL_MS,
+  LINK_FAN_IN,
   matchQuality,
   mergeNearMissRuns,
   WEAK_POINTS,
@@ -56,9 +57,19 @@ function createFakeOutline(initialNodes, initialRefs = []) {
       stats.buildIndexCalls += 1;
       const clonedRefs = new Map();
       for (const [k, v] of referrers) clonedRefs.set(k, [...v]);
+      const pageReferrers = new Map();
+      for (const node of nodes.values()) {
+        if (node.isPage || !Array.isArray(node.refs)) continue;
+        for (const targetId of node.refs) {
+          if (!nodes.get(targetId)?.isPage) continue;
+          if (!pageReferrers.has(targetId)) pageReferrers.set(targetId, []);
+          pageReferrers.get(targetId).push(node.id);
+        }
+      }
       return {
         parents: new Map(parents),
         referrers: clonedRefs,
+        pageReferrers,
         codeBlocks: new Set(codeBlocks),
       };
     },
@@ -1263,8 +1274,14 @@ test("v0.3 in:[[Page]] searches one branch only, including a daily page with two
   assert.deepEqual(res.scopes, ["Garden"]);
 
   const both = await session.search("salt pepper in:[[Garden]]");
-  assert.equal(both.total, 0, "the daily page is outside the scope even though both tag blocks are in it");
+  assert.equal(both.exactTotal, 0, "the daily page is outside the scope even though both tag blocks are in it");
+  assert.equal(uids(both).includes("pg2"), false, "daily page outside scope is never returned");
+  assert.deepEqual(uids(both), ["b12"], "b12 inside scope reaches salt on [[Garden]] via page link");
+  assert.equal(both.linkTotal, 1);
   assert.deepEqual(both.missing, []);
+
+  const bothNoLinks = await session.search("salt pepper in:[[Garden]]", { followPageLinks: false });
+  assert.equal(bothNoLinks.total, 0);
 });
 
 test("v0.3 an unresolved scope returns nothing and names the missing page", async () => {
@@ -2404,4 +2421,308 @@ test("v0.4.1 autocorrect and suggest: words with raw hits anywhere (filtered by 
   const dist2 = await session.search("ezetmbe");
   assert.deepEqual(dist2.corrected, {});
   assert.deepEqual((await session.suggest(dist2.query)).suggestions, { ezetmbe: "ezetimibe" });
+});
+
+test("v0.5 roam-data buildIndex queries page refs once, skips childless pages, and enforces LINK_FAN_IN = 50", async () => {
+  assert.equal(LINK_FAN_IN, 50);
+  const queries = [];
+  // Page 1 has a child and 50 referrers (linkable).
+  // Page 2 has a child and 51 referrers (over cap -> excluded).
+  // Page 3 has NO children and 2 referrers (childless -> excluded).
+  const pageRefRows = [];
+  for (let i = 0; i < 50; i += 1) pageRefRows.push([1000 + i, 1]);
+  for (let i = 0; i < 51; i += 1) pageRefRows.push([2000 + i, 2]);
+  pageRefRows.push([3000, 3], [3001, 3]);
+
+  const fakeApi = {
+    data: {
+      async: {
+        fast: {
+          async q(query) {
+            queries.push(query);
+            if (query.includes(":block/children")) return [[10, 1], [20, 2]];
+            if (query.includes("[?x :block/string]")) return [[99, 10]];
+            if (query.includes("[?p :node/title]")) return pageRefRows;
+            return [];
+          },
+        },
+        async pull_many() {
+          return [];
+        },
+      },
+    },
+  };
+
+  const adapter = createRoamDataAdapter(fakeApi, { yieldTurn: () => Promise.resolve() });
+  const index = await adapter.buildIndex();
+  assert.equal(
+    queries.filter((q) => q.includes(":block/refs") && q.includes(":node/title")).length,
+    1,
+    "page-refs query runs once per buildIndex",
+  );
+  assert.equal(index.pageReferrers.get(1)?.length, 50);
+  assert.equal(index.pageReferrers.has(2), false, "51 linking blocks exceeds LINK_FAN_IN");
+  assert.equal(index.pageReferrers.has(3), false, "childless page is excluded");
+});
+
+test("v0.5 page links: pass order (exact -> forms -> link-only), linkability rules, filtering, weak/near-miss, and followPageLinks off", async () => {
+  const nodes = [
+    // Exact + forms page
+    { id: 1, uid: "pg-main", text: "Clinic", isPage: true },
+    { id: 2, uid: "b-exact", text: "consult statins ezetimibe", parentId: 1 },
+    { id: 3, uid: "b-form", text: "consult statin ezetimibe", parentId: 1 },
+
+    // Linkable page (non-daily, has children, <= 50 links)
+    { id: 10, uid: "pg-cardio", text: "Cardiology", isPage: true },
+    { id: 11, uid: "b-c1", text: "statins reduce apoB", parentId: 10 },
+    { id: 12, uid: "b-c2", text: "ezetimibe blocks uptake", parentId: 11 },
+    { id: 13, uid: "b-code", text: "```js\nconst rarecode = 1;\n```", parentId: 10, isCode: true },
+
+    // Daily note page (NEVER linkable)
+    { id: 20, uid: "pg-daily", text: "December 1st, 2026", isPage: true },
+    { id: 21, uid: "b-d1", text: "statins ezetimibe daily", parentId: 20 },
+
+    // Empty page (0 children -> NEVER linkable)
+    { id: 30, uid: "pg-empty", text: "EmptyTopic", isPage: true },
+
+    // Over-cap page (51 linking blocks -> NEVER linkable)
+    { id: 40, uid: "pg-hub", text: "HubTopic", isPage: true },
+    { id: 41, uid: "b-h1", text: "statins hubword", parentId: 40 },
+
+    // Linking blocks on Journal page
+    { id: 50, uid: "pg-journal", text: "Journal", isPage: true },
+    { id: 51, uid: "b-link-ok", text: "consult [[Cardiology]] today", parentId: 50, refs: [10] },
+    { id: 52, uid: "b-link-daily", text: "consult [[December 1st, 2026]]", parentId: 50, refs: [20] },
+    { id: 53, uid: "b-link-empty", text: "consult [[EmptyTopic]]", parentId: 50, refs: [30] },
+    { id: 54, uid: "b-link-code", text: "consult [[Cardiology]] codecheck", parentId: 50, refs: [10] },
+    { id: 55, uid: "b-link-excl", text: "consult [[Cardiology]] banword", parentId: 50, refs: [10] },
+
+    // Hidden branch page linking Cardiology
+    { id: 60, uid: "pg-secret", text: "Secret", isPage: true },
+    { id: 61, uid: "b-secret-link", text: "consult [[Cardiology]] hidden", parentId: 60, refs: [10] },
+  ];
+  for (let i = 0; i < 51; i += 1) {
+    nodes.push({
+      id: 1000 + i,
+      uid: `b-hub-${i}`,
+      text: i === 0 ? "consult [[HubTopic]] fanout" : `ref [[HubTopic]] ${i}`,
+      parentId: 50,
+      refs: [40],
+    });
+  }
+
+  const outline = createFakeOutline(nodes);
+  const session = newSession(outline);
+
+  // 1. Exact -> forms -> link-only ordering; daily/empty/over-cap never linked; hidden branch excluded.
+  const res = await session.search("consult statins ezetimibe", {
+    hiddenBranches: ["Secret"],
+    limit: 2,
+  });
+  assert.equal(res.exactTotal, 1);
+  assert.equal(res.formTotal, 1);
+  assert.equal(res.linkTotal, 3); // b-link-ok, b-link-code, b-link-excl (b-secret-link hidden, b-link-daily not linked)
+  assert.equal(res.total, 5);
+  assert.deepEqual(res.results.map((r) => [r.uid, Boolean(r.wordForm), Boolean(r.viaPageLink)]), [
+    ["b-exact", false, false],
+    ["b-form", true, false],
+  ]);
+
+  // Paging via loadMore carries link-only results and linkTotal cleanly.
+  const page2 = await res.loadMore(10);
+  assert.equal(page2.linkTotal, 3);
+  assert.equal(page2.results.length, 3);
+  assert.ok(page2.results.every((r) => r.viaPageLink === true && !r.wordForm));
+  assert.equal(page2.results.some((r) => r.uid === "b-link-daily"), false, "daily page is never linkable");
+  assert.equal(page2.results.some((r) => r.uid === "b-secret-link"), false, "hidden branch excluded from link pass");
+  const linkRow = page2.results.find((r) => r.uid === "b-link-ok");
+  assert.ok(linkRow.evidence.every((ev) => ev.viaPageLink === true && ev.viaRef === false));
+
+  // revealPlan skips viaPageLink evidence.
+  const rev = await session.revealPlan(linkRow.uid, linkRow.evidence);
+  assert.deepEqual(rev, { ancestors: [], toExpand: [] });
+
+  // 2. Exact & forms passes are 100% identical with followPageLinks on vs off.
+  const off = await session.search("consult statins ezetimibe", {
+    hiddenBranches: ["Secret"],
+    followPageLinks: false,
+  });
+  assert.equal(off.exactTotal, 1);
+  assert.equal(off.formTotal, 1);
+  assert.equal(off.linkTotal, 0);
+  assert.deepEqual(uids(off), ["b-exact", "b-form"]);
+
+  // 3. Over-cap page (51 links) is not linkable.
+  const overCap = await session.search("fanout hubword");
+  assert.equal(overCap.total, 0);
+  assert.equal(overCap.linkTotal, 0);
+
+  // 4. Code-block skip applies to link pass.
+  const codeSkip = await session.search("codecheck rarecode", { searchCode: false });
+  assert.equal(codeSkip.total, 0);
+  const codeIncluded = await session.search("codecheck rarecode", { searchCode: true });
+  assert.deepEqual(uids(codeIncluded), ["b-link-code"]);
+  assert.equal(codeIncluded.linkTotal, 1);
+
+  // 5. Exclusions (-word, -[[Page]]) and scopes (in:[[Page]]) apply to link pass.
+  const exclWord = await session.search("consult statins ezetimibe -banword", { hiddenBranches: ["Secret"] });
+  assert.equal(uids(exclWord).includes("b-link-excl"), false);
+  const scoped = await session.search("consult statins ezetimibe in:[[Journal]]");
+  assert.equal(scoped.exactTotal, 0);
+  assert.equal(scoped.linkTotal, 0, "evidence on [[Cardiology]] is outside in:[[Journal]] scope");
+  const scopedBoth = await session.search("consult statins ezetimibe in:[[Journal]] in:[[Cardiology]]", {
+    hiddenBranches: ["Secret"],
+  });
+  assert.equal(scopedBoth.linkTotal, 3);
+
+  // 6. Weak-match groups & zero-result near misses consider all 3 passes:
+  // A link-only hit >= 50 pts (mark 0 + mark 2 + mark 3 = 1011 pts) is NOT weak and NOT zero-result!
+  const linkOnlyStrong = await session.search("today statins ezetimibe");
+  assert.equal(linkOnlyStrong.exactTotal, 0);
+  assert.equal(linkOnlyStrong.formTotal, 0);
+  assert.equal(linkOnlyStrong.linkTotal, 1);
+  assert.equal(linkOnlyStrong.closest, false);
+  assert.equal(linkOnlyStrong.weak, false);
+  assert.deepEqual(linkOnlyStrong.groups, []);
+  assert.deepEqual(uids(linkOnlyStrong), ["b-link-ok"]);
+});
+
+test("v0.5 page links: weak link-only hit (<50 pts) triggers weak groups rather than zero-result near misses", async () => {
+  // Deep chain so link-only result has points < 50 (e.g. marks 2, 2, 3 -> 21 pts):
+  // Page 1 -> b2 (parent) -> b3 (links [[P10]] and has word1? No: b2 has child b3(word1) and child b4(links [[P10]] -> c11(word2) -> c12(word3)))
+  // At b2: word1 mark 1 (100) would be >= 50, so put word1 at mark 2 (b2 -> b3 -> b3a(word1)),
+  // and link at b2 -> b4(links [[P10]] -> c11(word2), c12(word3)):
+  // marks at b2: word1=2 (10), word2=3 (1), word3=3 (1) -> 12 points (< 50)!
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Root", isPage: true },
+    { id: 2, uid: "b2", text: "umbrella", parentId: 1 },
+    { id: 3, uid: "b3", text: "mid", parentId: 2 },
+    { id: 4, uid: "b4", text: "alpha leaf", parentId: 3 },
+    { id: 5, uid: "b5", text: "see [[Topic]]", parentId: 2, refs: [10] },
+    { id: 10, uid: "pg10", text: "Topic", isPage: true },
+    { id: 11, uid: "b11", text: "beta note", parentId: 10 },
+    { id: 12, uid: "b12", text: "gamma note", parentId: 10 },
+    { id: 20, uid: "pg20", text: "Other", isPage: true },
+    { id: 21, uid: "b21", text: "alpha beta pair", parentId: 20 },
+  ]);
+  const session = newSession(outline);
+  const res = await session.search("alpha beta gamma");
+  assert.equal(res.exactTotal, 0);
+  assert.equal(res.linkTotal, 1);
+  assert.equal(res.results[0].uid, "b2");
+  assert.ok(res.results[0].points < WEAK_POINTS);
+  assert.equal(res.closest, false);
+  assert.equal(res.weak, true);
+  assert.ok(res.groups.length >= 1, "weak groups build around a weak link-only hit");
+  assert.ok(res.groups.some((g) => g.without === "gamma" && g.results.some((r) => r.uid === "b21")));
+});
+
+test("v0.5 time filters: local timezone pinning, newest evidence time, daily note date, all passes, groups, and near misses", async () => {
+  const pst = -480;
+  const clock = () => Date.parse("2026-12-01T20:00:00.000Z"); // 2026-12-01 12:00 PST
+  const oct20 = Date.parse("2026-10-20T20:00:00.000Z");
+  const nov01UtcEarly = Date.parse("2026-11-01T07:30:00.000Z"); // Oct 31 23:30 PST!
+  const nov15 = Date.parse("2026-11-15T20:00:00.000Z");
+
+  const outline = createFakeOutline([
+    // Non-daily page with mixed evidence times (old parent + Nov child -> newest time is Nov 15)
+    { id: 1, uid: "pg1", text: "Notes", isPage: true, time: oct20 },
+    { id: 2, uid: "b-mixed", text: "pepper old", parentId: 1, time: oct20 },
+    { id: 3, uid: "b-mixed-child", text: "salt recent", parentId: 2, time: nov15 },
+
+    // Block edited right before Nov 1 midnight PST (Oct 31 23:30 PST = Nov 1 07:30 UTC)
+    { id: 4, uid: "b-tz-edge", text: "pepper salt boundary", parentId: 1, time: nov01UtcEarly },
+
+    // Daily note page inside Nov 2026 whose block has time 0 / old edit time -> STILL passes via daily date!
+    { id: 10, uid: "pg-daily-nov", text: "November 10th, 2026", isPage: true, time: oct20 },
+    { id: 11, uid: "b-daily-nov", text: "pepper salt daily", parentId: 10, time: oct20 },
+
+    // Daily note page outside Nov 2026 (Oct 5) with old edit time -> fails during:2026-11
+    { id: 12, uid: "pg-daily-oct", text: "October 5th, 2026", isPage: true, time: oct20 },
+    { id: 13, uid: "b-daily-oct", text: "pepper salt octdaily", parentId: 12, time: oct20 },
+
+    // Word-form hit in Nov vs Oct
+    { id: 14, uid: "b-form-nov", text: "peppers salted", parentId: 1, time: nov15 },
+    { id: 15, uid: "b-form-oct", text: "peppers salted old", parentId: 1, time: oct20 },
+
+    // Linkable page for link pass time filtering
+    { id: 20, uid: "pg-spice", text: "Spices", isPage: true, time: oct20 },
+    { id: 21, uid: "b-spice-salt", text: "salt crystal", parentId: 20, time: nov15 },
+    { id: 22, uid: "b-link-nov", text: "pepper [[Spices]] link", parentId: 1, refs: [20], time: oct20 },
+
+    // Near-miss / weak-group candidates: one in Nov, one in Oct
+    { id: 30, uid: "b-grp-nov", text: "quartz basalt nov", parentId: 1, time: nov15 },
+    { id: 31, uid: "b-grp-oct", text: "quartz basalt oct", parentId: 1, time: oct20 },
+
+    // Weak 3-word match (<50 pts: marks 2, 2, 2 -> 30 pts) edited in Nov
+    { id: 40, uid: "b-weak-root", text: "geology shelf", parentId: 1, time: oct20 },
+    { id: 41, uid: "b-weak-a", text: "branch a", parentId: 40, time: oct20 },
+    { id: 42, uid: "b-weak-a1", text: "quartz shard", parentId: 41, time: nov15 },
+    { id: 43, uid: "b-weak-b", text: "branch b", parentId: 40, time: oct20 },
+    { id: 44, uid: "b-weak-b1", text: "basalt pebble", parentId: 43, time: oct20 },
+    { id: 45, uid: "b-weak-c", text: "branch c", parentId: 40, time: oct20 },
+    { id: 46, uid: "b-weak-c1", text: "obsidian flake", parentId: 45, time: oct20 },
+  ]);
+
+  const session = createSearchSession({
+    adapter: outline.adapter,
+    now: clock,
+    tzOffsetMinutes: pst,
+    yieldTurn: () => Promise.resolve(),
+  });
+
+  // 1. during:2026-11 in PST:
+  //    - b-mixed passes (newest evidence b-mixed-child is Nov 15)
+  //    - b-daily-nov passes (daily page date Nov 10, 2026)
+  //    - b-form-nov passes (forms pass)
+  //    - b-link-nov passes (link pass, evidence b-spice-salt edited Nov 15)
+  //    - b-tz-edge FAILS in PST (Oct 31 23:30 PST)
+  //    - b-daily-oct, b-form-oct FAIL
+  const nov = await session.search("pepper salt during:2026-11");
+  assert.deepEqual(nov.window, {
+    from: "2026-11-01",
+    to: "2026-12-01",
+    fromMs: Date.parse("2026-11-01T08:00:00.000Z"),
+    toMs: Date.parse("2026-12-01T08:00:00.000Z"),
+    label: "Nov 2026",
+  });
+  assert.equal(uids(nov).includes("b-mixed"), true);
+  assert.equal(uids(nov).includes("b-daily-nov"), true);
+  assert.equal(uids(nov).includes("b-form-nov"), true);
+  assert.equal(uids(nov).includes("b-link-nov"), true);
+  assert.equal(uids(nov).includes("b-tz-edge"), false, "Oct 31 23:30 PST is outside Nov 2026 in PST");
+  assert.equal(uids(nov).includes("b-daily-oct"), false);
+  assert.equal(uids(nov).includes("b-form-oct"), false);
+
+  // Same query pinned to UTC (tzOffsetMinutes: 0): b-tz-edge (Nov 1 07:30 UTC) PASSES!
+  const novUtc = await session.search("pepper salt during:2026-11", { tzOffsetMinutes: 0 });
+  assert.equal(uids(novUtc).includes("b-tz-edge"), true, "Nov 1 07:30 UTC is inside Nov 2026 in UTC");
+
+  // 2. last:30d from 2026-12-01 PST -> [2026-11-01, 2026-12-02)
+  const last30 = await session.search("pepper salt last:30d");
+  assert.equal(last30.window.from, "2026-11-01");
+  assert.equal(last30.window.to, "2026-12-02");
+  assert.equal(last30.window.label, "last 30 days");
+  assert.equal(uids(last30).includes("b-mixed"), true);
+  assert.equal(uids(last30).includes("b-daily-oct"), false);
+
+  // 3. Time filter applies to zero-result near misses (closest) too.
+  const closeNov = await session.search("quartz basalt granite during:2026-11", { autocorrect: false });
+  assert.equal(closeNov.closest, true);
+  assert.deepEqual(uids(closeNov), ["b-grp-nov", "b-weak-root"]);
+  assert.equal(uids(closeNov).includes("b-grp-oct"), false);
+
+  // 4. Time filter applies to weak-match groups too.
+  const weakNov = await session.search("quartz basalt obsidian during:2026-11", { autocorrect: false });
+  assert.equal(weakNov.weak, true);
+  assert.deepEqual(uids(weakNov), ["b-weak-root"]);
+  const groupUids = weakNov.groups.flatMap((g) => g.results.map((r) => r.uid));
+  assert.equal(groupUids.includes("b-grp-nov"), true, "Nov group candidate passes during:2026-11");
+  assert.equal(groupUids.includes("b-grp-oct"), false, "Oct group candidate is filtered out of weak groups");
+
+  // 5. Bad date is ignored and listed while valid search still runs.
+  const badDate = await session.search("quartz basalt after:2026-13");
+  assert.equal(badDate.window, null);
+  assert.deepEqual(badDate.query.ignored, ["after:2026-13"]);
+  assert.ok(badDate.total >= 2);
 });
