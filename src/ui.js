@@ -4,6 +4,7 @@ import {
   recordOpen as recordFrecencyOpen,
   saveFrecency,
 } from "./frecency.js";
+import { createSearchLogger, logKey } from "./log.js";
 import { createPreviewController } from "./preview.js";
 import { applySuggestions } from "./query.js";
 import {
@@ -129,10 +130,16 @@ export function createSearchWindow({
   settingsApi = null,
   graphName = "",
   reveal = null,
+  searchLogger = null,
 }) {
   const settings = getSettings();
   const recentStorageKey = recentKey(graphName);
   const opensStorageKey = frecencyKey(graphName);
+  const logger = searchLogger || createSearchLogger({
+    storage,
+    key: logKey(graphName),
+    isEnabled: () => Boolean(getSettings().searchLog),
+  });
 
   const dialog = doc.createElement("dialog");
   dialog.className = "strata-root";
@@ -422,14 +429,20 @@ export function createSearchWindow({
       return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
     }
     if (index < results.length) {
-      return { kind: "result", el: rowElements[index], result: results[index] };
+      return { kind: "result", el: rowElements[index], result: results[index], rank: index + 1, fromGroup: false };
     }
     if (hasMore && index === results.length) {
       return { kind: "more", el: moreRowEl };
     }
     const groupIdx = index - results.length - (hasMore ? 1 : 0);
     if (groupIdx >= 0 && groupIdx < groupResults.length) {
-      return { kind: "result", el: groupRowElements[groupIdx], result: groupResults[groupIdx] };
+      return {
+        kind: "result",
+        el: groupRowElements[groupIdx],
+        result: groupResults[groupIdx],
+        rank: results.length + groupIdx + 1,
+        fromGroup: true,
+      };
     }
     return null;
   }
@@ -481,9 +494,10 @@ export function createSearchWindow({
     return uids;
   }
 
-  function openEvidence(ev, sidebar, rowTerms = activeTerms) {
+  function openEvidence(ev, sidebar, rowTerms = activeTerms, meta = {}) {
     noteOpen(ev.uid);
     noteRecent();
+    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
     const terms = [...rowTerms];
     openTarget(roamApi, { uid: ev.uid, isPage: false }, sidebar);
     const flash = !sidebar && revealEnabled();
@@ -493,10 +507,11 @@ export function createSearchWindow({
 
   // Unfold plan and flash run only for the main window. The unfold path is computed
   // before close() because closing clears the outline caches it walks.
-  async function openResult(result, sidebar) {
+  async function openResult(result, sidebar, meta = {}) {
     if (opening) return;
     noteOpen(result.uid);
     noteRecent();
+    logger.noteOpen({ rank: meta.rank ?? null, sidebar: Boolean(sidebar), fromGroup: Boolean(meta.fromGroup) });
     const plan = !sidebar && revealEnabled()
       ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...(result.terms || activeTerms)] }
       : null;
@@ -520,8 +535,9 @@ export function createSearchWindow({
     if (plan) reveal.start(plan);
   }
 
-  function createRowElement(result, indexOrGetter) {
+  function createRowElement(result, indexOrGetter, { fromGroup = false, getRank = null } = {}) {
     const getIndex = typeof indexOrGetter === "function" ? indexOrGetter : () => indexOrGetter;
+    const resolveRank = typeof getRank === "function" ? getRank : () => getIndex() + 1;
     const row = doc.createElement("div");
     row.className = "strata-row";
     row.setAttribute("role", "option");
@@ -574,7 +590,7 @@ export function createSearchWindow({
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openEvidence(ev, event.shiftKey, rowTerms);
+          openEvidence(ev, event.shiftKey, rowTerms, { rank: resolveRank(), fromGroup });
         });
         row.append(evEl);
       }
@@ -593,7 +609,7 @@ export function createSearchWindow({
 
     row.addEventListener("click", (event) => {
       if (!result?.uid) return;
-      void openResult(result, event.shiftKey);
+      void openResult(result, event.shiftKey, { rank: resolveRank(), fromGroup });
     });
 
     return row;
@@ -751,7 +767,11 @@ export function createSearchWindow({
       for (const item of group.results || []) {
         const gIdx = groupResults.length;
         groupResults.push(item);
-        const rowEl = createRowElement(item, () => results.length + (hasMore ? 1 : 0) + gIdx);
+        const rowEl = createRowElement(
+          item,
+          () => results.length + (hasMore ? 1 : 0) + gIdx,
+          { fromGroup: true, getRank: () => results.length + gIdx + 1 },
+        );
         groupRowElements.push(rowEl);
         section.append(rowEl);
       }
@@ -818,10 +838,27 @@ export function createSearchWindow({
     }
 
     if (response.total === 0 && responseGroups.length === 0) {
+      logger.noteSearch({
+        query: response.query,
+        total: 0,
+        exactTotal: 0,
+        formTotal: 0,
+        weak: Boolean(response.weak),
+        corrected: Boolean(applied),
+      });
       setQueryStatus({ ...queryStatusFor(response, 0, 0), autoApplied: applied });
       renderEmptyMessage(missingReason(response));
       return;
     }
+
+    logger.noteSearch({
+      query: response.query,
+      total: response.total,
+      exactTotal: response.exactTotal,
+      formTotal: response.formTotal || 0,
+      weak: Boolean(response.weak),
+      corrected: Boolean(applied),
+    });
 
     setQueryStatus({
       ...queryStatusFor(response, response.total, responseGroups.length),
@@ -1245,13 +1282,14 @@ export function createSearchWindow({
         const ref = selected.isPage ? `[[${selected.text}]]` : `((${selected.uid}))`;
         noteOpen(selected.uid);
         noteRecent();
+        logger.noteCopy();
         void copyText(doc, win, ref, () => closed).then((ok) => {
           if (ok && !closed) flashMessage("Copied");
         });
         return;
       }
 
-      void openResult(selected, event.shiftKey);
+      void openResult(selected, event.shiftKey, { rank: chosen.rank, fromGroup: chosen.fromGroup });
     }
   }
 
@@ -1262,6 +1300,7 @@ export function createSearchWindow({
     clearDebounce();
     clearCopyTimer();
     cancelRefresh();
+    logger.flush();
     searchSession.clearAllCaches();
     preview?.destroy();
     dialog.remove();

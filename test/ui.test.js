@@ -1771,3 +1771,52 @@ test("v0.4 auto-apply: distance-2 suggestions keep offer behavior and click on r
   assert.equal(findByClass(clickRevert.handle.dialog, "strata-revert").length, 0);
   clickRevert.handle.close();
 });
+
+test("v0.4 private log: UI records open rank, openedFromGroup, sidebar, copy and close without storing query text", async () => {
+  const storage = fakeStorage();
+  const env = openWindow({
+    storage,
+    settings: { searchLog: true },
+    respond: () => ({
+      cancelled: false,
+      query: makeQuery({ include: ["alpha", "beta", "sauna"], exclude: [], ignored: [] }),
+      levels: 4,
+      total: 1,
+      exactTotal: 1,
+      formTotal: 0,
+      weak: true,
+      missing: [],
+      missingTerms: [],
+      results: [makeItem("ex1", "alpha beta sauna weak", { points: 20 })],
+      groups: [
+        {
+          without: "sauna",
+          termIndex: 2,
+          results: [{ ...makeItem("gr1", "alpha beta strong", { points: 2000 }), without: "sauna", terms: ["alpha", "beta", "sauna"] }],
+        },
+      ],
+      hasMore: false,
+      loadMore: async () => ({ cancelled: false, results: [], hasMore: false, total: 1 }),
+    }),
+  });
+
+  await runQuery(env, "alpha beta sauna");
+  // Move to rank 2 (the group row) and open in sidebar
+  env.key({ key: "ArrowDown" });
+  env.key({ key: "Enter", shiftKey: true });
+  await flush();
+
+  const raw = storage.getItem("strata:log:G");
+  assert.ok(raw, "log written on open");
+  assert.equal(raw.includes("alpha"), false);
+  assert.equal(raw.includes("sauna"), false);
+  assert.equal(raw.includes("gr1"), false);
+  const entries = JSON.parse(raw);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].opened, true);
+  assert.equal(entries[0].openedRank, 2);
+  assert.equal(entries[0].openedFromGroup, true);
+  assert.equal(entries[0].sidebar, true);
+  assert.equal(entries[0].weak, true);
+  env.handle.close();
+});
