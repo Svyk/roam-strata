@@ -262,6 +262,7 @@ test("v0.3.1: stemTerm strips the first applicable ending and keeps the word whe
     ["planning", "plan"],
     ["running", "runn"],
     ["seeing", "seeing"],
+    ["agreeing", "agree"],
     ["stopped", "stop"],
     ["walked", "walk"],
     ["need", "need"],

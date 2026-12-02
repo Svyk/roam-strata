@@ -1743,6 +1743,8 @@ test("v0.3.1 word forms: the exact entry is derived with the stem's fetch time a
   const outline = formsOutline();
   const session = newSession(outline, { now: () => clock, termTtlMs: 100 });
   clock = 10;
+  await session.search("search");
+  clock = 60;
   await session.search("searches");
   clock = 109;
   await session.search("searches", { wordForms: false });
@@ -1752,7 +1754,7 @@ test("v0.3.1 word forms: the exact entry is derived with the stem's fetch time a
   assert.deepEqual(outline.stats.scanCalls, ["search", "searches"], "the derived entry expired with the stem scan");
 
   const racing = formsOutline();
-  const racingSession = newSession(racing);
+  const racingSession = newSession(racing, { isWindowOpen: () => true });
   racing.setScanHook(async () => {
     racing.setScanHook(null);
     racingSession.clearAllCaches();
@@ -1760,6 +1762,23 @@ test("v0.3.1 word forms: the exact entry is derived with the stem's fetch time a
   await racingSession.search("searches", { standalone: true });
   await racingSession.search("searches", { wordForms: false, standalone: true });
   assert.deepEqual(racing.stats.scanCalls, ["search", "searches"], "nothing was cached across the epoch change");
+});
+
+test("v0.3.1 word forms: a run cancelled after a cached stem scans nothing more", async () => {
+  const outline = formsOutline();
+  const bare = {
+    ...outline.adapter,
+    async scanTerm(term) {
+      const full = await outline.adapter.scanTerm(term);
+      return { blocks: full.blocks, pages: full.pages };
+    },
+  };
+  const session = createSearchSession({ adapter: bare, yieldTurn: () => Promise.resolve() });
+  await session.search("search");
+  let checks = 0;
+  const res = await session.search("searches", { isCancelled: () => (checks += 1) >= 3 });
+  assert.equal(res.cancelled, true);
+  assert.deepEqual(outline.stats.scanCalls, ["search"], "no exact scan was started for a cancelled run");
 });
 
 test("v0.3.1 word forms: an adapter without texts scans the exact word as well", async () => {
@@ -1824,14 +1843,14 @@ test("v0.3.1 word forms: exact results keep their order and forms-only results a
 test("v0.3.1 word forms: the forms pass ranks by recency from the stem scans and by quality against the stem", async () => {
   const outline = createFakeOutline([
     { id: 1, uid: "pg1", text: "Notes", isPage: true },
-    { id: 2, uid: "b2", text: "search old", parentId: 1, time: 1 },
-    { id: 3, uid: "b3", text: "search new", parentId: 1, time: 50 },
+    { id: 2, uid: "b2", text: "search old", parentId: 1, time: 50 },
+    { id: 3, uid: "b3", text: "search new", parentId: 1, time: 1 },
     { id: 4, uid: "b4", text: "research", parentId: 1, time: 99 },
     { id: 5, uid: "b5", text: "searching", parentId: 1, time: 1 },
   ]);
   const session = newSession(outline);
   const res = await session.search("searches", { frecency: false });
-  assert.deepEqual(uids(res), ["b3", "b2", "b5", "b4"]);
+  assert.deepEqual(uids(res), ["b2", "b3", "b5", "b4"]);
 });
 
 test("v0.3.1 word forms: near misses run only when both parts are empty", async () => {

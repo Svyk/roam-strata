@@ -1453,7 +1453,7 @@ test("v0.3.1 forms-only rows highlight their own terms and evidence lines use th
   const item = formItem("b2", "Searching the notes", {
     terms: ["notes", "search"],
     marks: [1, 0],
-    evidence: [{ uid: "e1", text: "all the notes", mark: 1, terms: ["notes"], viaRef: false }],
+    evidence: [{ uid: "e1", text: "all the notes while searching", mark: 1, terms: ["notes"], viaRef: false }],
   });
   const env = openWindow({
     respond: () => makeResponse(words("notes", "searches"), { results: [item], total: 1, exactTotal: 0, formTotal: 1 }),
@@ -1465,8 +1465,63 @@ test("v0.3.1 forms-only rows highlight their own terms and evidence lines use th
     ["strata-mark strata-t0", "notes"],
   ]);
   const evMarks = findByClass(findByClass(env.handle.dialog, "strata-evidence-text")[0], "strata-mark");
-  assert.deepEqual(evMarks.map((el) => [el.className, el.textContent]), [["strata-mark strata-t0", "notes"]]);
+  assert.deepEqual(evMarks.map((el) => [el.className, el.textContent]), [
+    ["strata-mark strata-t0", "notes"],
+    ["strata-mark strata-t1", "search"],
+  ]);
   env.handle.close();
+});
+
+test("v0.3.1 the preview highlights a forms-only row with its own terms", async () => {
+  const { doc, win } = createStubDom();
+  const highlights = new Map();
+  class StubHighlight {
+    constructor(...ranges) {
+      this.ranges = ranges;
+    }
+  }
+  win.CSS = { highlights };
+  win.Highlight = StubHighlight;
+  doc.createRange = () => {
+    const range = { getBoundingClientRect: () => ({ top: 100, height: 20 }) };
+    range.setStart = (node, offset) => { range.node = node; range.start = offset; };
+    range.setEnd = (node, offset) => { range.end = offset; };
+    return range;
+  };
+  const roamApi = {
+    ui: {
+      components: {
+        renderBlock({ el }) {
+          el.append({ nodeType: 3, data: "Searching the notes", textContent: "Searching the notes" });
+          return Promise.resolve();
+        },
+        unmountNode() {},
+      },
+    },
+  };
+  const item = formItem("b2", "Searching the notes", { terms: ["search"], marks: [0] });
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return makeResponse(words("searches"), { results: [item], total: 1, exactTotal: 0, formTotal: 1 });
+    },
+  };
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi,
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: true, followRefs: true }),
+  });
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = "searches";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const ranges = highlights.get("strata-t0")?.ranges ?? [];
+  assert.deepEqual(ranges.map((r) => r.node.data.slice(r.start, r.end)), ["Search"]);
+  handle.close();
 });
 
 test("v0.3.1 opening a forms-only result or its evidence line reveals with the item's terms", async () => {

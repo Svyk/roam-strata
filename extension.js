@@ -2380,7 +2380,7 @@ function createSearchSession({
   async function scanWithStem(word, stem, isCancelled) {
     const epoch = cacheEpoch;
     const stemScan = await scanWithCache(stem, isCancelled);
-    if (!stemScan) return null;
+    if (!stemScan || isCancelled()) return null;
     const cached = termCache.get(word);
     if (cached && now() - cached.fetchedAt < termTtlMs) {
       touch(cached);
