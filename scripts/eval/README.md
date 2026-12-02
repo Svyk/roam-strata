@@ -26,11 +26,26 @@ Ranking-order comparison:
 node scripts/eval/run.mjs --snapshot <file> [--queries 500] [--seed 1] [--levels 4] [--delete] [--json]
 ```
 
-Recall scenarios (`precise`, `gist`, `form`, `typo`, `intrusion`, `title`, `link`, `gist-date`):
+Recall scenarios (`precise`, `gist`, `form`, `typo`, `intrusion`, `title`, `link`, `gist-date`, plus external `paraphrase` with `--paraphrase <file>`):
 
 ```sh
 node scripts/eval/run.mjs --snapshot <file> --scenarios precise,gist,form,typo,intrusion,title,link,gist-date [--queries 200] [--seed 3] [--levels 4] [--delete] [--json]
 ```
+
+## 3. Live paraphrase evaluation over CDP (`live.mjs`)
+
+Runs an external JSON file of `[{ targetUid, query }]` paraphrase queries inside a live Roam Desktop page (where `roamAlphaAPI.data.async.semanticSearch` is available), injecting the built `extension.js` bundle from a Blob URL with an in-memory `extensionAPI` (`__test: true`) and unloading/restoring globals afterwards:
+
+```sh
+node scripts/eval/live.mjs --graph <GraphName> --file <paraphrase.json> [--levels 4] [--cdp http://127.0.0.1:9223] [--bundle extension.js] [--json]
+```
+
+Reports `S@1`, `S@10`, `MRR`, and median latency for:
+- `strata` (Strata rows only)
+- `semantic` (filtered Roam semantic hits only)
+- `layout` (Strata rows 1–10, then the `By meaning:` section, then Strata rows 11+)
+
+A hit counts when the row is the target or inside its subtree within 4 levels. Never writes graph text to disk; prints only metrics.
 
 ### Encrypted graphs (`Svy`)
 
