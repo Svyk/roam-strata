@@ -501,3 +501,37 @@ test("v0.3 strata_search returns did-you-mean suggestions and refs, and never us
   assert.deepEqual(refTypo.suggestions, { Recipe: "Recipes" });
   assert.deepEqual(refTypo.query.refs, ["Recipe"]);
 });
+
+test("v0.3.1 strata_search marks forms-only results with word_form, reports form_total and sums total", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "she searches daily", parentId: 1 },
+    { id: 3, uid: "b3", text: "search only here", parentId: 1 },
+  ];
+  const [tool] = createStrataExtensionTools({ runtime: makeRuntime(nodes), version: "0.3.1" }).tools;
+  const out = await tool.execute({ query: "searches" });
+  assert.equal(out.ok, true);
+  assert.equal(out.total, 2);
+  assert.equal(out.form_total, 1);
+  assert.deepEqual(out.results.map((r) => [r.uid, r.word_form]), [["b2", undefined], ["b3", true]]);
+  assert.equal("word_form" in out.results[0], false);
+
+  const [offTool] = createStrataExtensionTools({
+    runtime: makeRuntime(nodes, { levels: 4, searchCode: false, followRefs: true, wordForms: false }),
+    version: "0.3.1",
+  }).tools;
+  const off = await offTool.execute({ query: "searches" });
+  assert.equal(off.total, 1);
+  assert.equal(off.form_total, 0);
+  assert.deepEqual(off.results.map((r) => r.uid), ["b2"]);
+
+  const none = await tool.execute({ query: "zzzzqqq" });
+  assert.equal(none.form_total, 0, "form_total is always present");
+});
+
+test("v0.3.1 the guide mentions word_form and form_total and stays within its limit", () => {
+  const { guide } = createStrataExtensionTools({ runtime: null, version: "0.3.1" });
+  assert.ok(guide.length <= MAX_GUIDE_LENGTH);
+  assert.match(guide, /word_form/);
+  assert.match(guide, /form_total/);
+});

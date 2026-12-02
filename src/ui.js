@@ -248,6 +248,7 @@ export function createSearchWindow({
   let hasMore = false;
   let loadMoreFn = null;
   let moreRowEl = null;
+  let formsHeadingShown = false;
   let selectedIndex = -1;
   let statusState = { kind: "hint", text: HINT_TEXT };
   let mode = "results";
@@ -296,7 +297,7 @@ export function createSearchWindow({
 
     statusEl.className = "strata-status";
     statusEl.textContent = "";
-    const { legend, exclude, scopes, hidden, ignored, total, closest, suggestions } = statusState;
+    const { legend, exclude, scopes, hidden, ignored, total, formTotal, closest, suggestions } = statusState;
 
     for (let i = 0; i < legend.length; i += 1) {
       if (i > 0) statusEl.append(doc.createTextNode(" "));
@@ -307,9 +308,11 @@ export function createSearchWindow({
     }
 
     const prefix = legend.length > 0 ? " · " : "";
-    const countText = closest
+    const exactTotal = total - formTotal;
+    let countText = closest
       ? `${prefix}0 results · ${total} close`
-      : `${prefix}${total} ${total === 1 ? "result" : "results"}`;
+      : `${prefix}${exactTotal} ${exactTotal === 1 ? "result" : "results"}`;
+    if (!closest && formTotal > 0) countText += ` · ${formTotal} by word form`;
     statusEl.append(doc.createTextNode(countText));
 
     if (suggestions.length > 0) {
@@ -350,7 +353,7 @@ export function createSearchWindow({
     renderStatus();
   }
 
-  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, closest }) {
+  function setQueryStatus({ legend, exclude, scopes = [], hidden = [], ignored, total, formTotal = 0, closest }) {
     clearCopyTimer();
     statusState = {
       kind: "query",
@@ -360,6 +363,7 @@ export function createSearchWindow({
       hidden: [...hidden],
       ignored: [...ignored],
       total,
+      formTotal,
       closest: Boolean(closest),
       suggestions: [],
     };
@@ -425,7 +429,7 @@ export function createSearchWindow({
     }
 
     if (selectedIndex < results.length) {
-      preview?.show(results[selectedIndex], activeTerms);
+      preview?.show(results[selectedIndex], results[selectedIndex].terms || activeTerms);
     } else {
       preview?.clear();
     }
@@ -444,10 +448,10 @@ export function createSearchWindow({
     return uids;
   }
 
-  function openEvidence(ev, sidebar) {
+  function openEvidence(ev, sidebar, rowTerms = activeTerms) {
     noteOpen(ev.uid);
     noteRecent();
-    const terms = [...activeTerms];
+    const terms = [...rowTerms];
     openTarget(roamApi, { uid: ev.uid, isPage: false }, sidebar);
     const flash = !sidebar && revealEnabled();
     close();
@@ -461,7 +465,7 @@ export function createSearchWindow({
     noteOpen(result.uid);
     noteRecent();
     const plan = !sidebar && revealEnabled()
-      ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...activeTerms] }
+      ? { resultUid: result.uid, evidenceUids: evidenceUidsOf(result), terms: [...(result.terms || activeTerms)] }
       : null;
     const needsUnfold = Boolean(plan)
       && typeof searchSession.revealPlan === "function"
@@ -506,13 +510,14 @@ export function createSearchWindow({
       row.append(pathEl);
     }
 
+    const rowTerms = result.terms || activeTerms;
     const lineMaxLen = settings.preview ? 156 : 280;
     const evMaxLen = settings.preview ? 72 : 120;
 
     const lineEl = doc.createElement("div");
     lineEl.className = "strata-line";
-    const snippet = snippetWindow(result.text, activeTerms, lineMaxLen);
-    appendHighlighted(doc, lineEl, snippet, activeTerms);
+    const snippet = snippetWindow(result.text, rowTerms, lineMaxLen);
+    appendHighlighted(doc, lineEl, snippet, rowTerms);
     row.append(lineEl);
 
     if (result.evidence && result.evidence.length > 0) {
@@ -529,13 +534,13 @@ export function createSearchWindow({
         const evText = doc.createElement("span");
         evText.className = "strata-evidence-text";
         const evSnippet = snippetWindow(ev.text, ev.terms, evMaxLen);
-        appendHighlighted(doc, evText, evSnippet, activeTerms);
+        appendHighlighted(doc, evText, evSnippet, rowTerms);
 
         evEl.append(arrow, evText);
         evEl.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!ev?.uid) return;
-          openEvidence(ev, event.shiftKey);
+          openEvidence(ev, event.shiftKey, rowTerms);
         });
         row.append(evEl);
       }
@@ -558,6 +563,13 @@ export function createSearchWindow({
     });
 
     return row;
+  }
+
+  function createFormsHeading() {
+    const heading = doc.createElement("div");
+    heading.className = "strata-forms-heading";
+    heading.textContent = "Other word forms:";
+    return heading;
   }
 
   function renderMoreRow() {
@@ -598,6 +610,10 @@ export function createSearchWindow({
 
       const fragment = doc.createDocumentFragment();
       for (const item of next.results) {
+        if (item.wordForm && !formsHeadingShown) {
+          formsHeadingShown = true;
+          fragment.append(createFormsHeading());
+        }
         const idx = results.length;
         results.push(item);
         const rowEl = createRowElement(item, idx);
@@ -608,6 +624,7 @@ export function createSearchWindow({
       hasMore = next.hasMore;
       if (typeof next.total === "number" && statusState.kind === "query") {
         statusState.total = next.total;
+        if (typeof next.formTotal === "number") statusState.formTotal = next.formTotal;
         if (lastRendered) lastRendered.total = next.total;
         renderStatus();
       }
@@ -720,11 +737,15 @@ export function createSearchWindow({
       return;
     }
 
-    setQueryStatus(queryStatusFor(response, response.total, Boolean(response.closest)));
+    setQueryStatus({
+      ...queryStatusFor(response, response.total, Boolean(response.closest)),
+      formTotal: response.formTotal || 0,
+    });
 
     listEl.replaceChildren();
     rowElements = [];
     moreRowEl = null;
+    formsHeadingShown = false;
     selectedIndex = -1;
 
     const fragment = doc.createDocumentFragment();
@@ -738,6 +759,10 @@ export function createSearchWindow({
     }
 
     for (let i = 0; i < results.length; i += 1) {
+      if (results[i].wordForm && !formsHeadingShown) {
+        formsHeadingShown = true;
+        fragment.append(createFormsHeading());
+      }
       const rowEl = createRowElement(results[i], i);
       rowElements.push(rowEl);
       fragment.append(rowEl);
@@ -753,6 +778,7 @@ export function createSearchWindow({
       searchCode: currentSettings.searchCode,
       followRefs: currentSettings.followRefs,
       hiddenBranches: currentSettings.hiddenBranches ?? [],
+      wordForms: currentSettings.wordForms ?? true,
     };
   }
 

@@ -1698,3 +1698,305 @@ test("v0.3 a standalone search with an unresolved ref keeps its own titles; anot
   assert.equal(plain.total, 1);
   assert.equal((await session.suggest(unresolved.query, { standalone: true })).suggestions.Recipe, "Recipes");
 });
+
+function formsOutline() {
+  return createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "she searches daily", parentId: 1, time: 5 },
+    { id: 3, uid: "b3", text: "search only here", parentId: 1, time: 20 },
+    { id: 4, uid: "b4", text: "searching again", parentId: 1, time: 10 },
+    { id: 5, uid: "b5", text: "unrelated", parentId: 1 },
+  ]);
+}
+
+test("v0.3.1 word forms: exact results first, forms-only after them with their own terms and totals", async () => {
+  const outline = formsOutline();
+  const session = newSession(outline);
+  const res = await session.search("searches");
+  assert.deepEqual(uids(res), ["b2", "b3", "b4"]);
+  assert.equal(res.total, 3);
+  assert.equal(res.exactTotal, 1);
+  assert.equal(res.formTotal, 2);
+  assert.equal("wordForm" in res.results[0], false);
+  assert.equal("terms" in res.results[0], false);
+  assert.deepEqual(res.results.slice(1).map((r) => [r.wordForm, r.terms]), [[true, ["search"]], [true, ["search"]]]);
+  assert.deepEqual(res.terms, ["searches"]);
+});
+
+test("v0.3.1 word forms: one scanTerm call per stemmed word, the exact word is filtered out of the stem's hits", async () => {
+  const outline = formsOutline();
+  const session = newSession(outline);
+  await session.search("searches daily");
+  assert.deepEqual(outline.stats.scanCalls, ["search", "daily"]);
+  const again = await session.search("searches daily");
+  assert.deepEqual(outline.stats.scanCalls, ["search", "daily"], "both entries are cached");
+  assert.equal(again.exactTotal, 1);
+
+  const two = formsOutline();
+  const twoSession = newSession(two);
+  await twoSession.search("searches planning");
+  assert.deepEqual(two.stats.scanCalls, ["search", "plan"]);
+});
+
+test("v0.3.1 word forms: the exact entry is derived with the stem's fetch time and cached only in the same epoch", async () => {
+  let clock = 0;
+  const outline = formsOutline();
+  const session = newSession(outline, { now: () => clock, termTtlMs: 100 });
+  clock = 10;
+  await session.search("searches");
+  clock = 109;
+  await session.search("searches", { wordForms: false });
+  assert.deepEqual(outline.stats.scanCalls, ["search"], "the derived entry lives until the stem's fetch time + ttl");
+  clock = 111;
+  await session.search("searches", { wordForms: false });
+  assert.deepEqual(outline.stats.scanCalls, ["search", "searches"], "the derived entry expired with the stem scan");
+
+  const racing = formsOutline();
+  const racingSession = newSession(racing);
+  racing.setScanHook(async () => {
+    racing.setScanHook(null);
+    racingSession.clearAllCaches();
+  });
+  await racingSession.search("searches", { standalone: true });
+  await racingSession.search("searches", { wordForms: false, standalone: true });
+  assert.deepEqual(racing.stats.scanCalls, ["search", "searches"], "nothing was cached across the epoch change");
+});
+
+test("v0.3.1 word forms: an adapter without texts scans the exact word as well", async () => {
+  const outline = formsOutline();
+  const bare = {
+    ...outline.adapter,
+    async scanTerm(term) {
+      const full = await outline.adapter.scanTerm(term);
+      return { blocks: full.blocks, pages: full.pages };
+    },
+  };
+  const session = createSearchSession({ adapter: bare, yieldTurn: () => Promise.resolve() });
+  const res = await session.search("searches");
+  assert.deepEqual(outline.stats.scanCalls, ["search", "searches"]);
+  assert.deepEqual(uids(res), ["b2", "b4", "b3"], "without texts there is no quality or time, so the id breaks the tie");
+  assert.equal(res.exactTotal, 1);
+});
+
+test("v0.3.1 word forms: with the setting off the output equals the v0.3.0 output", async () => {
+  const outline = formsOutline();
+  const session = newSession(outline);
+  const off = await session.search("searches", { wordForms: false });
+  const quoted = await session.search('"searches"');
+  for (const key of ["total", "closest", "missing", "missingTerms", "missingFiltered", "terms", "hasMore", "hidden", "scopes"]) {
+    assert.deepEqual(off[key], quoted[key], key);
+  }
+  assert.deepEqual(off.results, quoted.results);
+  assert.deepEqual(uids(off), ["b2"]);
+  assert.equal(off.formTotal, 0);
+  assert.equal(off.exactTotal, 1);
+  assert.deepEqual(outline.stats.scanCalls, ["searches"]);
+  assert.equal(off.results.some((r) => "wordForm" in r || "terms" in r), false);
+});
+
+test("v0.3.1 word forms: quoted words and phrases are never stemmed", async () => {
+  const outline = formsOutline();
+  const session = newSession(outline);
+  const res = await session.search('"searches"');
+  assert.deepEqual(uids(res), ["b2"]);
+  assert.equal(res.formTotal, 0);
+  assert.deepEqual(outline.stats.scanCalls, ["searches"]);
+});
+
+test("v0.3.1 word forms: exact results keep their order and forms-only results are not repeated", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "searches one", parentId: 1, time: 1 },
+    { id: 3, uid: "b3", text: "searches two", parentId: 1, time: 9 },
+    { id: 4, uid: "b4", text: "search three", parentId: 1, time: 5 },
+    { id: 5, uid: "b5", text: "searching four searches", parentId: 1, time: 3 },
+  ]);
+  const session = newSession(outline);
+  const off = await session.search("searches", { wordForms: false });
+  const on = await session.search("searches");
+  assert.deepEqual(uids(on).slice(0, off.results.length), uids(off));
+  assert.deepEqual(uids(on), [...uids(off), "b4"]);
+  assert.equal(new Set(uids(on)).size, uids(on).length);
+  assert.equal(on.exactTotal, 3);
+  assert.equal(on.formTotal, 1);
+});
+
+test("v0.3.1 word forms: the forms pass ranks by recency from the stem scans and by quality against the stem", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "search old", parentId: 1, time: 1 },
+    { id: 3, uid: "b3", text: "search new", parentId: 1, time: 50 },
+    { id: 4, uid: "b4", text: "research", parentId: 1, time: 99 },
+    { id: 5, uid: "b5", text: "searching", parentId: 1, time: 1 },
+  ]);
+  const session = newSession(outline);
+  const res = await session.search("searches", { frecency: false });
+  assert.deepEqual(uids(res), ["b3", "b2", "b5", "b4"]);
+});
+
+test("v0.3.1 word forms: near misses run only when both parts are empty", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "salt and pepper", parentId: 1 },
+    { id: 3, uid: "b3", text: "steak house", parentId: 1 },
+  ]);
+  const session = newSession(outline);
+  const closest = await session.search("salt pepper steaks");
+  assert.equal(closest.closest, false, "the stem hits are real results, not near misses");
+  assert.deepEqual(uids(closest), ["pg1"]);
+  assert.equal(closest.results[0].wordForm, true);
+  assert.equal(closest.exactTotal, 0);
+  assert.equal(closest.formTotal, 1);
+
+  const nothing = await session.search("salt pepper zzzs");
+  assert.equal(nothing.closest, true);
+  assert.deepEqual(uids(nothing), ["b2"]);
+  assert.equal(nothing.exactTotal, 1);
+  assert.equal(nothing.formTotal, 0);
+  assert.equal("wordForm" in nothing.results[0], false);
+  assert.equal("terms" in nothing.results[0], false, "near-miss models keep the full needle list");
+});
+
+test("v0.3.1 word forms: a word with only stem hits is not missing and gets no suggestion", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Drugs", isPage: true },
+    { id: 2, uid: "b2", text: "statin therapy", parentId: 1 },
+  ]);
+  const session = newSession(outline);
+  const on = await session.search("statins therapy");
+  assert.deepEqual(on.missing, []);
+  assert.deepEqual(on.missingTerms, []);
+  assert.deepEqual(uids(on), ["b2"]);
+  assert.equal(on.formTotal, 1);
+  assert.deepEqual((await session.suggest(on.query)).suggestions, {});
+
+  const off = await session.search("statins therapy", { wordForms: false });
+  assert.deepEqual(off.missing, [0]);
+  assert.deepEqual(off.missingTerms, ["statins"]);
+});
+
+test("v0.3.1 word forms: missing is the intersection of exact and forms misses and drives suggestions and filtered words", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Drugs", isPage: true },
+    { id: 2, uid: "b2", text: "statin therapy", parentId: 1 },
+    { id: 3, uid: "pg2", text: "Garden", isPage: true },
+    { id: 4, uid: "b4", text: "tomato", parentId: 3 },
+  ]);
+  const session = newSession(outline);
+  const mixed = await session.search("statins zzqqxx");
+  assert.deepEqual(mixed.missing, [1]);
+  assert.deepEqual(mixed.missingTerms, ["zzqqxx"]);
+
+  const scoped = await session.search("statins in:[[Garden]]");
+  assert.deepEqual(scoped.missing, [0]);
+  assert.deepEqual(scoped.missingFiltered, [0], "the stem exists, but outside the scope");
+
+  const nearMiss = await session.search("statins therapy tomato");
+  assert.deepEqual(nearMiss.missing, []);
+});
+
+test("v0.3.1 word forms: hidden branches are reported when only a stem hit was hidden", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Private", isPage: true },
+    { id: 2, uid: "b2", text: "searching secrets", parentId: 1 },
+    { id: 3, uid: "pg2", text: "Open", isPage: true },
+    { id: 4, uid: "b4", text: "she searches", parentId: 3 },
+  ]);
+  const session = newSession(outline);
+  const res = await session.search("searches", { hiddenBranches: ["Private"] });
+  assert.deepEqual(uids(res), ["b4"]);
+  assert.deepEqual(res.hidden, ["Private"]);
+});
+
+test("v0.3.1 word forms: evidence of a forms-only result names the stems and the legend indices stay aligned", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "Dinner", parentId: 1 },
+    { id: 3, uid: "b3", text: "salting the steak", parentId: 2 },
+    { id: 4, uid: "b4", text: "grill steak", parentId: 2 },
+  ]);
+  const session = newSession(outline);
+  const res = await session.search("dinner salting steak");
+  assert.deepEqual(res.terms, ["dinner", "salting", "steak"]);
+  const [exact] = res.results;
+  assert.equal(exact.uid, "b2");
+  assert.equal("wordForm" in exact, false);
+  assert.deepEqual(exact.evidence.map((ev) => ev.terms), [["salting"], ["steak"]]);
+
+  const forms = await session.search("dinner salted steak");
+  const [item] = forms.results;
+  assert.equal(item.wordForm, true);
+  assert.deepEqual(item.terms, ["dinner", "salt", "steak"]);
+  assert.deepEqual(forms.terms, ["dinner", "salted", "steak"]);
+  assert.deepEqual(item.evidence.map((ev) => ev.terms).flat().sort(), ["salt", "steak"]);
+});
+
+test("v0.3.1 word forms: stem scans join the stale-index parent check", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Kitchen", isPage: true },
+    { id: 2, uid: "b2", text: "pepper steak", parentId: 1 },
+  ]);
+  const session = newSession(outline);
+  await session.search("pepper");
+  assert.equal(outline.stats.buildIndexCalls, 1);
+  outline.addNode({ id: 3, uid: "b3", text: "fresh rosemary", parentId: 2 });
+  const res = await session.search("pepper rosemarys");
+  assert.equal(outline.stats.buildIndexCalls, 2, "a stem hit with an unknown parent rebuilds the index");
+  assert.deepEqual(uids(res), ["b2"]);
+  assert.equal(res.formTotal, 1);
+});
+
+test("v0.3.1 word forms: loadMore counts dropped nodes per part and returns both totals", async () => {
+  const outline = createFakeOutline([
+    { id: 1, uid: "pg1", text: "Notes", isPage: true },
+    { id: 2, uid: "b2", text: "searches a", parentId: 1, time: 9 },
+    { id: 3, uid: "b3", text: "searches b", parentId: 1, time: 8 },
+    { id: 4, uid: "b4", text: "search c", parentId: 1, time: 7 },
+    { id: 5, uid: "b5", text: "search d ghost", parentId: 1, time: 6 },
+    { id: 6, uid: "b6", text: "search e", parentId: 1, time: 5 },
+  ]);
+  const ghosts = new Set([3, 5]);
+  const adapter = {
+    ...outline.adapter,
+    async pullNodes(ids) {
+      const map = await outline.adapter.pullNodes(ids);
+      for (const id of ghosts) map.delete(id);
+      return map;
+    },
+  };
+  const session = createSearchSession({ adapter, yieldTurn: () => Promise.resolve(), pageSize: 2 });
+  const first = await session.search("searches", { limit: 2 });
+  assert.deepEqual(uids(first), ["b2", "b4"]);
+  assert.equal(first.total, 4);
+  assert.equal(first.exactTotal, 1);
+  assert.equal(first.formTotal, 3);
+  const next = await first.loadMore(5);
+  assert.deepEqual(next.results.map((r) => r.uid), ["b6"]);
+  assert.equal(next.total, 3);
+  assert.equal(next.exactTotal, 1);
+  assert.equal(next.formTotal, 2);
+  assert.equal(next.results[0].wordForm, true);
+});
+
+test("v0.3.1 word forms: the empty response and its loadMore carry both totals at 0", async () => {
+  const outline = formsOutline();
+  const session = newSession(outline);
+  const empty = await session.search("   ");
+  assert.equal(empty.exactTotal, 0);
+  assert.equal(empty.formTotal, 0);
+  const more = await empty.loadMore();
+  assert.equal(more.exactTotal, 0);
+  assert.equal(more.formTotal, 0);
+  const noScope = await session.search("searches in:[[Nowhere]]");
+  assert.equal(noScope.exactTotal, 0);
+  assert.equal(noScope.formTotal, 0);
+});
+
+test("v0.3.1 word forms: uidsOnly lists the exact uids first, then the forms-only ones", async () => {
+  const outline = formsOutline();
+  const session = newSession(outline);
+  const lean = await session.search("searches", { uidsOnly: true, limit: 10 });
+  assert.deepEqual(lean.topUids, ["b2", "b3", "b4"]);
+  assert.equal(lean.total, 3);
+  assert.equal(lean.formTotal, 2);
+});

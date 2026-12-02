@@ -16,7 +16,7 @@ const TOOL_DESCRIPTION =
   "Search a block and the blocks under it for words spread across the outline, ranked by outline distance.";
 
 const GUIDE =
-  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Zero total: closest lists near misses for 3+ words, suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10).";
+  "Roam's own search only matches words inside one block. Strata finds where words meet across a block and the blocks under it (referenced blocks count one level down), ranked by outline distance: 1000 points per term at mark 0, 100 one level down, 10 two down, mark 3 = 1 point. Use strata_search when concepts live across a parent, its children, siblings or block references. Syntax: \"exact phrase\", -word, [[Page]] or #tag as a term, -[[Page]] to drop a whole branch, in:[[Page]] to search only that branch. Each evidence line has levels_down, via_reference and quality (3 whole word, 2 word start, 1 inside a word). Zero total: closest lists near misses for 3+ words, suggestions offers typo fixes. levels 2 to 8; limit 1 to 25 (10). word_form results match another form of a word and follow the exact ones; form_total counts them.";
 
 const ALLOWED_PARAMS = new Set(["query", "levels", "limit"]);
 
@@ -78,6 +78,7 @@ function validateArgs(args) {
 
 function formatResult(item) {
   return {
+    ...(item.wordForm ? { word_form: true } : {}),
     uid: item.uid,
     type: item.isPage ? "page" : "block",
     page: clipText(item.pageTitle),
@@ -135,7 +136,7 @@ function createSearchTool(runtime) {
       try {
         const settings = typeof runtime.getSettings === "function"
           ? runtime.getSettings()
-          : { levels: 4, searchCode: false, followRefs: true, hiddenBranches: [] };
+          : { levels: 4, searchCode: false, followRefs: true, hiddenBranches: [], wordForms: true };
         const levels = checked.levels ?? settings.levels;
         const session = runtime.getSession();
         const response = await session.search(checked.query, {
@@ -143,6 +144,7 @@ function createSearchTool(runtime) {
           searchCode: settings.searchCode,
           followRefs: settings.followRefs ?? true,
           hiddenBranches: settings.hiddenBranches ?? [],
+          wordForms: settings.wordForms ?? true,
           frecency: false,
           limit: checked.limit,
           standalone: true,
@@ -155,7 +157,7 @@ function createSearchTool(runtime) {
         }
 
         const isClosest = Boolean(response.closest);
-        const exactTotal = isClosest ? 0 : response.total;
+        const total = isClosest ? 0 : response.total;
         const payload = {
           ok: true,
           query: {
@@ -164,7 +166,8 @@ function createSearchTool(runtime) {
             ignored: [...response.query.ignored],
           },
           levels,
-          total: exactTotal,
+          total,
+          form_total: isClosest ? 0 : (response.formTotal ?? 0),
           missing: [...(response.missingTerms || [])],
           scopes: [...(response.scopes || [])],
           hidden: [...(response.hidden || [])],
@@ -176,7 +179,7 @@ function createSearchTool(runtime) {
         if (response.missingScopes?.length > 0) {
           payload.missing_scopes = [...response.missingScopes];
         }
-        if (exactTotal === 0) {
+        if (total === 0) {
           payload.closest = isClosest
             ? response.results.map((item) => ({ ...formatResult(item), without: item.without }))
             : [];
