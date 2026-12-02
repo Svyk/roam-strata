@@ -901,7 +901,7 @@ function createSettingsPanel() {
       {
         id: SETTING_IDS.searchByMeaning,
         name: "Search by meaning",
-        description: "After typing settles, show Roam semantic search hits in a By meaning section below the first 10 results.",
+        description: "After typing settles, show Roam semantic search hits in a By meaning section (at the top on weak or empty searches, otherwise below the first 10 results).",
         action: {
           type: "switch"
         }
@@ -2910,6 +2910,18 @@ var GROUP_LIMIT = 5;
 var SINGLE_MISSING_GROUP_LIMIT = 25;
 var MEANING_K = 25;
 var MEANING_TOP_STRATA = 10;
+function isWeakForMeaning(response) {
+  if (!response || response.closest) return true;
+  if (!Array.isArray(response.results) || response.results.length === 0) return true;
+  if (typeof response.bestPoints === "number") return response.bestPoints < WEAK_POINTS;
+  if (response.weak) return true;
+  let best = 0;
+  for (let i = 0; i < response.results.length; i += 1) {
+    const pts = response.results[i]?.points;
+    if (typeof pts === "number" && pts > best) best = pts;
+  }
+  return best < WEAK_POINTS;
+}
 var WORD_START = /^[\p{L}\p{N}]/u;
 var WORD_END = /[\p{L}\p{N}]$/u;
 function escapeRegExp2(str) {
@@ -3592,6 +3604,7 @@ function createSearchSession({
       formTotal: 0,
       linkTotal: 0,
       window: null,
+      bestPoints: 0,
       closest: false,
       weak: false,
       groups: [],
@@ -3996,6 +4009,7 @@ function createSearchSession({
         let linkRaw = linkOnly.length;
         let isClosest = false;
         let isWeak = false;
+        const bestStrataPoints = activeResults.reduce((best, item) => item.points > best ? item.points : best, 0);
         if (activeResults.length === 0) {
           if (terms.length >= 3 && effectiveMissing.length <= 1) {
             const dropIndexes = effectiveMissing.length === 1 ? [effectiveMissing[0]] : terms.map((_, idx) => idx);
@@ -4024,8 +4038,7 @@ function createSearchSession({
             }
           }
         } else if (terms.length >= 3) {
-          const bestPoints = activeResults.reduce((best, item) => item.points > best ? item.points : best, 0);
-          isWeak = bestPoints < WEAK_POINTS;
+          isWeak = bestStrataPoints < WEAK_POINTS;
         }
         const activeRawTotal = activeResults.length;
         let cursor = 0;
@@ -4211,6 +4224,7 @@ function createSearchSession({
         };
         const resolved = totals();
         const resolvedTotal = resolved.total;
+        const bestPoints = resolvedTotal === 0 || isClosest ? 0 : bestStrataPoints;
         const query = ignoredExtra.length > 0 ? { ...parsed, ignored: [...parsed.ignored, ...ignoredExtra] } : parsed;
         const hasAnyRawHit = (i) => includeHits[i].length > 0 || formHits[i].length > 0;
         ownTargets = effectiveMissing.filter((i) => terms[i].kind === "ref" ? termIds[i] === null : !hasAnyRawHit(i)).map((i) => ({
@@ -4262,7 +4276,9 @@ function createSearchSession({
           if (hitUids.length === 0) {
             return { cancelled: false, available: true, results: [], total: 0 };
           }
-          const skipUidSet = skipUids === void 0 ? new Set(firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid)) : new Set(skipUids || []);
+          const skipUidSet = skipUids === void 0 ? new Set(
+            bestPoints < WEAK_POINTS || isClosest || resolvedTotal === 0 ? [] : firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid)
+          ) : new Set(skipUids || []);
           const candidateUids = hitUids.filter((uid) => !skipUidSet.has(uid));
           if (candidateUids.length === 0 || typeof adapter.uidsToIds !== "function") {
             return { cancelled: false, available: true, results: [], total: 0 };
@@ -4337,6 +4353,7 @@ function createSearchSession({
           formTotal: resolved.formTotal,
           linkTotal: resolved.linkTotal,
           window,
+          bestPoints,
           closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
           groups,
@@ -5385,6 +5402,7 @@ function createSearchWindow({
   let meaningRowElements = [];
   let meaningSectionEl = null;
   let meaningMoreRowEl = null;
+  let meaningFirst = false;
   let meaningTimer = null;
   let meaningToken = 0;
   let meaningOffNoted = false;
@@ -5619,8 +5637,11 @@ function createSearchWindow({
   function meaningSlotCount() {
     return meaningResults.length + (hasMoreMeaning() ? 1 : 0);
   }
+  function meaningTopCount() {
+    return meaningFirst ? 0 : Math.min(results.length, TOP_STRATA_LIMIT);
+  }
   function strataSelectableIndex(rIdx) {
-    return rIdx < TOP_STRATA_LIMIT ? rIdx : rIdx + meaningSlotCount();
+    return rIdx < meaningTopCount() ? rIdx : rIdx + meaningSlotCount();
   }
   function totalSelectableRows() {
     return mode === "saved" ? savedRows.length : results.length + meaningSlotCount() + (hasMore ? 1 : 0) + groupResults.length;
@@ -5630,7 +5651,7 @@ function createSearchWindow({
     if (mode === "saved") {
       return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
     }
-    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const topCount = meaningTopCount();
     const mCount = meaningResults.length;
     const mMore = hasMoreMeaning();
     const mSlots = mCount + (mMore ? 1 : 0);
@@ -5859,10 +5880,10 @@ function createSearchWindow({
   function createMeaningRowElement(item, mIdx) {
     return createRowElement(
       item,
-      () => Math.min(results.length, TOP_STRATA_LIMIT) + mIdx,
+      () => meaningTopCount() + mIdx,
       {
         fromMeaning: true,
-        getRank: () => Math.min(results.length, TOP_STRATA_LIMIT) + mIdx + 1
+        getRank: () => meaningTopCount() + mIdx + 1
       }
     );
   }
@@ -5889,7 +5910,7 @@ function createSearchWindow({
       btn.className = "strata-more-row";
       btn.textContent = "Show more by meaning";
       btn.addEventListener("mouseenter", () => {
-        updateSelection(Math.min(results.length, TOP_STRATA_LIMIT) + meaningResults.length, { scroll: false });
+        updateSelection(meaningTopCount() + meaningResults.length, { scroll: false });
       });
       btn.addEventListener("click", () => {
         handleLoadMoreMeaning();
@@ -5901,7 +5922,7 @@ function createSearchWindow({
   }
   function handleLoadMoreMeaning() {
     if (closed || !meaningSectionEl || !hasMoreMeaning()) return;
-    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const topCount = meaningTopCount();
     const prevCount = meaningResults.length;
     const prevMoreIdx = topCount + prevCount;
     const onMoreMeaning = selectedIndex === prevMoreIdx;
@@ -5973,7 +5994,7 @@ function createSearchWindow({
         results.push(item);
         const rowEl = createRowElement(item, () => strataSelectableIndex(idx), { getRank: () => idx + 1 });
         rowElements.push(rowEl);
-        if (meaningSectionEl && idx < TOP_STRATA_LIMIT) {
+        if (meaningSectionEl && !meaningFirst && idx < TOP_STRATA_LIMIT) {
           if (item.wordForm && !formsHeadingShown) {
             formsHeadingShown = true;
             insertBeforeNode(listEl, createFormsHeading(), meaningSectionEl);
@@ -6114,7 +6135,7 @@ function createSearchWindow({
       renderStatus();
     }
     if (!Array.isArray(items) || items.length === 0) return;
-    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const topCount = meaningTopCount();
     const prevSelected = selectableAt(selectedIndex);
     const prevSelectedEl = prevSelected?.el || null;
     const isBelowInsertion = selectedIndex >= topCount;
@@ -6128,6 +6149,13 @@ function createSearchWindow({
       }
       if (groupsSectionEl) {
         insertBeforeNode(listEl, section, groupsSectionEl);
+      } else {
+        listEl.append(section);
+      }
+    } else if (meaningFirst) {
+      const firstChild = listEl.firstChild ?? listEl.children?.[0] ?? null;
+      if (firstChild) {
+        insertBeforeNode(listEl, section, firstChild);
       } else {
         listEl.append(section);
       }
@@ -6154,7 +6182,7 @@ function createSearchWindow({
     if (getSettings().searchByMeaning === false) return;
     if (typeof response?.searchMeaning !== "function") return;
     try {
-      const skipUids = results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
+      const skipUids = meaningFirst ? [] : results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
       const out = await response.searchMeaning({
         k: MEANING_K2,
         skipUids,
@@ -6200,6 +6228,7 @@ function createSearchWindow({
     mode = "results";
     cancelRefresh();
     clearMeaningState();
+    meaningFirst = isWeakForMeaning(response);
     results = [...response.results];
     groupResults = [];
     groupRowElements = [];
@@ -6450,6 +6479,7 @@ function createSearchWindow({
   function showSaved(keepIndex = 0) {
     cancelRefresh();
     clearMeaningState();
+    meaningFirst = false;
     mode = "saved";
     results = [];
     hasMore = false;

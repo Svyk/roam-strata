@@ -6,6 +6,7 @@ import { createRoamDataAdapter, escapeTermPattern, isSemanticSearchEnabled } fro
 import {
   createSearchSession,
   DEFAULT_WORD_COUNTS_TTL_MS,
+  isWeakForMeaning,
   LINK_FAN_IN,
   matchQuality,
   mergeNearMissRuns,
@@ -2934,4 +2935,80 @@ test("v0.6 searchMeaning: chunk first-uid-only, skips top-10 Strata hits, keeps 
   const offOut = await resForCancel.searchMeaning();
   assert.equal(offOut.available, false);
   assert.equal(semCalls.length, callsBeforeOff);
+});
+
+test("v0.6 §1.1: isWeakForMeaning and bestPoints evaluate exact, word-forms, page-link, closest, and zero-result searches", async () => {
+  const nodes = [
+    { id: 1, uid: "pg1", text: "Root", isPage: true },
+    // Weak 2-term exact match on pg1 (alpha at depth 2, beta at depth 2 -> 20 pts < 50)
+    { id: 2, uid: "b2", text: "branch a", parentId: 1 },
+    { id: 3, uid: "b3", text: "alpha leaf", parentId: 2 },
+    { id: 4, uid: "b4", text: "branch b", parentId: 1 },
+    { id: 5, uid: "b5", text: "beta leaf", parentId: 4 },
+    // Weak exact match on pg2 (delta at depth 2, studies at depth 2 -> 20 pts)
+    // plus strong word-form hit on pg2b (delta + study in same block -> 2000 pts >= 50)
+    { id: 10, uid: "pg2", text: "Forms", isPage: true },
+    { id: 11, uid: "b11", text: "branch c", parentId: 10 },
+    { id: 12, uid: "b12", text: "studies exact deep", parentId: 11 },
+    { id: 13, uid: "b13", text: "other branch", parentId: 10 },
+    { id: 14, uid: "b14", text: "delta exact deep", parentId: 13 },
+    { id: 16, uid: "pg2b", text: "FormsStrong", isPage: true },
+    { id: 15, uid: "b15", text: "delta study together", parentId: 16 },
+    // Page-link strong hit: linking block has "epsilon [[LinkedCard]]" and LinkedCard has child "zeta" (1010 pts)
+    // Plus weak exact hit on pg3 (epsilon at depth 2, zeta at depth 2 -> 20 pts)
+    { id: 20, uid: "pg3", text: "WeakLink", isPage: true },
+    { id: 21, uid: "b21", text: "wl a", parentId: 20 },
+    { id: 22, uid: "b22", text: "epsilon exact deep", parentId: 21 },
+    { id: 23, uid: "b23", text: "wl b", parentId: 20 },
+    { id: 24, uid: "b24", text: "zeta exact deep", parentId: 23 },
+    { id: 30, uid: "pgLink", text: "LinkedCard", isPage: true },
+    { id: 31, uid: "b31", text: "zeta child", parentId: 30 },
+    { id: 32, uid: "b32", text: "epsilon [[LinkedCard]]", parentId: 10, refs: [30] },
+    // Near-miss block for 3-term query (alpha beta missingword -> closest with 2000 pts)
+    { id: 40, uid: "b40", text: "omega kappa together", parentId: 10 },
+  ];
+  const baseAdapter = createFakeOutline(nodes).adapter;
+  const adapter = {
+    ...baseAdapter,
+    semanticSearchEnabled: () => true,
+    async semanticSearch() {
+      return [{ type: "block", uid: "pg1", topUids: ["pg1"] }];
+    },
+  };
+  const session = createSearchSession({ adapter, yieldTurn: () => Promise.resolve() });
+
+  // 1. Zero results -> weak
+  const zeroRes = await session.search("nonexistentword");
+  assert.equal(zeroRes.total, 0);
+  assert.equal(zeroRes.bestPoints, 0);
+  assert.equal(isWeakForMeaning(zeroRes), true);
+
+  // 2. Near-miss (closest === true) -> weak even though near-miss row has 2000 points
+  const closestRes = await session.search("omega kappa nonexistentword");
+  assert.equal(closestRes.closest, true);
+  assert.equal(closestRes.results[0].points, 2000);
+  assert.equal(closestRes.bestPoints, 0);
+  assert.equal(isWeakForMeaning(closestRes), true);
+
+  // 3. 2-term weak exact match (< 50 pts) -> bestPoints = 20, weakForMeaning = true, searchMeaning skips nothing
+  const weakTwo = await session.search("alpha beta");
+  assert.equal(weakTwo.weak, false, "v0.4 groups flag remains false for 2-term queries");
+  assert.equal(weakTwo.bestPoints, 20);
+  assert.equal(isWeakForMeaning(weakTwo), true);
+  const weakMeaning = await weakTwo.searchMeaning();
+  assert.deepEqual(weakMeaning.results.map((r) => r.uid), ["pg1"], "weak search does not skip pg1 from By meaning");
+
+  // 4. Weak exact (20 pts) + strong word-form (2000 pts) -> bestPoints = 2000 >= 50 -> strong!
+  const withForm = await session.search("delta studies", { wordForms: true });
+  assert.equal(withForm.exactTotal > 0 && withForm.formTotal > 0, true);
+  assert.equal(withForm.results[0].points < WEAK_POINTS, true, "first exact row is weak");
+  assert.equal(withForm.bestPoints >= WEAK_POINTS, true, "word-form part lifts bestPoints >= 50");
+  assert.equal(isWeakForMeaning(withForm), false);
+
+  // 5. Weak exact (20 pts) + strong page-link (1010 pts) -> bestPoints >= 50 -> strong!
+  const withLink = await session.search("epsilon zeta", { followPageLinks: true });
+  assert.equal(withLink.exactTotal > 0 && withLink.linkTotal > 0, true);
+  assert.equal(withLink.results[0].points < WEAK_POINTS, true, "first exact row is weak");
+  assert.equal(withLink.bestPoints >= WEAK_POINTS, true, "page-link part lifts bestPoints >= 50");
+  assert.equal(isWeakForMeaning(withLink), false);
 });

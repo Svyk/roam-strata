@@ -23,6 +23,7 @@ import {
   savePinned,
   unpinSearch,
 } from "./saved.js";
+import { isWeakForMeaning } from "./search.js";
 import { highlightSegments, snippetWindow, truncatePath } from "./view.js";
 
 const DEBOUNCE_MS = 200;
@@ -264,6 +265,7 @@ export function createSearchWindow({
   let meaningRowElements = [];
   let meaningSectionEl = null;
   let meaningMoreRowEl = null;
+  let meaningFirst = false;
   let meaningTimer = null;
   let meaningToken = 0;
   let meaningOffNoted = false;
@@ -523,8 +525,12 @@ export function createSearchWindow({
     return meaningResults.length + (hasMoreMeaning() ? 1 : 0);
   }
 
+  function meaningTopCount() {
+    return meaningFirst ? 0 : Math.min(results.length, TOP_STRATA_LIMIT);
+  }
+
   function strataSelectableIndex(rIdx) {
-    return rIdx < TOP_STRATA_LIMIT ? rIdx : rIdx + meaningSlotCount();
+    return rIdx < meaningTopCount() ? rIdx : rIdx + meaningSlotCount();
   }
 
   function totalSelectableRows() {
@@ -538,7 +544,7 @@ export function createSearchWindow({
     if (mode === "saved") {
       return index < savedRows.length ? { kind: "saved", el: rowElements[index], row: savedRows[index] } : null;
     }
-    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const topCount = meaningTopCount();
     const mCount = meaningResults.length;
     const mMore = hasMoreMeaning();
     const mSlots = mCount + (mMore ? 1 : 0);
@@ -798,10 +804,10 @@ export function createSearchWindow({
   function createMeaningRowElement(item, mIdx) {
     return createRowElement(
       item,
-      () => Math.min(results.length, TOP_STRATA_LIMIT) + mIdx,
+      () => meaningTopCount() + mIdx,
       {
         fromMeaning: true,
-        getRank: () => Math.min(results.length, TOP_STRATA_LIMIT) + mIdx + 1,
+        getRank: () => meaningTopCount() + mIdx + 1,
       },
     );
   }
@@ -833,7 +839,7 @@ export function createSearchWindow({
       btn.className = "strata-more-row";
       btn.textContent = "Show more by meaning";
       btn.addEventListener("mouseenter", () => {
-        updateSelection(Math.min(results.length, TOP_STRATA_LIMIT) + meaningResults.length, { scroll: false });
+        updateSelection(meaningTopCount() + meaningResults.length, { scroll: false });
       });
       btn.addEventListener("click", () => {
         handleLoadMoreMeaning();
@@ -847,7 +853,7 @@ export function createSearchWindow({
 
   function handleLoadMoreMeaning() {
     if (closed || !meaningSectionEl || !hasMoreMeaning()) return;
-    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const topCount = meaningTopCount();
     const prevCount = meaningResults.length;
     const prevMoreIdx = topCount + prevCount;
     const onMoreMeaning = selectedIndex === prevMoreIdx;
@@ -929,7 +935,7 @@ export function createSearchWindow({
         const rowEl = createRowElement(item, () => strataSelectableIndex(idx), { getRank: () => idx + 1 });
         rowElements.push(rowEl);
 
-        if (meaningSectionEl && idx < TOP_STRATA_LIMIT) {
+        if (meaningSectionEl && !meaningFirst && idx < TOP_STRATA_LIMIT) {
           if (item.wordForm && !formsHeadingShown) {
             formsHeadingShown = true;
             insertBeforeNode(listEl, createFormsHeading(), meaningSectionEl);
@@ -1087,7 +1093,7 @@ export function createSearchWindow({
     }
     if (!Array.isArray(items) || items.length === 0) return;
 
-    const topCount = Math.min(results.length, TOP_STRATA_LIMIT);
+    const topCount = meaningTopCount();
     const prevSelected = selectableAt(selectedIndex);
     const prevSelectedEl = prevSelected?.el || null;
     const isBelowInsertion = selectedIndex >= topCount;
@@ -1105,6 +1111,13 @@ export function createSearchWindow({
       }
       if (groupsSectionEl) {
         insertBeforeNode(listEl, section, groupsSectionEl);
+      } else {
+        listEl.append(section);
+      }
+    } else if (meaningFirst) {
+      const firstChild = listEl.firstChild ?? listEl.children?.[0] ?? null;
+      if (firstChild) {
+        insertBeforeNode(listEl, section, firstChild);
       } else {
         listEl.append(section);
       }
@@ -1133,7 +1146,9 @@ export function createSearchWindow({
     if (getSettings().searchByMeaning === false) return;
     if (typeof response?.searchMeaning !== "function") return;
     try {
-      const skipUids = results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
+      const skipUids = meaningFirst
+        ? []
+        : results.slice(0, TOP_STRATA_LIMIT).map((item) => item.uid);
       const out = await response.searchMeaning({
         k: MEANING_K,
         skipUids,
@@ -1181,6 +1196,7 @@ export function createSearchWindow({
     mode = "results";
     cancelRefresh();
     clearMeaningState();
+    meaningFirst = isWeakForMeaning(response);
     results = [...response.results];
     groupResults = [];
     groupRowElements = [];
@@ -1471,6 +1487,7 @@ export function createSearchWindow({
   function showSaved(keepIndex = 0) {
     cancelRefresh();
     clearMeaningState();
+    meaningFirst = false;
     mode = "saved";
     results = [];
     hasMore = false;

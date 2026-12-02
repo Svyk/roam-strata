@@ -27,6 +27,21 @@ export const SINGLE_MISSING_GROUP_LIMIT = 25;
 export const MEANING_K = 25;
 export const MEANING_TOP_STRATA = 10;
 
+// §1.1 gate: weak when there are no Strata rows (zero results or closest-only)
+// or the best Strata result across exact, word-forms and page-link parts scores < WEAK_POINTS.
+export function isWeakForMeaning(response) {
+  if (!response || response.closest) return true;
+  if (!Array.isArray(response.results) || response.results.length === 0) return true;
+  if (typeof response.bestPoints === "number") return response.bestPoints < WEAK_POINTS;
+  if (response.weak) return true;
+  let best = 0;
+  for (let i = 0; i < response.results.length; i += 1) {
+    const pts = response.results[i]?.points;
+    if (typeof pts === "number" && pts > best) best = pts;
+  }
+  return best < WEAK_POINTS;
+}
+
 const WORD_START = /^[\p{L}\p{N}]/u;
 const WORD_END = /[\p{L}\p{N}]$/u;
 
@@ -770,6 +785,7 @@ export function createSearchSession({
       formTotal: 0,
       linkTotal: 0,
       window: null,
+      bestPoints: 0,
       closest: false,
       weak: false,
       groups: [],
@@ -1244,6 +1260,7 @@ export function createSearchSession({
         let linkRaw = linkOnly.length;
         let isClosest = false;
         let isWeak = false;
+        const bestStrataPoints = activeResults.reduce((best, item) => (item.points > best ? item.points : best), 0);
 
         if (activeResults.length === 0) {
           if (terms.length >= 3 && effectiveMissing.length <= 1) {
@@ -1277,8 +1294,7 @@ export function createSearchSession({
             }
           }
         } else if (terms.length >= 3) {
-          const bestPoints = activeResults.reduce((best, item) => (item.points > best ? item.points : best), 0);
-          isWeak = bestPoints < WEAK_POINTS;
+          isWeak = bestStrataPoints < WEAK_POINTS;
         }
 
         const activeRawTotal = activeResults.length;
@@ -1486,6 +1502,7 @@ export function createSearchSession({
 
         const resolved = totals();
         const resolvedTotal = resolved.total;
+        const bestPoints = resolvedTotal === 0 || isClosest ? 0 : bestStrataPoints;
         const query = ignoredExtra.length > 0
           ? { ...parsed, ignored: [...parsed.ignored, ...ignoredExtra] }
           : parsed;
@@ -1554,7 +1571,11 @@ export function createSearchSession({
           }
 
           const skipUidSet = skipUids === undefined
-            ? new Set(firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid))
+            ? new Set(
+              bestPoints < WEAK_POINTS || isClosest || resolvedTotal === 0
+                ? []
+                : firstBatch.results.slice(0, MEANING_TOP_STRATA).map((item) => item.uid),
+            )
             : new Set(skipUids || []);
 
           const candidateUids = hitUids.filter((uid) => !skipUidSet.has(uid));
@@ -1639,6 +1660,7 @@ export function createSearchSession({
           formTotal: resolved.formTotal,
           linkTotal: resolved.linkTotal,
           window,
+          bestPoints,
           closest: isClosest && resolvedTotal > 0,
           weak: isWeak,
           groups,

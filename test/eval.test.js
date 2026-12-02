@@ -743,7 +743,7 @@ test("v0.6 eval: live.mjs argument parsing, paraphrase validation, subtree-4 hit
   assert.equal(isHitInSubtree(1, 2, parents, 4), false, "ancestor of target is not inside target subtree");
   assert.equal(findSubtreeHitRank(["u-root", "u-d5", "u-d4"], "u-target", uidToId, parents, 4), 3);
 
-  // Displayed layout: Strata 1..10, then deduped meaning (up to 10), then Strata 11+
+  // Displayed layout (strong): Strata 1..10, then deduped meaning (up to 10), then Strata 11+
   const strata12 = Array.from({ length: 12 }, (_, i) => `s${i + 1}`);
   const sem12 = ["s2", ...Array.from({ length: 12 }, (_, i) => `m${i + 1}`)]; // s2 already in top 10
   const layout = buildDisplayedLayout(strata12, sem12);
@@ -751,8 +751,16 @@ test("v0.6 eval: live.mjs argument parsing, paraphrase validation, subtree-4 hit
   assert.deepEqual(layout.slice(10, 20), Array.from({ length: 10 }, (_, i) => `m${i + 1}`));
   assert.deepEqual(layout.slice(20), ["s11", "s12"]);
 
-  // Fewer than 10 Strata rows: Strata rows, then meaning rows
+  // Fewer than 10 strong Strata rows: Strata rows, then meaning rows
   assert.deepEqual(buildDisplayedLayout(["s1", "s2"], ["s1", "m1", "m2"]), ["s1", "s2", "m1", "m2"]);
+
+  // Displayed layout (weak / §1.1): meaning (up to 10, no skip against strata below) FIRST, then Strata rows
+  const weakLayout = buildDisplayedLayout(["s1", "s2"], sem12, { weak: true });
+  assert.deepEqual(weakLayout.slice(0, 10), sem12.slice(0, 10));
+  assert.deepEqual(weakLayout.slice(10), ["s1", "s2"]);
+
+  // Zero Strata rows: meaning first
+  assert.deepEqual(buildDisplayedLayout([], ["m1", "m2"]), ["m1", "m2"]);
 
   const summary = summarizeLiveOutcomes([
     { strataRank: null, semanticRank: 1, layoutRank: 1, strataMs: 5, semanticMs: 900, layoutMs: 905, meaningAvailable: true },
@@ -792,11 +800,15 @@ test("v0.6 eval: runLiveEval executes built extension.js over mock CDP, scores s
             async q(query, ...inputs) {
               if (query.includes(":block/children")) {
                 // 1 (page) -> 2 (target) -> 3 (d1) -> 4 (d2) -> 5 (d3) -> 6 (d4) -> 7 (d5)
-                return [[2, 1], [3, 2], [4, 3], [5, 4], [6, 5], [7, 6]];
+                // 10 (weak page) -> 11 -> 12 ("drowsy note"), 10 -> 13 -> 14 ("pillow note") -> 20 pts (< 50)
+                return [
+                  [2, 1], [3, 2], [4, 3], [5, 4], [6, 5], [7, 6],
+                  [11, 10], [12, 11], [13, 10], [14, 13],
+                ];
               }
               if (query.includes(":block/refs")) return [];
-              if (query.includes(":node/title ?title")) return [[1, "Sleep Guide"]];
-              if (query.includes("(count ?p)")) return [[1]];
+              if (query.includes(":node/title ?title")) return [[1, "Sleep Guide"], [10, "Weak Hub"]];
+              if (query.includes("(count ?p)")) return [[2]];
               if (query.includes("[?e :block/uid ?u]")) {
                 const map = new Map([
                   ["pg-1", 1],
@@ -806,6 +818,11 @@ test("v0.6 eval: runLiveEval executes built extension.js over mock CDP, scores s
                   ["u-d3", 5],
                   ["u-d4", 6],
                   ["u-d5", 7],
+                  ["pg-weak", 10],
+                  ["u-wa", 11],
+                  ["u-wa2", 12],
+                  ["u-wb", 13],
+                  ["u-wb2", 14],
                 ]);
                 return (inputs[0] || []).filter((u) => map.has(u)).map((u) => [u, map.get(u)]);
               }
@@ -814,17 +831,22 @@ test("v0.6 eval: runLiveEval executes built extension.js over mock CDP, scores s
                   [2, "melatonin circadian target"],
                   [6, "depth four leaf note"],
                   [7, "depth five leaf note"],
+                  [12, "drowsy note"],
+                  [14, "pillow note"],
                 ];
               }
               if (typeof inputs[0] === "string") {
                 const re = new RegExp(inputs[0].replace(/^\(\?i\)/, ""), "i");
                 if (query.includes(":node/title")) {
-                  return re.test("Sleep Guide") ? [[1, "Sleep Guide", 100]] : [];
+                  const pages = [[1, "Sleep Guide", 100], [10, "Weak Hub", 100]];
+                  return pages.filter(([, t]) => re.test(t));
                 }
                 const blocks = [
                   [2, "melatonin circadian target", 100],
                   [6, "depth four leaf note", 100],
                   [7, "depth five leaf note", 100],
+                  [12, "drowsy note", 100],
+                  [14, "pillow note", 100],
                 ];
                 return blocks.filter(([, s]) => re.test(s));
               }
@@ -840,6 +862,11 @@ test("v0.6 eval: runLiveEval executes built extension.js over mock CDP, scores s
               [5, { ":db/id": 5, ":block/uid": "u-d3", ":block/string": "level 3", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
               [6, { ":db/id": 6, ":block/uid": "u-d4", ":block/string": "depth four leaf note", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
               [7, { ":db/id": 7, ":block/uid": "u-d5", ":block/string": "depth five leaf note", ":edit/time": 100, ":block/page": { ":node/title": "Sleep Guide", ":block/uid": "pg-1" } }],
+              [10, { ":db/id": 10, ":block/uid": "pg-weak", ":node/title": "Weak Hub", ":edit/time": 100 }],
+              [11, { ":db/id": 11, ":block/uid": "u-wa", ":block/string": "branch a", ":edit/time": 100, ":block/page": { ":node/title": "Weak Hub", ":block/uid": "pg-weak" } }],
+              [12, { ":db/id": 12, ":block/uid": "u-wa2", ":block/string": "drowsy note", ":edit/time": 100, ":block/page": { ":node/title": "Weak Hub", ":block/uid": "pg-weak" } }],
+              [13, { ":db/id": 13, ":block/uid": "u-wb", ":block/string": "branch b", ":edit/time": 100, ":block/page": { ":node/title": "Weak Hub", ":block/uid": "pg-weak" } }],
+              [14, { ":db/id": 14, ":block/uid": "u-wb2", ":block/string": "pillow note", ":edit/time": 100, ":block/page": { ":node/title": "Weak Hub", ":block/uid": "pg-weak" } }],
             ]);
             return ids.map((id) => byId.get(id) ?? null);
           },
@@ -927,8 +954,9 @@ test("v0.6 eval: runLiveEval executes built extension.js over mock CDP, scores s
     const report = await runLiveEval({
       graphName: "MockLiveGraph",
       queries: [
-        { targetUid: "u-target", query: "how to rest well" }, // 0 Strata rows, semantic hits u-d4 (depth 4) at rank 2 -> layout rank 2!
-        { targetUid: "u-target", query: "melatonin circadian" }, // Strata rank 1, semantic rank 1, layout rank 1
+        { targetUid: "u-target", query: "how to rest well" }, // 0 Strata rows -> weak -> semantic u-d4 (depth 4) at rank 2 -> layout rank 2
+        { targetUid: "u-target", query: "melatonin circadian" }, // Strong Strata rank 1 (2000 pts), semantic rank 1, layout rank 1
+        { targetUid: "u-target", query: "drowsy pillow" }, // Weak Strata pg-weak (20 pts < 50) -> weak -> meaning first -> u-target at layout rank 1
       ],
       bundleCode,
       fetchImpl: async () => ({
@@ -941,18 +969,19 @@ test("v0.6 eval: runLiveEval executes built extension.js over mock CDP, scores s
     });
 
     assert.equal(report.graph, "MockLiveGraph");
-    assert.equal(report.config.queries, 2);
+    assert.equal(report.config.queries, 3);
     assert.equal(report.unavailableCount, 0);
-    // Query 1: strata=null, semantic=2 (u-d5 at depth 5 ignored, u-d4 at depth 4 counts!), layout=2
+    // Query 1: strata=null, semantic=2, layout=2
     // Query 2: strata=1, semantic=1, layout=1
-    assert.equal(report.modes.strata.successAt1, 0.5);
-    assert.equal(report.modes.strata.successAt10, 0.5);
-    assert.equal(report.modes.semantic.successAt1, 0.5);
+    // Query 3: strata=null (pg-weak 20 pts < 50), semantic=1, layout=1 (meaning placed first!)
+    assert.ok(Math.abs(report.modes.strata.successAt1 - 1 / 3) < 1e-9);
+    assert.ok(Math.abs(report.modes.strata.successAt10 - 1 / 3) < 1e-9);
+    assert.ok(Math.abs(report.modes.semantic.successAt1 - 2 / 3) < 1e-9);
     assert.equal(report.modes.semantic.successAt10, 1);
-    assert.equal(report.modes.semantic.mrr, 0.75);
-    assert.equal(report.modes.layout.successAt1, 0.5);
+    assert.ok(Math.abs(report.modes.semantic.mrr - 5 / 6) < 1e-9);
+    assert.ok(Math.abs(report.modes.layout.successAt1 - 2 / 3) < 1e-9, "weak Strata query promotes meaning hit to rank 1");
     assert.equal(report.modes.layout.successAt10, 1);
-    assert.equal(report.modes.layout.mrr, 0.75);
+    assert.ok(Math.abs(report.modes.layout.mrr - 5 / 6) < 1e-9);
 
     // Globals restored & Blob URL revoked after teardown
     assert.equal(fakeWindow.__ROAM_STRATA_VERSION, "existing-version");

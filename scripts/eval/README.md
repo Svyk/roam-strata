@@ -43,7 +43,7 @@ node scripts/eval/live.mjs --graph <GraphName> --file <paraphrase.json> [--level
 Reports `S@1`, `S@10`, `MRR`, and median latency for:
 - `strata` (Strata rows only)
 - `semantic` (filtered Roam semantic hits only)
-- `layout` (Strata rows 1–10, then the `By meaning:` section, then Strata rows 11+)
+- `layout` (on weak searches — no Strata rows or best Strata result `< 50` points — `By meaning:` first then Strata rows; otherwise Strata rows 1–10, then `By meaning:`, then Strata rows 11+)
 
 A hit counts when the row is the target or inside its subtree within 4 levels. Never writes graph text to disk; prints only metrics.
 

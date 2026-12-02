@@ -224,7 +224,7 @@ export function createSettingsPanel() {
       {
         id: SETTING_IDS.searchByMeaning,
         name: "Search by meaning",
-        description: "After typing settles, show Roam semantic search hits in a By meaning section below the first 10 results.",
+        description: "After typing settles, show Roam semantic search hits in a By meaning section (at the top on weak or empty searches, otherwise below the first 10 results).",
         action: {
           type: "switch",
         },
