@@ -20,6 +20,8 @@ Example for the search `pepper salt steak`:
 
 The same test with one word typed in another form (`emails` for `email`, `sleeping` for `sleep`) is what v0.3.1 fixed: the right block reached the top 10 in 49 % of 200 searches without word forms and 84 % with them, while exact-word searches did not change (mean reciprocal rank 0.75 both ways).
 
+v0.4 added recall scenarios to the harness (`--scenarios`). On the same 200 searches per scenario, v0.4 against v0.3.1: one typo 53 % → 85.5 % in the top 10, one wrong word 27.5 % → 30 %, a page-title word as a cue 68.5 % → 72.5 %, exact words unchanged at 89.5 %.
+
 v0.4 adds six seeded recall scenarios to `scripts/eval/run.mjs` (`--scenarios precise,gist,form,typo,intrusion,title`): exact rare words, medium-frequency gist words (0.1–5 % df), other word forms, 1-edit typos (measured with auto-apply), one wrong word from an unrelated block (measured across exact results and weak groups), and two words plus a page-title word. On the 249k-node notes graph (3 rare words), auto-applying 1-edit typos raised top-10 recall from 56 % to about 81 % with no extra keypress, and weak-match groups raised wrong-word top-10 recall from 9 % (27 % with zero-result near misses) to about 45 %, while exact-word searches stayed at 94–95 %.
 
 ### Block references

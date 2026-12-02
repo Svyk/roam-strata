@@ -1,4 +1,4 @@
-/* Strata v0.3.1 | MIT | generated; edit src/ */
+/* Strata v0.4.0 | MIT | generated; edit src/ */
 
 // src/query.js
 var MAX_INCLUDE_TERMS = 8;
@@ -5662,7 +5662,7 @@ function createLifecycle() {
 }
 
 // src/extension.js
-var BUILD_VERSION = true ? "0.3.1" : null;
+var BUILD_VERSION = true ? "0.4.0" : null;
 var activeLifecycle = null;
 function resolveVersion(extension) {
   return BUILD_VERSION || extension?.version || "development";
