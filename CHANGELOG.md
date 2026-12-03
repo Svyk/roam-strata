@@ -4,6 +4,20 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
+### Added
+
+- Score model (`src/score.js`, `buildScoreModel`, `formatPoints`, `formatScoreSummary`, `formatScoreDetail`) wired into `buildViewModels` (`src/search.js`): every scored row carries `score` with `points`, per-term `{ index, label, mark, points, quality, via }` aligned to full query order (including dropped-term lead-group, closest, and weak-group rows where the dropped term has `mark: null`), tie-break counts/values (`ties`), and `wordForm`; By meaning rows carry `score: null`. Ranking, sections, and `strata_search` output are unchanged from 0.6.1.
+- Score glyph and points (`.strata-score`, `.strata-score-glyph`, `.strata-score-points`) at the top right of every scored row, showing solid term-colored chips (`--strata-t0` … `--strata-t7`) by query column and outline depth band, formatted points, and matching `title` / `aria-label` summary text.
+- Expandable score breakdown (`.strata-score-detail`) inside the selected row after its evidence lines, toggled by `Alt+S` (`code === "KeyS"` with `altKey`) or by clicking `.strata-score` (which selects the row and toggles detail without opening the result). Shows per-term points, depth, reference/page-link path, match quality, word-form note, and applicable tie-breaks in ranking order.
+- Setting **Show scores** (`show-scores`, switch, default on). Turning it off hides `.strata-score`, suppresses `.strata-score-detail`, and disables `Alt+S`.
+- Detailed rules and benchmark history split into `docs/how-it-works.md` and `docs/testing.md`.
+
+### Changed
+
+- Rewrote `README.md` for Roam Depot readers with clear onboarding sections, absolute GitHub raw image URLs, Roam Depot + developer install instructions, `Alt+S` and **Show scores** documentation, a Privacy section, concise testing highlights, and Credit to Alexander Rink.
+
 ## [0.6.1] - 2026-12-01
 
 ### Added
