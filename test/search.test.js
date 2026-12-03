@@ -215,7 +215,8 @@ test("search returns the spec view model shape, page-first path, and merged evid
   assert.deepEqual(res.missing, []);
   assert.equal(outline.stats.pullCalls.length, 1);
 
-  assert.deepEqual(res.results[0], {
+  const { score, ...rest } = res.results[0];
+  assert.deepEqual(rest, {
     uid: "b3",
     isPage: false,
     pageTitle: "Recipes",
@@ -233,6 +234,15 @@ test("search returns the spec view model shape, page-first path, and merged evid
     ],
     without: null,
   });
+  assert.equal(score.points, 210);
+  assert.deepEqual(score.terms, [
+    { index: 0, label: "pepper", mark: 1, points: 100, quality: 3, via: null },
+    { index: 1, label: "salt", mark: 1, points: 100, quality: 3, via: null },
+    { index: 2, label: "steak", mark: 2, points: 10, quality: 3, via: null },
+  ]);
+  assert.equal(score.ties.wholeWords, 3);
+  assert.equal(score.ties.termCount, 3);
+  assert.equal(score.wordForm, false);
 });
 
 test("paging pulls only the active page size in one pullNodes call, then loads the rest on demand", async () => {

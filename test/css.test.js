@@ -130,8 +130,31 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     ".strata-meaning-heading",
     ".strata-meaning-mark",
     ".strata-dropped",
+    ".strata-row-head",
+    ".strata-row-main",
+    ".strata-score",
+    ".strata-score-glyph",
+    ".strata-score-chip",
+    ".strata-score-points",
+    ".strata-score-detail",
+    ".strata-score-detail-head",
+    ".strata-score-detail-terms",
+    ".strata-score-detail-row",
+    ".strata-score-detail-chip",
+    ".strata-score-detail-label",
+    ".strata-score-detail-pts",
+    ".strata-score-detail-where",
+    ".strata-score-detail-ties",
   ]) {
     assert.ok(selectors.includes(name), `expected ${name}`);
+  }
+  for (let i = 0; i < 8; i += 1) {
+    assert.ok(selectors.includes(`.strata-chip-t${i}`), `expected .strata-chip-t${i}`);
+    assert.match(
+      clean,
+      new RegExp(`\\.strata-chip-t${i}\\s*\\{[^}]*background:\\s*var\\(--strata-t${i}\\)\\s*;`),
+      `chip t${i} must use solid var(--strata-t${i}), not the wash`,
+    );
   }
   assert.match(clean, /\.strata-dropped\s*\{[^}]*text-decoration:\s*line-through\s*;/);
   assert.ok(
@@ -162,4 +185,34 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     selectedIdx > moreIdx,
     ".strata-row-selected must appear after .strata-more-row so selection is visible on the load-more row",
   );
+});
+
+test("v0.7 §1.7.1: .strata-score-points right-aligns tabular numbers with min-width 5ch", async () => {
+  const css = stripComments(await readFile(cssUrl, "utf8"));
+  const rule = css.match(/\.strata-score-points\s*\{([^}]*)\}/)?.[1] || "";
+  assert.ok(rule, "expected .strata-score-points rule");
+  assert.match(rule, /text-align:\s*right\s*;/);
+  assert.match(rule, /font-variant-numeric:\s*tabular-nums\s*;/);
+  assert.match(rule, /min-width:\s*5ch\s*;/);
+});
+
+test("v0.7 §1.7.3: glyph band lines follow --strata-band-pitch and chips follow --strata-chip-height", async () => {
+  const css = stripComments(await readFile(cssUrl, "utf8"));
+  const glyphRule = css.match(/\.strata-score-glyph\s*\{([^}]*)\}/)?.[1] || "";
+  assert.ok(glyphRule, "expected .strata-score-glyph rule");
+  assert.match(glyphRule, /repeating-linear-gradient\([\s\S]*var\(--strata-band-pitch,\s*4px\)/);
+
+  const chipRule = css.match(/\.strata-score-chip\s*\{([^}]*)\}/)?.[1] || "";
+  assert.ok(chipRule, "expected .strata-score-chip rule");
+  assert.match(chipRule, /height:\s*var\(--strata-chip-height,\s*3px\)\s*;/);
+});
+
+test("v0.7 §1.7.4: .strata-score-detail-label caps width at 14ch with ellipsis", async () => {
+  const css = stripComments(await readFile(cssUrl, "utf8"));
+  const rule = css.match(/\.strata-score-detail-label\s*\{([^}]*)\}/)?.[1] || "";
+  assert.ok(rule, "expected .strata-score-detail-label rule");
+  assert.match(rule, /max-width:\s*14ch\s*;/);
+  assert.match(rule, /white-space:\s*nowrap\s*;/);
+  assert.match(rule, /overflow:\s*hidden\s*;/);
+  assert.match(rule, /text-overflow:\s*ellipsis\s*;/);
 });

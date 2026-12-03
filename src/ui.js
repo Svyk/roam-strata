@@ -23,6 +23,7 @@ import {
   savePinned,
   unpinSearch,
 } from "./saved.js";
+import { formatPoints, formatScoreDetail, formatScoreSummary, glyphMetrics } from "./score.js";
 import { isWeakForMeaning } from "./search.js";
 import { highlightSegments, snippetWindow, truncatePath } from "./view.js";
 
@@ -279,6 +280,10 @@ export function createSearchWindow({
   let lastInputAt = 0;
   let emptyMessageEl = null;
   let activeTerms = [];
+  let activeLevels = settings.levels ?? 4;
+  let scoreDetailOpen = false;
+  let scoreDetailEl = null;
+  let scoreDetailRowEl = null;
   let hasMore = false;
   let loadMoreFn = null;
   let moreRowEl = null;
@@ -634,10 +639,147 @@ export function createSearchWindow({
     return selectableItems[index];
   }
 
+  function showScoresEnabled() {
+    return getSettings().showScores !== false;
+  }
+
+  function clearScoreDetailEl() {
+    if (scoreDetailEl) {
+      scoreDetailEl.remove();
+      scoreDetailEl = null;
+    }
+    scoreDetailRowEl = null;
+  }
+
+  function createScoreDetailElement(result) {
+    const detail = formatScoreDetail(result.score, { isPage: result.isPage });
+    const box = doc.createElement("div");
+    box.className = "strata-score-detail";
+
+    const head = doc.createElement("div");
+    head.className = "strata-score-detail-head";
+    head.textContent = detail.header;
+    box.append(head);
+
+    const termsWrap = doc.createElement("div");
+    termsWrap.className = "strata-score-detail-terms";
+    for (const item of detail.rows) {
+      const line = doc.createElement("div");
+      line.className = "strata-score-detail-row";
+
+      const chip = doc.createElement("span");
+      chip.className = `strata-score-detail-chip strata-chip-t${item.index % 8}`;
+      chip.setAttribute("aria-hidden", "true");
+
+      const label = doc.createElement("span");
+      label.className = "strata-score-detail-label";
+      label.textContent = item.label;
+      label.setAttribute("title", item.label);
+
+      const pts = doc.createElement("span");
+      pts.className = "strata-score-detail-pts";
+      pts.textContent = item.pointsText;
+
+      const where = doc.createElement("span");
+      where.className = "strata-score-detail-where";
+      where.textContent = item.where;
+
+      line.append(chip, label, pts, where);
+      termsWrap.append(line);
+    }
+    box.append(termsWrap);
+
+    if (detail.tiesLine) {
+      const ties = doc.createElement("div");
+      ties.className = "strata-score-detail-ties";
+      ties.textContent = detail.tiesLine;
+      box.append(ties);
+    }
+
+    box.addEventListener("click", (event) => {
+      event.stopPropagation();
+    });
+    return box;
+  }
+
+  function syncScoreDetail({ scroll = false } = {}) {
+    if (!scoreDetailOpen || !showScoresEnabled() || mode !== "results") {
+      clearScoreDetailEl();
+      return;
+    }
+    const current = selectableAt(selectedIndex);
+    const result = current?.kind === "result" ? current.result : null;
+    const rowEl = current?.el || null;
+    if (!rowEl || !result || result.byMeaning || !result.score) {
+      clearScoreDetailEl();
+      return;
+    }
+    if (scoreDetailRowEl === rowEl && scoreDetailEl) return;
+    clearScoreDetailEl();
+    scoreDetailEl = createScoreDetailElement(result);
+    scoreDetailRowEl = rowEl;
+    rowEl.append(scoreDetailEl);
+    if (scroll && typeof rowEl.scrollIntoView === "function") {
+      rowEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function createScoreElement(result, row) {
+    const score = result.score;
+    const scoreEl = doc.createElement("div");
+    scoreEl.className = "strata-score";
+    const summary = formatScoreSummary(score, { isPage: result.isPage });
+    scoreEl.setAttribute("title", summary);
+    scoreEl.setAttribute("aria-label", summary);
+
+    const glyphEl = doc.createElement("span");
+    glyphEl.className = "strata-score-glyph";
+    glyphEl.setAttribute("aria-hidden", "true");
+    const terms = (score.terms || []).slice(0, 8);
+    const { levels, bandPitch, chipHeight, height } = glyphMetrics(activeLevels);
+    glyphEl.style.setProperty("width", `${terms.length * 7}px`);
+    glyphEl.style.setProperty("height", `${height}px`);
+    glyphEl.style.setProperty("--strata-band-pitch", `${bandPitch}px`);
+    glyphEl.style.setProperty("--strata-chip-height", `${chipHeight}px`);
+
+    for (let col = 0; col < terms.length; col += 1) {
+      const term = terms[col];
+      if (term.mark === null || term.mark === undefined) continue;
+      const band = Math.min(levels, Math.max(0, term.mark));
+      const chip = doc.createElement("span");
+      chip.className = `strata-score-chip strata-chip-t${term.index % 8}`;
+      chip.setAttribute("data-band", String(band));
+      chip.setAttribute("data-term", String(term.index));
+      chip.style.setProperty("left", `${col * 7 + 1}px`);
+      chip.style.setProperty("top", `${band * bandPitch}px`);
+      chip.style.setProperty("height", `${chipHeight}px`);
+      glyphEl.append(chip);
+    }
+
+    const ptsEl = doc.createElement("span");
+    ptsEl.className = "strata-score-points";
+    ptsEl.textContent = formatPoints(score.points);
+
+    scoreEl.append(glyphEl, ptsEl);
+    scoreEl.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!showScoresEnabled()) return;
+      scoreDetailOpen = !scoreDetailOpen;
+      const entry = selectableByEl.get(row);
+      if (entry && entry.index !== selectedIndex) {
+        updateSelection(entry.index, { scroll: scoreDetailOpen });
+      } else {
+        syncScoreDetail({ scroll: scoreDetailOpen });
+      }
+    });
+    return scoreEl;
+  }
+
   function updateSelection(nextIndex, { scroll = false } = {}) {
     const count = totalSelectableRows();
     if (count === 0) {
       selectedIndex = -1;
+      clearScoreDetailEl();
       preview?.clear();
       return;
     }
@@ -656,9 +798,12 @@ export function createSearchWindow({
     if (next?.el) {
       next.el.classList.add("strata-row-selected");
       next.el.setAttribute("aria-selected", "true");
-      if (scroll && typeof next.el.scrollIntoView === "function") {
-        next.el.scrollIntoView({ block: "nearest" });
-      }
+    }
+
+    syncScoreDetail();
+
+    if (scroll && next?.el && typeof next.el.scrollIntoView === "function") {
+      next.el.scrollIntoView({ block: "nearest" });
     }
 
     if (next?.kind === "result") {
@@ -751,6 +896,18 @@ export function createSearchWindow({
       };
     };
 
+    const hasScore = showScoresEnabled() && !result.byMeaning && Boolean(result.score);
+    let headTarget = row;
+    if (hasScore) {
+      const headEl = doc.createElement("div");
+      headEl.className = "strata-row-head";
+      const mainEl = doc.createElement("div");
+      mainEl.className = "strata-row-main";
+      headEl.append(mainEl, createScoreElement(result, row));
+      row.append(headEl);
+      headTarget = mainEl;
+    }
+
     const pathMax = result.without ? Math.max(24, 76 - result.without.length - 11) : 76;
     const pathText = result.path && result.path.length > 0 ? truncatePath(result.path, pathMax) : "";
     if (pathText || result.without) {
@@ -765,7 +922,7 @@ export function createSearchWindow({
         withoutEl.textContent = pathText ? ` · without ${result.without}` : `without ${result.without}`;
         pathEl.append(withoutEl);
       }
-      row.append(pathEl);
+      headTarget.append(pathEl);
     }
 
     const rowTerms = result.terms || activeTerms;
@@ -782,7 +939,7 @@ export function createSearchWindow({
     }
     const snippet = snippetWindow(result.text, rowTerms, lineMaxLen);
     appendHighlighted(doc, lineEl, snippet, rowTerms);
-    row.append(lineEl);
+    headTarget.append(lineEl);
 
     if (result.evidence && result.evidence.length > 0) {
       const shown = result.evidence.slice(0, MAX_EVIDENCE_LINES);
@@ -1045,6 +1202,7 @@ export function createSearchWindow({
   }
 
   function renderEmptyMessage(message) {
+    clearScoreDetailEl();
     listEl.replaceChildren();
     likelyResults = [];
     likelyRowElements = [];
@@ -1276,6 +1434,7 @@ export function createSearchWindow({
     groupRowElements = [];
     firstGroupEl = null;
     activeTerms = (response.query.terms || []).map((term) => term.term);
+    activeLevels = typeof response.levels === "number" ? response.levels : (getSettings().levels ?? 4);
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
     suggestionItems = [];
@@ -1347,6 +1506,7 @@ export function createSearchWindow({
       autoApplied: applied,
     });
 
+    clearScoreDetailEl();
     listEl.replaceChildren();
     rowElements = [];
     moreRowEl = null;
@@ -1734,6 +1894,14 @@ export function createSearchWindow({
       return;
     }
 
+    if (event.altKey && event.code === "KeyS" && !event.ctrlKey && !event.metaKey) {
+      if (!showScoresEnabled()) return;
+      event.preventDefault();
+      scoreDetailOpen = !scoreDetailOpen;
+      syncScoreDetail({ scroll: scoreDetailOpen });
+      return;
+    }
+
     if (event.key === "Tab" && event.shiftKey && autoApplied) {
       event.preventDefault();
       revertAutoFix();
@@ -1832,6 +2000,7 @@ export function createSearchWindow({
     clearCopyTimer();
     cancelRefresh();
     cancelMeaning();
+    clearScoreDetailEl();
     logger.flush();
     searchSession.clearAllCaches();
     preview?.destroy();

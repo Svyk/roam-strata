@@ -231,6 +231,154 @@
   background: var(--strata-wash-7);
 }
 
+.strata-chip-t0 {
+  background: var(--strata-t0);
+}
+
+.strata-chip-t1 {
+  background: var(--strata-t1);
+}
+
+.strata-chip-t2 {
+  background: var(--strata-t2);
+}
+
+.strata-chip-t3 {
+  background: var(--strata-t3);
+}
+
+.strata-chip-t4 {
+  background: var(--strata-t4);
+}
+
+.strata-chip-t5 {
+  background: var(--strata-t5);
+}
+
+.strata-chip-t6 {
+  background: var(--strata-t6);
+}
+
+.strata-chip-t7 {
+  background: var(--strata-t7);
+}
+
+.strata-row-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.strata-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.strata-score {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 2px;
+  border-radius: 4px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.strata-score:hover {
+  background: var(--strata-selected);
+}
+
+.strata-score-glyph {
+  position: relative;
+  display: block;
+  flex: 0 0 auto;
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent 1px,
+    var(--strata-border) 1px,
+    var(--strata-border) 2px,
+    transparent 2px,
+    transparent var(--strata-band-pitch, 4px)
+  );
+}
+
+.strata-score-chip {
+  position: absolute;
+  width: 5px;
+  height: var(--strata-chip-height, 3px);
+  border-radius: 1px;
+}
+
+.strata-score-points {
+  min-width: 5ch;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--strata-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.strata-score-detail {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--strata-border);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--strata-muted);
+  cursor: default;
+}
+
+.strata-score-detail-head {
+  color: inherit;
+  margin-bottom: 4px;
+}
+
+.strata-score-detail-terms {
+  display: grid;
+  grid-template-columns: auto fit-content(14ch) auto minmax(0, 1fr);
+  gap: 2px 8px;
+  align-items: center;
+}
+
+.strata-score-detail-row {
+  display: contents;
+}
+
+.strata-score-detail-chip {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.strata-score-detail-label {
+  max-width: 14ch;
+  color: var(--strata-fg, #182026);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strata-score-detail-pts {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--strata-fg, #182026);
+  white-space: nowrap;
+}
+
+.strata-score-detail-where {
+  min-width: 0;
+  color: var(--strata-muted);
+}
+
+.strata-score-detail-ties {
+  margin-top: 4px;
+  color: var(--strata-muted);
+}
+
 .strata-evidence {
   display: flex;
   align-items: baseline;

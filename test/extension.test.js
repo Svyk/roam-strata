@@ -44,7 +44,7 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
 
   assert.equal(api.calls.filter(([name]) => name === "command:add").length, 3);
   assert.equal(api.calls.filter(([name]) => name === "command:remove").length, 3);
-  assert.deepEqual(api.calls.slice(0, 14), [
+  assert.deepEqual(api.calls.slice(0, 15), [
     ["setting:set", "levels", "4"],
     ["setting:set", "search-code", false],
     ["setting:set", "preview", true],
@@ -55,6 +55,7 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
     ["setting:set", "search-log", false],
     ["setting:set", "follow-page-links", true],
     ["setting:set", "search-by-meaning", true],
+    ["setting:set", "show-scores", true],
     ["panel:create", "Strata"],
     ["command:add", "Strata: Search across blocks"],
     ["command:add", "Strata: Copy search stats"],
@@ -87,6 +88,7 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
     searchLog: false,
     followPageLinks: true,
     searchByMeaning: true,
+    showScores: true,
   });
 
   const offApi = {
@@ -122,6 +124,7 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
     "search-log",
     "follow-page-links",
     "search-by-meaning",
+    "show-scores",
   ]);
   assert.equal(panel.settings[3].name, "Follow block references");
   assert.equal(panel.settings[3].action.type, "switch");
@@ -138,11 +141,14 @@ test("settings fall back to defaults when unset and clamp levels to 2..8", () =>
   assert.equal(panel.settings[8].action.type, "switch");
   assert.equal(panel.settings[9].name, "Search by meaning");
   assert.equal(panel.settings[9].action.type, "switch");
+  assert.equal(panel.settings[10].name, "Show scores");
+  assert.equal(panel.settings[10].action.type, "switch");
   assert.deepEqual(panel.settings[0].action.items, ["2", "3", "4", "5", "6", "7", "8"]);
   assert.equal(readSettings({ settings: { get: (id) => (id === "word-forms" ? false : null) } }).wordForms, false);
   assert.equal(readSettings({ settings: { get: (id) => (id === "search-log" ? true : null) } }).searchLog, true);
   assert.equal(readSettings({ settings: { get: (id) => (id === "follow-page-links" ? false : null) } }).followPageLinks, false);
   assert.equal(readSettings({ settings: { get: (id) => (id === "search-by-meaning" ? false : null) } }).searchByMeaning, false);
+  assert.equal(readSettings({ settings: { get: (id) => (id === "show-scores" ? false : null) } }).showScores, false);
 });
 
 test("hidden branches parse commas, bracketed titles with commas, blanks and repeats", () => {
