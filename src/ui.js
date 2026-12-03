@@ -23,7 +23,7 @@ import {
   savePinned,
   unpinSearch,
 } from "./saved.js";
-import { formatPoints, formatScoreDetail, formatScoreSummary } from "./score.js";
+import { formatPoints, formatScoreDetail, formatScoreSummary, glyphMetrics } from "./score.js";
 import { isWeakForMeaning } from "./search.js";
 import { highlightSegments, snippetWindow, truncatePath } from "./view.js";
 
@@ -674,6 +674,7 @@ export function createSearchWindow({
       const label = doc.createElement("span");
       label.className = "strata-score-detail-label";
       label.textContent = item.label;
+      label.setAttribute("title", item.label);
 
       const pts = doc.createElement("span");
       pts.className = "strata-score-detail-pts";
@@ -701,7 +702,7 @@ export function createSearchWindow({
     return box;
   }
 
-  function syncScoreDetail() {
+  function syncScoreDetail({ scroll = false } = {}) {
     if (!scoreDetailOpen || !showScoresEnabled() || mode !== "results") {
       clearScoreDetailEl();
       return;
@@ -718,6 +719,9 @@ export function createSearchWindow({
     scoreDetailEl = createScoreDetailElement(result);
     scoreDetailRowEl = rowEl;
     rowEl.append(scoreDetailEl);
+    if (scroll && typeof rowEl.scrollIntoView === "function") {
+      rowEl.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function createScoreElement(result, row) {
@@ -732,9 +736,11 @@ export function createSearchWindow({
     glyphEl.className = "strata-score-glyph";
     glyphEl.setAttribute("aria-hidden", "true");
     const terms = (score.terms || []).slice(0, 8);
-    const levels = Math.max(1, Number(activeLevels) || 4);
+    const { levels, bandPitch, chipHeight, height } = glyphMetrics(activeLevels);
     glyphEl.style.setProperty("width", `${terms.length * 7}px`);
-    glyphEl.style.setProperty("height", `${(levels + 1) * 4}px`);
+    glyphEl.style.setProperty("height", `${height}px`);
+    glyphEl.style.setProperty("--strata-band-pitch", `${bandPitch}px`);
+    glyphEl.style.setProperty("--strata-chip-height", `${chipHeight}px`);
 
     for (let col = 0; col < terms.length; col += 1) {
       const term = terms[col];
@@ -745,7 +751,8 @@ export function createSearchWindow({
       chip.setAttribute("data-band", String(band));
       chip.setAttribute("data-term", String(term.index));
       chip.style.setProperty("left", `${col * 7 + 1}px`);
-      chip.style.setProperty("top", `${band * 4}px`);
+      chip.style.setProperty("top", `${band * bandPitch}px`);
+      chip.style.setProperty("height", `${chipHeight}px`);
       glyphEl.append(chip);
     }
 
@@ -760,9 +767,9 @@ export function createSearchWindow({
       scoreDetailOpen = !scoreDetailOpen;
       const entry = selectableByEl.get(row);
       if (entry && entry.index !== selectedIndex) {
-        updateSelection(entry.index, { scroll: false });
+        updateSelection(entry.index, { scroll: scoreDetailOpen });
       } else {
-        syncScoreDetail();
+        syncScoreDetail({ scroll: scoreDetailOpen });
       }
     });
     return scoreEl;
@@ -791,12 +798,13 @@ export function createSearchWindow({
     if (next?.el) {
       next.el.classList.add("strata-row-selected");
       next.el.setAttribute("aria-selected", "true");
-      if (scroll && typeof next.el.scrollIntoView === "function") {
-        next.el.scrollIntoView({ block: "nearest" });
-      }
     }
 
     syncScoreDetail();
+
+    if (scroll && next?.el && typeof next.el.scrollIntoView === "function") {
+      next.el.scrollIntoView({ block: "nearest" });
+    }
 
     if (next?.kind === "result") {
       preview?.show(next.result, next.result.terms || activeTerms);
@@ -1890,7 +1898,7 @@ export function createSearchWindow({
       if (!showScoresEnabled()) return;
       event.preventDefault();
       scoreDetailOpen = !scoreDetailOpen;
-      syncScoreDetail();
+      syncScoreDetail({ scroll: scoreDetailOpen });
       return;
     }
 

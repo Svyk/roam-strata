@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { createStrataExtensionTools } from "../src/ai-tools.js";
 import { isPatternTerm } from "../src/query.js";
-import { buildScoreModel, formatPoints, formatScoreDetail, formatScoreSummary } from "../src/score.js";
+import { buildScoreModel, formatPoints, formatScoreDetail, formatScoreSummary, glyphMetrics } from "../src/score.js";
 import { createSearchSession } from "../src/search.js";
 
 function createFixtureAdapter(nodesList, refPairs = [], frecencyMap = {}) {
@@ -502,6 +502,19 @@ test("v0.7 §1.2: formatPoints formats exact, decimal, and sub-thousandth points
   assert.equal(formatPoints(0.0004), "<0.001");
   assert.equal(formatPoints(0.001), "0.001");
   assert.equal(formatPoints(0), "0");
+});
+
+test("v0.7 §1.7.3: glyphMetrics follows band pitch table and stays <= 24px for Levels 2..8", () => {
+  assert.deepEqual(glyphMetrics(2), { levels: 2, bands: 3, bandPitch: 4, chipHeight: 3, height: 12 });
+  assert.deepEqual(glyphMetrics(3), { levels: 3, bands: 4, bandPitch: 4, chipHeight: 3, height: 16 });
+  assert.deepEqual(glyphMetrics(4), { levels: 4, bands: 5, bandPitch: 4, chipHeight: 3, height: 20 });
+  assert.deepEqual(glyphMetrics(5), { levels: 5, bands: 6, bandPitch: 4, chipHeight: 3, height: 24 });
+  assert.deepEqual(glyphMetrics(6), { levels: 6, bands: 7, bandPitch: 3, chipHeight: 2, height: 21 });
+  assert.deepEqual(glyphMetrics(7), { levels: 7, bands: 8, bandPitch: 3, chipHeight: 2, height: 24 });
+  assert.deepEqual(glyphMetrics(8), { levels: 8, bands: 9, bandPitch: 2, chipHeight: 2, height: 18 });
+  for (let lv = 2; lv <= 8; lv += 1) {
+    assert.ok(glyphMetrics(lv).height <= 24);
+  }
 });
 
 test("v0.7 §1.2 & §1.3: formatScoreSummary and formatScoreDetail match spec phrasing", () => {

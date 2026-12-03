@@ -17,6 +17,21 @@ export function formatPoints(points) {
   return rounded.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
 }
 
+export function glyphMetrics(levels) {
+  const num = Number(levels);
+  const clamped = Number.isFinite(num) ? Math.max(2, Math.min(8, Math.round(num))) : 4;
+  const bandPitch = clamped <= 5 ? 4 : (clamped <= 7 ? 3 : 2);
+  const chipHeight = clamped <= 5 ? 3 : 2;
+  const bands = clamped + 1;
+  return {
+    levels: clamped,
+    bands,
+    bandPitch,
+    chipHeight,
+    height: bands * bandPitch,
+  };
+}
+
 export function buildScoreModel(item, labels) {
   if (!item || typeof item.points !== "number" || !Number.isFinite(item.points)) {
     return null;
