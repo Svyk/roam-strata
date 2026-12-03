@@ -132,7 +132,34 @@ No change. It already returns `points` and `levels_down`.
 
 ## 2. Sibling distance
 
-Reserved. The host simulates it on a real graph first. Work order 2 carries the rule if it helps.
+Not built. The host simulated it on the 250k-node notes graph first (December 2, 2026).
+
+Rule tested: for a result, look at its direct children that carry a term's nearest hit. The span is the smallest
+run of child positions that covers one such child for every term found below the result (`0` when fewer than two
+terms are below). Among equal points the smaller span wins. It was tried at three places in the tie-break order,
+with the raw span and with a log-bucketed span, and as a variant that weighs rarity by the window.
+
+Test: 300 known-item searches per set (seed 11). Words were taken from adjacent children of one parent, from
+children as far apart as possible, or at random (the usual test); each with rare words and with gist words.
+Change in mean reciprocal rank against 0.6.1, 95 % interval, searches that moved up / down:
+
+| Place in the order | adjacent, rare | random, rare | far apart, rare | adjacent, gist | random, gist |
+|---|---|---|---|---|---|
+| before match quality | +0.002 [0.000, 0.005] 5/2 | −0.003 [−0.008, 0.000] 5/10 | −0.008 [−0.015, −0.002] 3/18 | −0.003 [−0.007, 0.000] 12/28 | −0.002 [−0.006, 0.003] 6/27 |
+| after match quality | +0.002 [0.000, 0.005] 6/1 | −0.002 [−0.006, 0.000] 4/7 | −0.001 [−0.004, 0.001] 3/9 | −0.002 [−0.006, 0.001] 13/13 | −0.001 [−0.005, 0.003] 6/19 |
+| after rarity (whole part) | 0.000 2/1 | 0.000 2/2 | −0.001 3/5 | 0.000 5/6 | +0.001 [−0.001, 0.005] 4/9 |
+
+The log-bucketed span gave the same numbers within 0.001. The windowed-rarity variant was worse on every set
+(−0.002 to −0.007).
+
+Reading: where the rule can act it moves 2 to 10 % of searches, and at least as many down as up. The one gain
+(adjacent rare words, 6 searches of 300) is paid for on the usual test. Placed after rarity it changes almost
+nothing. The cause is the outline itself: most parents have few children. Words picked from children as far
+apart as possible were 2.9 positions apart on average, against 1.9 for adjacent picks, so the signal has almost
+no range. Cost was 1 to 5 ms per search.
+
+Docs: **Sibling distance** leaves the README's **Not yet** list. `docs/how-it-works.md` says that the order of
+siblings is not used and why; `docs/testing.md` gets the table above. The host writes these.
 
 ## 3. README for Roam Depot
 
