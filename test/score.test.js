@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { access, readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { createStrataExtensionTools } from "../src/ai-tools.js";
@@ -578,6 +579,82 @@ test("v0.7 §1.2 & §1.3: formatScoreSummary and formatScoreDetail match spec ph
     "100 points: lemon 100 (1 level down through a page link)",
   );
   assert.equal(formatScoreDetail(linked, { isPage: false }).rows[0].where, "1 level down through a page link");
+});
+
+test("v0.7 §3: README structure, images, links, docs split, and CHANGELOG [0.7.0]", async () => {
+  const root = new URL("../", import.meta.url);
+  const readme = await readFile(new URL("README.md", root), "utf8");
+  const howItWorks = await readFile(new URL("docs/how-it-works.md", root), "utf8");
+  const testing = await readFile(new URL("docs/testing.md", root), "utf8");
+  const changelog = await readFile(new URL("CHANGELOG.md", root), "utf8");
+
+  // Required section order
+  const headings = [
+    "# Strata",
+    "## What it does",
+    "## Install",
+    "## Usage and keys",
+    "## Query syntax",
+    "## Settings",
+    "## Saved searches",
+    "## Reveal",
+    "## Highlights and preview",
+    "## AI tool",
+    "## Privacy",
+    "## How it was tested",
+    "## Credit",
+    "## Not yet",
+    "## License",
+  ];
+  let lastPos = -1;
+  for (const heading of headings) {
+    const pos = readme.indexOf(heading);
+    assert.ok(pos > lastPos, `expected "${heading}" in order (pos=${pos}, prev=${lastPos})`);
+    lastPos = pos;
+  }
+
+  // Absolute image URLs; no local image files created
+  const searchImg = "https://raw.githubusercontent.com/Svyk/roam-strata/main/docs/img/search.png";
+  const scoreImg = "https://raw.githubusercontent.com/Svyk/roam-strata/main/docs/img/score.png";
+  assert.ok(readme.includes(searchImg), "README must reference search.png by absolute URL");
+  assert.ok(readme.includes(scoreImg), "README must reference score.png by absolute URL");
+  assert.ok(readme.indexOf(searchImg) < readme.indexOf("## What it does"), "search.png belongs in intro");
+  assert.ok(
+    readme.indexOf(scoreImg) > readme.indexOf("## What it does")
+      && readme.indexOf(scoreImg) < readme.indexOf("## Install"),
+    "score.png belongs in What it does",
+  );
+  await assert.rejects(() => access(new URL("docs/img/search.png", root)));
+  await assert.rejects(() => access(new URL("docs/img/score.png", root)));
+
+  // Links to docs/how-it-works.md and docs/testing.md
+  assert.ok(readme.includes("docs/how-it-works.md"));
+  assert.ok(readme.includes("docs/testing.md"));
+
+  // Keys table lists Alt+S; Settings table lists Show scores
+  assert.match(readme, /\|\s*`Alt\+S`\s*\|/);
+  assert.match(readme, /\|\s*Show scores\s*\|\s*On\s*\|/);
+
+  // Credit links Alexander Rink's thread
+  assert.ok(readme.includes("Alexander Rink"));
+  assert.ok(readme.includes("https://x.com/rcvd_io/status/1488609443952705542"));
+
+  // "How it was tested" is at most 6 lines in README
+  const testedStart = readme.indexOf("## How it was tested") + "## How it was tested".length;
+  const testedEnd = readme.indexOf("## Credit");
+  const testedLines = readme.slice(testedStart, testedEnd).trim().split("\n").filter((l) => l.trim().length > 0);
+  assert.ok(testedLines.length >= 1 && testedLines.length <= 6, `expected <= 6 lines, got ${testedLines.length}`);
+
+  // Moved text preserved in docs/how-it-works.md and docs/testing.md
+  assert.ok(howItWorks.includes("1000 / 10^mark"));
+  assert.ok(howItWorks.includes("searchSurprise >= 10"));
+  assert.ok(howItWorks.includes("stud(?:y|ie)"));
+  assert.ok(testing.includes("0.640 to 0.656"));
+  assert.ok(testing.includes("560 known-item searches live in Roam Desktop on Readwisenotes"));
+  assert.ok(testing.includes("held-out searches"));
+
+  // CHANGELOG has [0.7.0]
+  assert.ok(changelog.includes("## [0.7.0]"));
 });
 
 const EXPECTED_061 = {
