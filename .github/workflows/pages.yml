@@ -34,6 +34,8 @@ jobs:
         run: npm run check
       - name: Refuse stale generated artifacts
         run: git diff --exit-code -- extension.js extension.css deploy
+      - name: Add the overview video to the site
+        run: mkdir -p deploy/media && cp docs/video/strata-short.mp4 deploy/media/strata-short.mp4
       - name: Configure GitHub Pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - name: Upload Pages artifact

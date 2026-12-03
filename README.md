@@ -2,6 +2,10 @@
 
 Strata is a Roam Research search extension that finds where your search words meet in the outline, even when no single block holds them all.
 
+[![Two-minute overview video](https://raw.githubusercontent.com/Svyk/roam-strata/main/docs/img/video.png)](https://svyk.github.io/roam-strata/media/strata-short.mp4)
+
+[Watch the two-minute overview](https://svyk.github.io/roam-strata/media/strata-short.mp4). Narration and slides were generated with Google NotebookLM. The search screenshots in it are real.
+
 ![Strata search window with results](https://raw.githubusercontent.com/Svyk/roam-strata/main/docs/img/search.png)
 
 ## What it does
@@ -153,4 +157,4 @@ https://x.com/rcvd_io/status/1488609443952705542
 
 ## License
 
-[MIT](https://github.com/Svyk/roam-strata/blob/main/LICENSE)
+[MIT](https://github.com/Svyk/roam-strata/blob/main/LICENSE) for the code. The overview video and the screenshots are not under the MIT license.

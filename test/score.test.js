@@ -640,6 +640,21 @@ test("v0.7 §3: README structure, images, links, docs split, and CHANGELOG [0.7.
   await access(new URL("docs/img/search.png", root));
   await access(new URL("docs/img/score.png", root));
 
+  // Overview video: poster and link by absolute URL, the AI credit, and the Pages step that publishes the file
+  const videoPoster = "https://raw.githubusercontent.com/Svyk/roam-strata/main/docs/img/video.png";
+  const videoUrl = "https://svyk.github.io/roam-strata/media/strata-short.mp4";
+  assert.ok(readme.includes(videoPoster), "README must reference the video poster by absolute URL");
+  assert.ok(readme.includes(videoUrl), "README must link the overview video on the Pages site");
+  assert.ok(readme.includes("generated with Google NotebookLM"), "README must say the narration and slides are AI-generated");
+  assert.ok(readme.includes("not under the MIT license"), "README must keep the video and screenshots out of the MIT grant");
+  await access(new URL("docs/img/video.png", root));
+  await access(new URL("docs/video/strata-short.mp4", root));
+  const pagesWorkflow = await readFile(new URL(".github/workflows/pages.yml", root), "utf8");
+  assert.ok(
+    pagesWorkflow.includes("cp docs/video/strata-short.mp4 deploy/media/strata-short.mp4"),
+    "the Pages workflow must publish the video at the URL the README links",
+  );
+
   // Links to docs/how-it-works.md and docs/testing.md
   assert.ok(readme.includes("docs/how-it-works.md"));
   assert.ok(readme.includes("docs/testing.md"));
