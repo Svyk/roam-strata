@@ -158,8 +158,65 @@ Style: plain words, short sentences, no sales language, no emojis. Say what a th
 
 ## 4. Setup hardening
 
-Reserved. The host tests 0.6.1 in a browser, at phone size, on a small graph, on a read-only graph and with
-semantic search off, and lists what to fix here.
+### 4.0 What the host tested (0.6.1, December 2, 2026)
+
+| Setup | Result |
+|---|---|
+| Chrome (not the desktop app), signed in | Works. |
+| New local graph of 59 blocks, semantic search off | Works: ranking, typo fix, word forms, near misses, scopes, time filter, pins, reveal, AI tool; the status line shows `by meaning: off`. No errors. |
+| Read-only graph (Roam's public help graph, 15,796 nodes) | Works. Reveal unfolds a block in the open window only; after a reload the block is folded again, so nothing is written. |
+| iPhone size (390 × 844, touch, phone user agent, Roam's full site) | The window fits and rows open on tap. Five problems, fixed below. |
+
+Not tested: the Roam mobile apps.
+
+Problems at phone size:
+
+1. There is no way to open Strata. Roam's phone layout has no Command Palette entry.
+2. The window has no close control. Only a 12 px strip at each side and 62 px above and below close it.
+3. The search input is 15 px, so iOS zooms the page when it gets focus.
+4. The hint line lists keyboard shortcuts.
+5. Pinning needs `Alt+P`.
+
+### 4.1 Toolbar button
+
+- Setting **Toolbar button** (default On). Turning it on or off takes effect without a reload.
+- Element: `span.bp3-button.bp3-minimal.bp3-small.bp3-icon-layers.strata-topbar-button` with `role="button"`,
+  `tabindex="0"`, `title` and `aria-label` `Strata search`. Click, `Enter` or `Space` does what the
+  **Strata: Search across blocks** command does.
+- Place: in `.rm-topbar`, right after the child that holds `.rm-find-or-create-wrapper` or `.bp3-icon-search`;
+  else right before `.rm-topbar__help`; else at the end of `.rm-topbar`. If `.rm-topbar` does not exist at load,
+  no button is added until it does (checked on `hashchange`).
+- Roam can re-render the toolbar. Watch `.rm-topbar` with one `MutationObserver` (`childList` only, no subtree)
+  and put the button back when it is gone. On `hashchange`, check that the watched toolbar is still in the
+  document and resolve it again if not. No observer on `document.body`, no timers.
+- Unload removes the button, the observer and the listener. At most one button exists at any time.
+
+### 4.2 Close control
+
+`button.strata-close` (`aria-label="Close"`, text `×`) at the right end of the input row. It closes the window
+like `Esc`. CSS shows it only for `(hover: none)` or `(max-width: 760px)`; on a desktop-size window with a mouse
+the input row looks as in 0.6.1.
+
+### 4.3 Touch sizes
+
+Under `(hover: none) and (pointer: coarse)`: the search input is 16 px; each evidence line is at least 28 px
+high; the score (§1.2) and the close control have a tap area of at least 32 × 32 px.
+
+### 4.4 Hint line on touch devices
+
+When `roamAlphaAPI.platform.isTouchDevice` is true the empty-input hint shows the query syntax only
+(`"phrase" · -exclude · [[page]] · in:[[page]]`) and no keys.
+
+### 4.5 Pin control
+
+After a search has run and pinning is available, the status line ends with a `pin` control, or `unpin` when the
+current search is pinned. A click or tap does what `Alt+P` does for that search; `unpin` removes the pin. It is a
+`button` with class `strata-pin`. `Alt+P` works as before.
+
+### 4.6 README
+
+**Usage** says: on a phone, open Strata from the toolbar button; copying a reference and opening in the sidebar
+need a keyboard; tested at phone size in a browser, not on the Roam mobile apps.
 
 ## 5. Tests and docs
 
