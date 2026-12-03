@@ -1224,6 +1224,79 @@ function bestTitleSuggestion(typed, titles) {
   return best;
 }
 
+// src/score.js
+var POINTS_DIVISOR2 = 1e5;
+function pointsForMark(mark) {
+  return unitsForMark(mark) / POINTS_DIVISOR2;
+}
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+function buildScoreModel(item, labels) {
+  if (!item || typeof item.points !== "number" || !Number.isFinite(item.points)) {
+    return null;
+  }
+  const termLabels = Array.isArray(labels) ? labels : Array.isArray(item.fullTerms) ? item.fullTerms : Array.isArray(item.terms) ? item.terms : [];
+  const marks = Array.isArray(item.marks) ? item.marks : [];
+  const hasDrop = Number.isInteger(item.dropIndex) && item.dropIndex >= 0 && item.dropIndex < termLabels.length && marks.length === termLabels.length - 1;
+  const terms = [];
+  let wholeWords = 0;
+  let termCount = 0;
+  for (let i = 0; i < termLabels.length; i += 1) {
+    const label = String(termLabels[i] ?? "");
+    if (hasDrop && i === item.dropIndex) {
+      terms.push({
+        index: i,
+        label,
+        mark: null,
+        points: 0,
+        quality: null,
+        via: null
+      });
+      continue;
+    }
+    const sub = hasDrop && i > item.dropIndex ? i - 1 : i;
+    const rawMark = marks[sub];
+    const mark = typeof rawMark === "number" && Number.isFinite(rawMark) ? rawMark : null;
+    if (mark === null) {
+      terms.push({
+        index: i,
+        label,
+        mark: null,
+        points: 0,
+        quality: null,
+        via: null
+      });
+      continue;
+    }
+    const rawQuality = item.qualities?.[sub];
+    const quality = typeof rawQuality === "number" && Number.isFinite(rawQuality) ? rawQuality : null;
+    const via = item.viaPageLink?.[sub] ? "link" : item.viaRef?.[sub] ? "ref" : null;
+    termCount += 1;
+    if (quality === 3) wholeWords += 1;
+    terms.push({
+      index: i,
+      label,
+      mark,
+      points: pointsForMark(mark),
+      quality,
+      via
+    });
+  }
+  return {
+    points: item.points,
+    terms,
+    ties: {
+      wholeWords,
+      termCount,
+      significance: finiteNumber(item.significance),
+      frecency: finiteNumber(item.frecency),
+      recency: finiteNumber(item.recency)
+    },
+    wordForm: Boolean(item.wordForm)
+  };
+}
+
 // src/view.js
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1772,7 +1845,7 @@ function mergeNearMissRuns(runs, order = DEFAULT_ORDER) {
   }
   return [...mergedById.values()].sort(compare);
 }
-function buildViewModels(slice, terms, parents, nodeById) {
+function buildViewModels(slice, terms, parents, nodeById, labels = terms) {
   const parentOf = (id) => parents.get(id);
   const models = [];
   for (const item of slice) {
@@ -1791,7 +1864,8 @@ function buildViewModels(slice, terms, parents, nodeById) {
       points: item.points,
       marks: item.marks,
       evidence,
-      without: item.without ?? null
+      without: item.without ?? null,
+      score: buildScoreModel(item, labels)
     };
     if (item.likely) model.likely = true;
     if (item.wordForm) model.wordForm = true;
@@ -2675,6 +2749,7 @@ function createSearchSession({
           break;
         }
         const needles = terms.map((t, i) => t.kind === "ref" && termIds[i] !== null ? canonicalTitle(titles, termIds[i]) ?? t.term : t.term);
+        const legendLabels = terms.map((t) => t.kind === "ref" ? t.raw : t.term);
         const parentOf = (id) => index.parents.get(id);
         const referrers = followRefs ? index.referrers : null;
         const parentsOf = (id) => {
@@ -2931,7 +3006,7 @@ function createSearchSession({
             const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
             const nodeById = await adapter.pullNodes(idsToPull);
             if (isCancelled()) return { cancelled: true, results: [], items: [] };
-            const models = buildViewModels(slice, needles, parentsSnapshot, nodeById);
+            const models = buildViewModels(slice, needles, parentsSnapshot, nodeById, legendLabels);
             countDropped(slice, models);
             cursor = nextEnd;
             for (const m of models) collected.push(m);
@@ -3039,7 +3114,7 @@ function createSearchSession({
             const extraNodes = await adapter.pullNodes(extraIds);
             if (isCancelled()) return { cancelled: true };
             if (leadItems.length > 0) {
-              likely = buildViewModels(leadItems, needles, parentsSnapshot, extraNodes);
+              likely = buildViewModels(leadItems, needles, parentsSnapshot, extraNodes, legendLabels);
               leadPulledItems = leadItems.filter((item) => {
                 const node = extraNodes.get(item.id);
                 return Boolean(node && node.uid);
@@ -3048,7 +3123,7 @@ function createSearchSession({
             groups = selectedGroups.map((g) => ({
               without: g.without,
               termIndex: g.dropIndex,
-              results: buildViewModels(g.items, needles, parentsSnapshot, extraNodes)
+              results: buildViewModels(g.items, needles, parentsSnapshot, extraNodes, legendLabels)
             })).filter((g) => g.results.length > 0);
             for (const g of selectedGroups) {
               for (const item of g.items) {
@@ -3061,7 +3136,7 @@ function createSearchSession({
           const leadIds = collectIdsForSlice(leadItems, parentsSnapshot);
           const leadNodes = await adapter.pullNodes(leadIds);
           if (isCancelled()) return { cancelled: true };
-          likely = buildViewModels(leadItems, needles, parentsSnapshot, leadNodes);
+          likely = buildViewModels(leadItems, needles, parentsSnapshot, leadNodes, legendLabels);
           leadPulledItems = leadItems.filter((item) => {
             const node = leadNodes.get(item.id);
             return Boolean(node && node.uid);
@@ -3267,7 +3342,8 @@ function createSearchSession({
               marks: [],
               evidence: [],
               without: null,
-              byMeaning: true
+              byMeaning: true,
+              score: null
             });
           }
           return { cancelled: false, available: true, results: models, total: models.length };
@@ -5299,7 +5375,7 @@ var SAVED_SETTING = "saved-searches";
 function recentKey(graphName) {
   return `strata:recent:${graphName}`;
 }
-function finiteNumber(value, fallback) {
+function finiteNumber2(value, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
 function cleanQuery(value) {
@@ -5329,7 +5405,7 @@ function loadRecent(storage, key) {
       const query = cleanQuery(item?.query);
       if (!query || seen.has(query)) continue;
       seen.add(query);
-      out.push({ query, total: finiteNumber(item.total, null), at: finiteNumber(item.at, 0) });
+      out.push({ query, total: finiteNumber2(item.total, null), at: finiteNumber2(item.at, 0) });
       if (out.length >= RECENT_MAX) break;
     }
     return out;
@@ -5342,7 +5418,7 @@ function recordRecent(storage, key, { query, total, at }) {
   const current = loadRecent(storage, key);
   if (!clean) return current;
   const next = [
-    { query: clean, total: finiteNumber(total, null), at: finiteNumber(at, 0) },
+    { query: clean, total: finiteNumber2(total, null), at: finiteNumber2(at, 0) },
     ...current.filter((item) => item.query !== clean)
   ].slice(0, RECENT_MAX);
   try {
@@ -5370,10 +5446,10 @@ function loadPinned(settings) {
     seen.add(query);
     out.push({
       query,
-      pinnedAt: finiteNumber(item.pinnedAt, 0),
+      pinnedAt: finiteNumber2(item.pinnedAt, 0),
       seenUids: cleanUids(item.seenUids),
-      total: finiteNumber(item.total, 0),
-      lastOpenedAt: finiteNumber(item.lastOpenedAt, 0)
+      total: finiteNumber2(item.total, 0),
+      lastOpenedAt: finiteNumber2(item.lastOpenedAt, 0)
     });
     if (out.length >= PINNED_MAX) break;
   }
@@ -5397,7 +5473,7 @@ function pinSearch(list, { query, uids, total, now }) {
     query: clean,
     pinnedAt: now,
     seenUids: cleanUids(uids),
-    total: finiteNumber(total, 0),
+    total: finiteNumber2(total, 0),
     lastOpenedAt: now
   };
   return { list: [...list, entry], status: "pinned" };
@@ -5410,7 +5486,7 @@ function markPinnedOpened(list, query, { uids, total, now }) {
   const next = list.map((item) => {
     if (item.query !== query) return item;
     changed = true;
-    return { ...item, seenUids: cleanUids(uids), total: finiteNumber(total, item.total), lastOpenedAt: now };
+    return { ...item, seenUids: cleanUids(uids), total: finiteNumber2(total, item.total), lastOpenedAt: now };
   });
   return changed ? next : list;
 }

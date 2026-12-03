@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { createStrataExtensionTools } from "../src/ai-tools.js";
 import { isPatternTerm } from "../src/query.js";
+import { buildScoreModel, formatPoints, formatScoreDetail, formatScoreSummary } from "../src/score.js";
 import { createSearchSession } from "../src/search.js";
 
 function createFixtureAdapter(nodesList, refPairs = [], frecencyMap = {}) {
@@ -251,6 +252,332 @@ test("v0.7 §1.6: no ranking, section, or strata_search change from 0.6.1", asyn
   }
 
   assert.deepEqual(actual, EXPECTED_061);
+});
+
+test("v0.7 §1.1: buildScoreModel handles the three README examples and returns null for rows without points", () => {
+  const labels = ["pepper", "salt", "steak"];
+
+  const s1 = buildScoreModel({
+    points: 3000,
+    marks: [0, 0, 0],
+    qualities: [3, 2, 3],
+    viaRef: [false, false, false],
+    significance: 14.24,
+    frecency: 1.5,
+    recency: Date.UTC(2026, 10, 30),
+  }, labels);
+  assert.deepEqual(s1, {
+    points: 3000,
+    terms: [
+      { index: 0, label: "pepper", mark: 0, points: 1000, quality: 3, via: null },
+      { index: 1, label: "salt", mark: 0, points: 1000, quality: 2, via: null },
+      { index: 2, label: "steak", mark: 0, points: 1000, quality: 3, via: null },
+    ],
+    ties: {
+      wholeWords: 2,
+      termCount: 3,
+      significance: 14.24,
+      frecency: 1.5,
+      recency: Date.UTC(2026, 10, 30),
+    },
+    wordForm: false,
+  });
+  assert.equal(s1.terms.reduce((sum, t) => sum + t.points, 0), s1.points);
+
+  const s2 = buildScoreModel({
+    points: 2100,
+    marks: [0, 1, 0],
+    qualities: [3, 3, 3],
+    viaRef: [false, false, false],
+  }, labels);
+  assert.equal(s2.points, 2100);
+  assert.deepEqual(s2.terms.map((t) => [t.index, t.label, t.mark, t.points]), [
+    [0, "pepper", 0, 1000],
+    [1, "salt", 1, 100],
+    [2, "steak", 0, 1000],
+  ]);
+  assert.deepEqual(s2.ties, {
+    wholeWords: 3,
+    termCount: 3,
+    significance: 0,
+    frecency: 0,
+    recency: 0,
+  });
+
+  const s3 = buildScoreModel({
+    points: 210,
+    marks: [1, 1, 2],
+    qualities: [3, 3, 3],
+    viaRef: [false, false, false],
+  }, labels);
+  assert.equal(s3.points, 210);
+  assert.deepEqual(s3.terms.map((t) => [t.mark, t.points]), [
+    [1, 100],
+    [1, 100],
+    [2, 10],
+  ]);
+  assert.equal(s3.terms.reduce((sum, t) => sum + t.points, 0), s3.points);
+
+  assert.equal(buildScoreModel({ points: null, marks: [], byMeaning: true }, labels), null);
+  assert.equal(buildScoreModel(null, labels), null);
+});
+
+test("v0.7 §1.1: buildScoreModel maps dropped-term rows back to full query indexes and sums to score.points", () => {
+  const labels = ["alpha", "beta", "gamma"];
+  const droppedMiddle = buildScoreModel({
+    points: 1100,
+    marks: [0, 1],
+    qualities: [3, 2],
+    viaRef: [false, true],
+    dropIndex: 1,
+    without: "beta",
+    significance: 8.5,
+  }, labels);
+
+  assert.deepEqual(droppedMiddle, {
+    points: 1100,
+    terms: [
+      { index: 0, label: "alpha", mark: 0, points: 1000, quality: 3, via: null },
+      { index: 1, label: "beta", mark: null, points: 0, quality: null, via: null },
+      { index: 2, label: "gamma", mark: 1, points: 100, quality: 2, via: "ref" },
+    ],
+    ties: {
+      wholeWords: 1,
+      termCount: 2,
+      significance: 8.5,
+      frecency: 0,
+      recency: 0,
+    },
+    wordForm: false,
+  });
+  assert.equal(droppedMiddle.terms.reduce((sum, t) => sum + t.points, 0), droppedMiddle.points);
+
+  const droppedFirst = buildScoreModel({
+    points: 1010,
+    marks: [0, 2],
+    qualities: [3, 1],
+    viaRef: [false, false],
+    viaPageLink: [false, true],
+    dropIndex: 0,
+    without: "alpha",
+    wordForm: true,
+  }, labels);
+  assert.deepEqual(droppedFirst.terms, [
+    { index: 0, label: "alpha", mark: null, points: 0, quality: null, via: null },
+    { index: 1, label: "beta", mark: 0, points: 1000, quality: 3, via: null },
+    { index: 2, label: "gamma", mark: 2, points: 10, quality: 1, via: "link" },
+  ]);
+  assert.equal(droppedFirst.wordForm, true);
+  assert.equal(droppedFirst.ties.wholeWords, 1);
+  assert.equal(droppedFirst.ties.termCount, 2);
+});
+
+test("v0.7 §1.1: search session populates score models for exact, ref, page-link, page, word-form, lead-group, closest, weak-group, and By meaning rows", async () => {
+  const { nodes, refs, frecency } = buildBaselineFixture();
+  const { session } = createFixtureAdapter(nodes, refs, frecency);
+
+  // 1. README 3 examples + ties (frecency on b-ps, quality 2 on Salted)
+  const ex = await session.search("pepper salt steak", { maxLevels: 4, autocorrect: false });
+  assert.deepEqual(ex.results.map((r) => r.score.points), [3000, 2100, 210]);
+  assert.equal(ex.results[0].score.terms[1].quality, 2); // Salted -> start of word
+  assert.equal(ex.results[0].score.ties.wholeWords, 2);
+  assert.equal(ex.results[0].score.ties.termCount, 3);
+  assert.ok(ex.results[0].score.ties.significance > 0);
+  assert.ok(ex.results[0].score.ties.recency > 0);
+  assert.equal(ex.results[1].score.ties.frecency, 2.5);
+  assert.deepEqual(ex.results[1].score.terms.map((t) => t.mark), [0, 1, 0]);
+  assert.deepEqual(ex.results[2].score.terms.map((t) => t.mark), [1, 1, 2]);
+
+  // 2. Block reference (via: "ref")
+  const refRes = await session.search("thyme rosemary", { maxLevels: 4, autocorrect: false });
+  assert.equal(refRes.results[0].score.terms[0].via, null);
+  assert.equal(refRes.results[0].score.terms[1].via, "ref");
+  assert.equal(refRes.results[0].score.terms[1].mark, 1);
+
+  // 3. Page link (via: "link")
+  const linkRes = await session.search("garlic lemon", { maxLevels: 4, autocorrect: false });
+  assert.equal(linkRes.results[0].score.terms[0].via, null);
+  assert.equal(linkRes.results[0].score.terms[1].via, "link");
+  assert.equal(linkRes.results[0].score.terms[1].mark, 2);
+
+  // 4. Page term label matches status-line legend ([[Sauce Book]])
+  const pageTermRes = await session.search("[[Sauce Book]] garlic", { maxLevels: 4, autocorrect: false });
+  assert.equal(pageTermRes.results[0].score.terms[0].label, "[[Sauce Book]]");
+  assert.equal(pageTermRes.results[0].score.terms[1].label, "garlic");
+
+  // 5. Page result (isPage: true)
+  const pageRes = await session.search("Grill Notes thyme", { maxLevels: 4, autocorrect: false });
+  assert.equal(pageRes.results[0].isPage, true);
+  assert.deepEqual(pageRes.results[0].score.terms.map((t) => t.mark), [0, 0, 1]);
+
+  // 6. Word-form row
+  const formRes = await session.search("planning autumn", { maxLevels: 4, autocorrect: false });
+  assert.equal(formRes.results[0].score.wordForm, false);
+  assert.equal(formRes.results[1].score.wordForm, true);
+  assert.deepEqual(formRes.results[1].score.terms.map((t) => t.label), ["planning", "autumn"]);
+
+  // 7. Weak search: lead-group rows (likely) AND weak-match group rows (groups)
+  const weakRes = await session.search("alpha beta gamma", { maxLevels: 4, autocorrect: false });
+  assert.equal(weakRes.weak, true);
+  assert.ok(weakRes.likely.length > 0);
+  for (const row of weakRes.likely) {
+    assert.equal(row.score.terms.length, 3);
+    assert.deepEqual(row.score.terms.map((t) => [t.index, t.label]), [
+      [0, "alpha"],
+      [1, "beta"],
+      [2, "gamma"],
+    ]);
+    assert.equal(row.score.terms[2].mark, null);
+    assert.equal(row.score.terms[2].points, 0);
+    assert.equal(row.score.terms[2].quality, null);
+    assert.equal(row.score.terms[2].via, null);
+    assert.equal(row.score.terms.reduce((sum, t) => sum + t.points, 0), row.score.points);
+    assert.equal(row.score.ties.termCount, 2);
+  }
+  assert.ok(weakRes.groups.length >= 2);
+  const withoutBeta = weakRes.groups.find((g) => g.without === "beta");
+  assert.ok(withoutBeta && withoutBeta.results.length > 0);
+  const gRow = withoutBeta.results[0];
+  assert.deepEqual(gRow.score.terms.map((t) => [t.index, t.label, t.mark !== null]), [
+    [0, "alpha", true],
+    [1, "beta", false],
+    [2, "gamma", true],
+  ]);
+  assert.equal(gRow.score.terms[1].mark, null);
+  assert.equal(gRow.score.terms.reduce((sum, t) => sum + t.points, 0), gRow.score.points);
+
+  // 8. Closest rows (zero-result near misses) + lead group on closest search
+  const closeRes = await session.search("alpha beta zeta", { maxLevels: 4, autocorrect: false });
+  assert.equal(closeRes.closest, true);
+  assert.ok(closeRes.likely.length > 0);
+  assert.ok(closeRes.results.length > 0);
+  for (const row of [...closeRes.likely, ...closeRes.results]) {
+    assert.equal(row.score.terms.length, 3);
+    assert.deepEqual(row.score.terms.map((t) => [t.index, t.label]), [
+      [0, "alpha"],
+      [1, "beta"],
+      [2, "zeta"],
+    ]);
+    const dropped = row.score.terms.filter((t) => t.mark === null);
+    assert.equal(dropped.length, 1);
+    assert.equal(dropped[0].label, row.without);
+    assert.equal(row.score.terms.reduce((sum, t) => sum + t.points, 0), row.score.points);
+  }
+
+  // 9. By meaning rows have score: null
+  const semAdapter = {
+    async buildIndex() {
+      return { parents: new Map([[2, 1]]), referrers: new Map(), pageReferrers: new Map(), codeBlocks: new Set() };
+    },
+    async scanTerm() {
+      return { blocks: [], blockTexts: [], blockTimes: [], pages: [], pageTexts: [], pageTimes: [] };
+    },
+    async pageCount() { return 1; },
+    async uidsToIds(uids) { return new Map(uids.map((u) => [u, u === "b2" ? 2 : null])); },
+    async pullNodes() {
+      return new Map([
+        [1, { id: 1, uid: "pg1", isPage: true, text: "Notes", pageTitle: "Notes", pageUid: "pg1", time: 0 }],
+        [2, { id: 2, uid: "b2", isPage: false, text: "Something semantic", pageTitle: "Notes", pageUid: "pg1", time: 0 }],
+      ]);
+    },
+    semanticSearchEnabled: () => true,
+    semanticSearch: async () => [{ topUids: ["b2"] }],
+  };
+  const semSession = createSearchSession({ adapter: semAdapter, yieldTurn: async () => {} });
+  const semRes = await semSession.search("unrelated", { autocorrect: false });
+  const meaningOut = await semRes.searchMeaning();
+  assert.equal(meaningOut.results.length, 1);
+  assert.equal(meaningOut.results[0].points, null);
+  assert.equal(meaningOut.results[0].score, null);
+});
+
+test("v0.7 §1.2: formatPoints formats exact, decimal, and sub-thousandth points", () => {
+  assert.equal(formatPoints(3000), "3000");
+  assert.equal(formatPoints(2100), "2100");
+  assert.equal(formatPoints(210), "210");
+  assert.equal(formatPoints(1000.1), "1000.1");
+  assert.equal(formatPoints(0.3), "0.3");
+  assert.equal(formatPoints(0.00001), "<0.001");
+  assert.equal(formatPoints(0.0004), "<0.001");
+  assert.equal(formatPoints(0.001), "0.001");
+  assert.equal(formatPoints(0), "0");
+});
+
+test("v0.7 §1.2 & §1.3: formatScoreSummary and formatScoreDetail match spec phrasing", () => {
+  const score = buildScoreModel({
+    points: 2100,
+    marks: [0, 1, 0],
+    qualities: [3, 3, 2],
+    viaRef: [false, false, false],
+    significance: 14.24,
+    frecency: 1.2,
+    recency: Date.UTC(2026, 10, 30, 12, 0, 0),
+  }, ["pepper", "salt", "steak"]);
+
+  assert.equal(
+    formatScoreSummary(score, { isPage: false }),
+    "2100 points: pepper 1000 (this block), salt 100 (1 level down), steak 1000 (this block)",
+  );
+
+  const detail = formatScoreDetail(score, { isPage: false });
+  assert.equal(detail.header, "2100 points · 1000 per word, ÷10 for each level down");
+  assert.deepEqual(detail.rows, [
+    { index: 0, label: "pepper", pointsText: "1000", where: "in this block" },
+    { index: 1, label: "salt", pointsText: "100", where: "1 level down" },
+    { index: 2, label: "steak", pointsText: "1000", where: "in this block · start of a word" },
+  ]);
+  const expectedDate = new Date(Date.UTC(2026, 10, 30, 12, 0, 0)).toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+  assert.equal(
+    detail.tiesLine,
+    `Among equal points: 2 of 3 whole words · rarity 14.2 · opened recently · edited ${expectedDate}`,
+  );
+
+  // Dropped term, page result, ref, link, quality 1, wordForm, omitted ties
+  const complex = buildScoreModel({
+    points: 1010,
+    marks: [0, 2],
+    qualities: [3, 1],
+    viaRef: [false, true],
+    dropIndex: 1,
+    without: "salt",
+    wordForm: true,
+    significance: 0,
+    frecency: 0,
+    recency: 0,
+  }, ["pepper", "salt", "steak"]);
+  assert.equal(
+    formatScoreSummary(complex, { isPage: true }),
+    "1010 points: pepper 1000 (page title), salt not in this result, steak 10 (2 levels down through a block reference)",
+  );
+  const complexDetail = formatScoreDetail(complex, { isPage: true });
+  assert.equal(
+    complexDetail.header,
+    "1010 points · 1000 per word, ÷10 for each level down · found by another word form",
+  );
+  assert.deepEqual(complexDetail.rows, [
+    { index: 0, label: "pepper", pointsText: "1000", where: "in the page title" },
+    { index: 1, label: "salt", pointsText: "—", where: "not in this result" },
+    { index: 2, label: "steak", pointsText: "10", where: "2 levels down through a block reference · inside a word" },
+  ]);
+  assert.equal(complexDetail.tiesLine, "Among equal points: 1 of 2 whole words");
+
+  // Page link phrasing
+  const linked = buildScoreModel({
+    points: 100,
+    marks: [1],
+    qualities: [3],
+    viaRef: [false],
+    viaPageLink: [true],
+  }, ["lemon"]);
+  assert.equal(
+    formatScoreSummary(linked, { isPage: false }),
+    "100 points: lemon 100 (1 level down through a page link)",
+  );
+  assert.equal(formatScoreDetail(linked, { isPage: false }).rows[0].where, "1 level down through a page link");
 });
 
 const EXPECTED_061 = {

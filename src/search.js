@@ -21,9 +21,10 @@ import {
   parseDailyPageTitle,
   resolveTimeWindow,
 } from "./time.js";
+import { buildScoreModel } from "./score.js";
 import { buildPath, mergeEvidence } from "./view.js";
 
-export { LINK_FAN_IN, NEAR_FIRST_SURPRISE };
+export { buildScoreModel, LINK_FAN_IN, NEAR_FIRST_SURPRISE };
 
 export const DEFAULT_INDEX_TTL_MS = 60_000;
 export const DEFAULT_TERM_TTL_MS = 30_000;
@@ -132,7 +133,7 @@ export function mergeNearMissRuns(runs, order = DEFAULT_ORDER) {
   return [...mergedById.values()].sort(compare);
 }
 
-function buildViewModels(slice, terms, parents, nodeById) {
+function buildViewModels(slice, terms, parents, nodeById, labels = terms) {
   const parentOf = (id) => parents.get(id);
   const models = [];
 
@@ -153,6 +154,7 @@ function buildViewModels(slice, terms, parents, nodeById) {
       marks: item.marks,
       evidence,
       without: item.without ?? null,
+      score: buildScoreModel(item, labels),
     };
     if (item.likely) model.likely = true;
     if (item.wordForm) model.wordForm = true;
@@ -1125,6 +1127,7 @@ export function createSearchSession({
         const needles = terms.map((t, i) => (
           t.kind === "ref" && termIds[i] !== null ? (canonicalTitle(titles, termIds[i]) ?? t.term) : t.term
         ));
+        const legendLabels = terms.map((t) => (t.kind === "ref" ? t.raw : t.term));
         const parentOf = (id) => index.parents.get(id);
         const referrers = followRefs ? index.referrers : null;
         const parentsOf = (id) => {
@@ -1438,7 +1441,7 @@ export function createSearchSession({
             const idsToPull = collectIdsForSlice(slice, parentsSnapshot);
             const nodeById = await adapter.pullNodes(idsToPull);
             if (isCancelled()) return { cancelled: true, results: [], items: [] };
-            const models = buildViewModels(slice, needles, parentsSnapshot, nodeById);
+            const models = buildViewModels(slice, needles, parentsSnapshot, nodeById, legendLabels);
             countDropped(slice, models);
             cursor = nextEnd;
             for (const m of models) collected.push(m);
@@ -1560,7 +1563,7 @@ export function createSearchSession({
             const extraNodes = await adapter.pullNodes(extraIds);
             if (isCancelled()) return { cancelled: true };
             if (leadItems.length > 0) {
-              likely = buildViewModels(leadItems, needles, parentsSnapshot, extraNodes);
+              likely = buildViewModels(leadItems, needles, parentsSnapshot, extraNodes, legendLabels);
               leadPulledItems = leadItems.filter((item) => {
                 const node = extraNodes.get(item.id);
                 return Boolean(node && node.uid);
@@ -1570,7 +1573,7 @@ export function createSearchSession({
               .map((g) => ({
                 without: g.without,
                 termIndex: g.dropIndex,
-                results: buildViewModels(g.items, needles, parentsSnapshot, extraNodes),
+                results: buildViewModels(g.items, needles, parentsSnapshot, extraNodes, legendLabels),
               }))
               .filter((g) => g.results.length > 0);
             for (const g of selectedGroups) {
@@ -1584,7 +1587,7 @@ export function createSearchSession({
           const leadIds = collectIdsForSlice(leadItems, parentsSnapshot);
           const leadNodes = await adapter.pullNodes(leadIds);
           if (isCancelled()) return { cancelled: true };
-          likely = buildViewModels(leadItems, needles, parentsSnapshot, leadNodes);
+          likely = buildViewModels(leadItems, needles, parentsSnapshot, leadNodes, legendLabels);
           leadPulledItems = leadItems.filter((item) => {
             const node = leadNodes.get(item.id);
             return Boolean(node && node.uid);
@@ -1828,6 +1831,7 @@ export function createSearchSession({
               evidence: [],
               without: null,
               byMeaning: true,
+              score: null,
             });
           }
 
