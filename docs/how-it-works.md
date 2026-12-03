@@ -19,6 +19,8 @@ Equal points break in this order:
 
 A result is hidden when a result below it has more points (equal points both stay).
 
+The order of siblings is not used: two words in children next to each other score the same as two words in children far apart. This was measured and left out because it did not help (see [testing.md](testing.md)).
+
 Example for the search `pepper salt steak`:
 
 1. One block `Salted pepper Steak` — marks `0, 0, 0` → **3000** points.

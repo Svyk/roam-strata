@@ -17,6 +17,7 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 ### Changed
 
 - Rewrote `README.md` for Roam Depot readers with clear onboarding sections, absolute GitHub raw image URLs, Roam Depot + developer install instructions, `Alt+S` and **Show scores** documentation, a Privacy section, concise testing highlights, Credit to Alexander Rink, and a **Not yet** note on Roam's phone layout lacking a Command Palette.
+- Sibling distance leaves the README's **Not yet** list: it was simulated on a real graph and did not improve ranking (numbers in `docs/testing.md`).
 
 ## [0.6.1] - 2026-12-01
 

@@ -147,7 +147,6 @@ https://x.com/rcvd_io/status/1488609443952705542
 
 ## Not yet
 
-- Sibling distance
 - An inline `{{strata}}` block
 - Editing in the preview
 - Phones: Roam's phone layout has no Command Palette, so there is no way to open Strata there yet
