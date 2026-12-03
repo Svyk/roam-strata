@@ -9,6 +9,7 @@ export const SETTING_IDS = Object.freeze({
   searchLog: "search-log",
   followPageLinks: "follow-page-links",
   searchByMeaning: "search-by-meaning",
+  showScores: "show-scores",
 });
 
 export const SETTING_DEFAULTS = Object.freeze({
@@ -22,6 +23,7 @@ export const SETTING_DEFAULTS = Object.freeze({
   searchLog: false,
   followPageLinks: true,
   searchByMeaning: true,
+  showScores: true,
 });
 
 export const LEVEL_MIN = 2;
@@ -93,6 +95,7 @@ export function readSettings(extensionAPI) {
   const rawSearchLog = get(SETTING_IDS.searchLog);
   const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
   const rawSearchByMeaning = get(SETTING_IDS.searchByMeaning);
+  const rawShowScores = get(SETTING_IDS.showScores);
 
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
@@ -105,6 +108,7 @@ export function readSettings(extensionAPI) {
     searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
     followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks),
     searchByMeaning: rawSearchByMeaning == null ? SETTING_DEFAULTS.searchByMeaning : Boolean(rawSearchByMeaning),
+    showScores: rawShowScores == null ? SETTING_DEFAULTS.showScores : Boolean(rawShowScores),
   };
 }
 
@@ -140,6 +144,9 @@ export async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.searchByMeaning) == null) {
     await extensionAPI.settings.set(SETTING_IDS.searchByMeaning, SETTING_DEFAULTS.searchByMeaning);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.showScores) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.showScores, SETTING_DEFAULTS.showScores);
   }
 }
 
@@ -225,6 +232,14 @@ export function createSettingsPanel() {
         id: SETTING_IDS.searchByMeaning,
         name: "Search by meaning",
         description: "After typing settles, show Roam semantic search hits in a By meaning section (at the top on weak or empty searches, otherwise below the first 10 results).",
+        action: {
+          type: "switch",
+        },
+      },
+      {
+        id: SETTING_IDS.showScores,
+        name: "Show scores",
+        description: "Show each result's score glyph and points, and allow opening the score breakdown with Alt+S or a click.",
         action: {
           type: "switch",
         },

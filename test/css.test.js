@@ -130,8 +130,31 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
     ".strata-meaning-heading",
     ".strata-meaning-mark",
     ".strata-dropped",
+    ".strata-row-head",
+    ".strata-row-main",
+    ".strata-score",
+    ".strata-score-glyph",
+    ".strata-score-chip",
+    ".strata-score-points",
+    ".strata-score-detail",
+    ".strata-score-detail-head",
+    ".strata-score-detail-terms",
+    ".strata-score-detail-row",
+    ".strata-score-detail-chip",
+    ".strata-score-detail-label",
+    ".strata-score-detail-pts",
+    ".strata-score-detail-where",
+    ".strata-score-detail-ties",
   ]) {
     assert.ok(selectors.includes(name), `expected ${name}`);
+  }
+  for (let i = 0; i < 8; i += 1) {
+    assert.ok(selectors.includes(`.strata-chip-t${i}`), `expected .strata-chip-t${i}`);
+    assert.match(
+      clean,
+      new RegExp(`\\.strata-chip-t${i}\\s*\\{[^}]*background:\\s*var\\(--strata-t${i}\\)\\s*;`),
+      `chip t${i} must use solid var(--strata-t${i}), not the wash`,
+    );
   }
   assert.match(clean, /\.strata-dropped\s*\{[^}]*text-decoration:\s*line-through\s*;/);
   assert.ok(

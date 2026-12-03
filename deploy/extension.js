@@ -1232,6 +1232,12 @@ function pointsForMark(mark) {
 function finiteNumber(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
+function formatPoints(points) {
+  if (typeof points !== "number" || !Number.isFinite(points) || points <= 0) return "0";
+  const rounded = points.toFixed(3);
+  if (rounded === "0.000") return "<0.001";
+  return rounded.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+}
 function buildScoreModel(item, labels) {
   if (!item || typeof item.points !== "number" || !Number.isFinite(item.points)) {
     return null;
@@ -1294,6 +1300,80 @@ function buildScoreModel(item, labels) {
       recency: finiteNumber(item.recency)
     },
     wordForm: Boolean(item.wordForm)
+  };
+}
+function viaPhrase(via) {
+  if (via === "ref") return " through a block reference";
+  if (via === "link") return " through a page link";
+  return "";
+}
+function levelPhrase(mark, { isPage = false, withIn = false } = {}) {
+  if (mark === 0) {
+    if (withIn) return isPage ? "in the page title" : "in this block";
+    return isPage ? "page title" : "this block";
+  }
+  if (mark === 1) return "1 level down";
+  return `${mark} levels down`;
+}
+function formatScoreSummary(score, { isPage = false } = {}) {
+  if (!score) return "";
+  const ptsText = formatPoints(score.points);
+  const unit = ptsText === "1" ? "point" : "points";
+  const parts = (score.terms || []).map((term) => {
+    if (term.mark === null) return `${term.label} not in this result`;
+    const where = `${levelPhrase(term.mark, { isPage, withIn: false })}${viaPhrase(term.via)}`;
+    return `${term.label} ${formatPoints(term.points)} (${where})`;
+  });
+  return `${ptsText} ${unit}: ${parts.join(", ")}`;
+}
+function formatScoreDetail(score, { isPage = false } = {}) {
+  if (!score) return { header: "", rows: [], tiesLine: "" };
+  const ptsText = formatPoints(score.points);
+  const unit = ptsText === "1" ? "point" : "points";
+  const header = `${ptsText} ${unit} · 1000 per word, ÷10 for each level down${score.wordForm ? " · found by another word form" : ""}`;
+  const rows = (score.terms || []).map((term) => {
+    if (term.mark === null) {
+      return {
+        index: term.index,
+        label: term.label,
+        pointsText: "—",
+        where: "not in this result"
+      };
+    }
+    let where = `${levelPhrase(term.mark, { isPage, withIn: true })}${viaPhrase(term.via)}`;
+    if (term.quality === 2) where += " · start of a word";
+    else if (term.quality === 1) where += " · inside a word";
+    return {
+      index: term.index,
+      label: term.label,
+      pointsText: formatPoints(term.points),
+      where
+    };
+  });
+  const ties = score.ties || {};
+  const tieParts = [];
+  if (ties.termCount > 0) {
+    tieParts.push(`${ties.wholeWords} of ${ties.termCount} whole words`);
+  }
+  if (ties.significance > 0) {
+    const rarity = ties.significance.toFixed(1);
+    if (Number(rarity) > 0) tieParts.push(`rarity ${rarity}`);
+  }
+  if (ties.frecency > 0) {
+    tieParts.push("opened recently");
+  }
+  if (ties.recency > 0) {
+    const date = new Date(ties.recency).toLocaleDateString(void 0, {
+      year: "numeric",
+      month: "short",
+      day: "numeric"
+    });
+    tieParts.push(`edited ${date}`);
+  }
+  return {
+    header,
+    rows,
+    tiesLine: tieParts.length > 0 ? `Among equal points: ${tieParts.join(" · ")}` : ""
   };
 }
 
@@ -3520,7 +3600,8 @@ var SETTING_IDS = Object.freeze({
   wordForms: "word-forms",
   searchLog: "search-log",
   followPageLinks: "follow-page-links",
-  searchByMeaning: "search-by-meaning"
+  searchByMeaning: "search-by-meaning",
+  showScores: "show-scores"
 });
 var SETTING_DEFAULTS = Object.freeze({
   levels: 4,
@@ -3532,7 +3613,8 @@ var SETTING_DEFAULTS = Object.freeze({
   wordForms: true,
   searchLog: false,
   followPageLinks: true,
-  searchByMeaning: true
+  searchByMeaning: true,
+  showScores: true
 });
 var LEVEL_MIN = 2;
 var LEVEL_MAX = 8;
@@ -3597,6 +3679,7 @@ function readSettings(extensionAPI) {
   const rawSearchLog = get(SETTING_IDS.searchLog);
   const rawFollowPageLinks = get(SETTING_IDS.followPageLinks);
   const rawSearchByMeaning = get(SETTING_IDS.searchByMeaning);
+  const rawShowScores = get(SETTING_IDS.showScores);
   return {
     levels: parseLevels(rawLevels, SETTING_DEFAULTS.levels),
     searchCode: rawSearchCode == null ? SETTING_DEFAULTS.searchCode : Boolean(rawSearchCode),
@@ -3607,7 +3690,8 @@ function readSettings(extensionAPI) {
     wordForms: rawWordForms == null ? SETTING_DEFAULTS.wordForms : Boolean(rawWordForms),
     searchLog: rawSearchLog == null ? SETTING_DEFAULTS.searchLog : Boolean(rawSearchLog),
     followPageLinks: rawFollowPageLinks == null ? SETTING_DEFAULTS.followPageLinks : Boolean(rawFollowPageLinks),
-    searchByMeaning: rawSearchByMeaning == null ? SETTING_DEFAULTS.searchByMeaning : Boolean(rawSearchByMeaning)
+    searchByMeaning: rawSearchByMeaning == null ? SETTING_DEFAULTS.searchByMeaning : Boolean(rawSearchByMeaning),
+    showScores: rawShowScores == null ? SETTING_DEFAULTS.showScores : Boolean(rawShowScores)
   };
 }
 async function initializeSettings(extensionAPI) {
@@ -3641,6 +3725,9 @@ async function initializeSettings(extensionAPI) {
   }
   if (extensionAPI.settings.get(SETTING_IDS.searchByMeaning) == null) {
     await extensionAPI.settings.set(SETTING_IDS.searchByMeaning, SETTING_DEFAULTS.searchByMeaning);
+  }
+  if (extensionAPI.settings.get(SETTING_IDS.showScores) == null) {
+    await extensionAPI.settings.set(SETTING_IDS.showScores, SETTING_DEFAULTS.showScores);
   }
 }
 function createSettingsPanel() {
@@ -3725,6 +3812,14 @@ function createSettingsPanel() {
         id: SETTING_IDS.searchByMeaning,
         name: "Search by meaning",
         description: "After typing settles, show Roam semantic search hits in a By meaning section (at the top on weak or empty searches, otherwise below the first 10 results).",
+        action: {
+          type: "switch"
+        }
+      },
+      {
+        id: SETTING_IDS.showScores,
+        name: "Show scores",
+        description: "Show each result's score glyph and points, and allow opening the score breakdown with Alt+S or a click.",
         action: {
           type: "switch"
         }
@@ -5748,6 +5843,10 @@ function createSearchWindow({
   let lastInputAt = 0;
   let emptyMessageEl = null;
   let activeTerms = [];
+  let activeLevels = settings.levels ?? 4;
+  let scoreDetailOpen = false;
+  let scoreDetailEl = null;
+  let scoreDetailRowEl = null;
   let hasMore = false;
   let loadMoreFn = null;
   let moreRowEl = null;
@@ -6071,10 +6170,122 @@ function createSearchWindow({
     if (index < 0 || index >= selectableItems.length) return null;
     return selectableItems[index];
   }
+  function showScoresEnabled() {
+    return getSettings().showScores !== false;
+  }
+  function clearScoreDetailEl() {
+    if (scoreDetailEl) {
+      scoreDetailEl.remove();
+      scoreDetailEl = null;
+    }
+    scoreDetailRowEl = null;
+  }
+  function createScoreDetailElement(result) {
+    const detail = formatScoreDetail(result.score, { isPage: result.isPage });
+    const box = doc.createElement("div");
+    box.className = "strata-score-detail";
+    const head = doc.createElement("div");
+    head.className = "strata-score-detail-head";
+    head.textContent = detail.header;
+    box.append(head);
+    const termsWrap = doc.createElement("div");
+    termsWrap.className = "strata-score-detail-terms";
+    for (const item of detail.rows) {
+      const line = doc.createElement("div");
+      line.className = "strata-score-detail-row";
+      const chip = doc.createElement("span");
+      chip.className = `strata-score-detail-chip strata-chip-t${item.index % 8}`;
+      chip.setAttribute("aria-hidden", "true");
+      const label = doc.createElement("span");
+      label.className = "strata-score-detail-label";
+      label.textContent = item.label;
+      const pts = doc.createElement("span");
+      pts.className = "strata-score-detail-pts";
+      pts.textContent = item.pointsText;
+      const where = doc.createElement("span");
+      where.className = "strata-score-detail-where";
+      where.textContent = item.where;
+      line.append(chip, label, pts, where);
+      termsWrap.append(line);
+    }
+    box.append(termsWrap);
+    if (detail.tiesLine) {
+      const ties = doc.createElement("div");
+      ties.className = "strata-score-detail-ties";
+      ties.textContent = detail.tiesLine;
+      box.append(ties);
+    }
+    box.addEventListener("click", (event) => {
+      event.stopPropagation();
+    });
+    return box;
+  }
+  function syncScoreDetail() {
+    if (!scoreDetailOpen || !showScoresEnabled() || mode !== "results") {
+      clearScoreDetailEl();
+      return;
+    }
+    const current = selectableAt(selectedIndex);
+    const result = current?.kind === "result" ? current.result : null;
+    const rowEl = current?.el || null;
+    if (!rowEl || !result || result.byMeaning || !result.score) {
+      clearScoreDetailEl();
+      return;
+    }
+    if (scoreDetailRowEl === rowEl && scoreDetailEl) return;
+    clearScoreDetailEl();
+    scoreDetailEl = createScoreDetailElement(result);
+    scoreDetailRowEl = rowEl;
+    rowEl.append(scoreDetailEl);
+  }
+  function createScoreElement(result, row) {
+    const score = result.score;
+    const scoreEl = doc.createElement("div");
+    scoreEl.className = "strata-score";
+    const summary = formatScoreSummary(score, { isPage: result.isPage });
+    scoreEl.setAttribute("title", summary);
+    scoreEl.setAttribute("aria-label", summary);
+    const glyphEl = doc.createElement("span");
+    glyphEl.className = "strata-score-glyph";
+    glyphEl.setAttribute("aria-hidden", "true");
+    const terms = (score.terms || []).slice(0, 8);
+    const levels = Math.max(1, Number(activeLevels) || 4);
+    glyphEl.style.setProperty("width", `${terms.length * 7}px`);
+    glyphEl.style.setProperty("height", `${(levels + 1) * 4}px`);
+    for (let col = 0; col < terms.length; col += 1) {
+      const term = terms[col];
+      if (term.mark === null || term.mark === void 0) continue;
+      const band = Math.min(levels, Math.max(0, term.mark));
+      const chip = doc.createElement("span");
+      chip.className = `strata-score-chip strata-chip-t${term.index % 8}`;
+      chip.setAttribute("data-band", String(band));
+      chip.setAttribute("data-term", String(term.index));
+      chip.style.setProperty("left", `${col * 7 + 1}px`);
+      chip.style.setProperty("top", `${band * 4}px`);
+      glyphEl.append(chip);
+    }
+    const ptsEl = doc.createElement("span");
+    ptsEl.className = "strata-score-points";
+    ptsEl.textContent = formatPoints(score.points);
+    scoreEl.append(glyphEl, ptsEl);
+    scoreEl.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!showScoresEnabled()) return;
+      scoreDetailOpen = !scoreDetailOpen;
+      const entry = selectableByEl.get(row);
+      if (entry && entry.index !== selectedIndex) {
+        updateSelection(entry.index, { scroll: false });
+      } else {
+        syncScoreDetail();
+      }
+    });
+    return scoreEl;
+  }
   function updateSelection(nextIndex, { scroll = false } = {}) {
     const count = totalSelectableRows();
     if (count === 0) {
       selectedIndex = -1;
+      clearScoreDetailEl();
       preview?.clear();
       return;
     }
@@ -6095,6 +6306,7 @@ function createSearchWindow({
         next.el.scrollIntoView({ block: "nearest" });
       }
     }
+    syncScoreDetail();
     if (next?.kind === "result") {
       preview?.show(next.result, next.result.terms || activeTerms);
     } else {
@@ -6172,6 +6384,17 @@ function createSearchWindow({
         fromMeaning
       };
     };
+    const hasScore = showScoresEnabled() && !result.byMeaning && Boolean(result.score);
+    let headTarget = row;
+    if (hasScore) {
+      const headEl = doc.createElement("div");
+      headEl.className = "strata-row-head";
+      const mainEl = doc.createElement("div");
+      mainEl.className = "strata-row-main";
+      headEl.append(mainEl, createScoreElement(result, row));
+      row.append(headEl);
+      headTarget = mainEl;
+    }
     const pathMax = result.without ? Math.max(24, 76 - result.without.length - 11) : 76;
     const pathText = result.path && result.path.length > 0 ? truncatePath(result.path, pathMax) : "";
     if (pathText || result.without) {
@@ -6186,7 +6409,7 @@ function createSearchWindow({
         withoutEl.textContent = pathText ? ` · without ${result.without}` : `without ${result.without}`;
         pathEl.append(withoutEl);
       }
-      row.append(pathEl);
+      headTarget.append(pathEl);
     }
     const rowTerms = result.terms || activeTerms;
     const lineMaxLen = settings.preview ? 156 : 280;
@@ -6201,7 +6424,7 @@ function createSearchWindow({
     }
     const snippet = snippetWindow(result.text, rowTerms, lineMaxLen);
     appendHighlighted(doc, lineEl, snippet, rowTerms);
-    row.append(lineEl);
+    headTarget.append(lineEl);
     if (result.evidence && result.evidence.length > 0) {
       const shown = result.evidence.slice(0, MAX_EVIDENCE_LINES);
       for (const ev of shown) {
@@ -6434,6 +6657,7 @@ function createSearchWindow({
     }
   }
   function renderEmptyMessage(message) {
+    clearScoreDetailEl();
     listEl.replaceChildren();
     likelyResults = [];
     likelyRowElements = [];
@@ -6638,6 +6862,7 @@ function createSearchWindow({
     groupRowElements = [];
     firstGroupEl = null;
     activeTerms = (response.query.terms || []).map((term) => term.term);
+    activeLevels = typeof response.levels === "number" ? response.levels : getSettings().levels ?? 4;
     hasMore = response.hasMore;
     loadMoreFn = response.loadMore;
     suggestionItems = [];
@@ -6695,6 +6920,7 @@ function createSearchWindow({
       linkTotal: isCloseOnly ? 0 : response.linkTotal || 0,
       autoApplied: applied
     });
+    clearScoreDetailEl();
     listEl.replaceChildren();
     rowElements = [];
     moreRowEl = null;
@@ -7044,6 +7270,13 @@ function createSearchWindow({
       void handlePinKey();
       return;
     }
+    if (event.altKey && event.code === "KeyS" && !event.ctrlKey && !event.metaKey) {
+      if (!showScoresEnabled()) return;
+      event.preventDefault();
+      scoreDetailOpen = !scoreDetailOpen;
+      syncScoreDetail();
+      return;
+    }
     if (event.key === "Tab" && event.shiftKey && autoApplied) {
       event.preventDefault();
       revertAutoFix();
@@ -7130,6 +7363,7 @@ function createSearchWindow({
     clearCopyTimer();
     cancelRefresh();
     cancelMeaning();
+    clearScoreDetailEl();
     logger.flush();
     searchSession.clearAllCaches();
     preview?.destroy();
