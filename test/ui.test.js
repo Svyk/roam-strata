@@ -3784,13 +3784,15 @@ test("v0.7 §1.2–§1.3 UI: 8 terms at Levels 8 geometry, no layout reads durin
 
   const glyph = findByClass(handle.dialog, "strata-score-glyph")[0];
   assert.equal(glyph.style.props.get("width"), "56px", "8 terms * 7px");
-  assert.equal(glyph.style.props.get("height"), "36px", "(8 + 1) bands * 4px");
+  assert.equal(glyph.style.props.get("height"), "18px", "(8 + 1) bands * 2px");
+  assert.equal(glyph.style.props.get("--strata-band-pitch"), "2px");
   const chips = findByClass(glyph, "strata-score-chip");
   assert.equal(chips.length, 8);
   assert.equal(chips[7].className, "strata-score-chip strata-chip-t7");
   assert.equal(chips[7].getAttribute("data-band"), "8");
   assert.equal(chips[7].style.props.get("left"), "50px");
-  assert.equal(chips[7].style.props.get("top"), "32px");
+  assert.equal(chips[7].style.props.get("top"), "16px");
+  assert.equal(chips[7].style.props.get("height"), "2px");
 
   // Open detail and verify page-title phrasing and that clicking inside detail doesn't open page
   handle.dialog.dispatchEvent({ type: "keydown", altKey: true, code: "KeyS", key: "ß" });
@@ -3804,6 +3806,338 @@ test("v0.7 §1.2–§1.3 UI: 8 terms at Levels 8 geometry, no layout reads durin
   detail.dispatchEvent({ type: "click", stopPropagation() { stopped = true; } });
   assert.equal(stopped, true);
   assert.equal(opened.length, 0);
+
+  handle.close();
+});
+
+test("v0.7 §1.7.2: open detail scrolls row into view after attach on keyboard move and toggle on, never on mouse hover", async () => {
+  const { doc, win } = createStubDom();
+  const scrollCalls = [];
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.scrollIntoView = (opts) => {
+      scrollCalls.push({
+        el,
+        opts,
+        hasDetail: findByClass(el, "strata-score-detail").length === 1,
+      });
+    };
+    return el;
+  };
+
+  const labels = ["pepper", "salt"];
+  const makeScoredRow = (uid, text, points) => ({
+    uid,
+    isPage: false,
+    pageTitle: "Kitchen",
+    pageUid: "pg1",
+    text,
+    path: [{ uid: "pg1", text: "Kitchen" }],
+    points,
+    marks: [0, 1],
+    evidence: [],
+    without: null,
+    score: buildScoreModel({
+      points,
+      marks: [0, 1],
+      qualities: [3, 3],
+      viaRef: [false, false],
+    }, labels),
+  });
+  const meaningRow = {
+    uid: "m0",
+    isPage: false,
+    pageTitle: "Cooking",
+    pageUid: "pg2",
+    text: "Seasoning guide",
+    path: [{ uid: "pg2", text: "Cooking" }],
+    points: null,
+    marks: [],
+    evidence: [],
+    without: null,
+    byMeaning: true,
+    score: null,
+  };
+
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: makeQuery({ include: labels }),
+        levels: 4,
+        total: 3,
+        exactTotal: 3,
+        formTotal: 0,
+        linkTotal: 0,
+        bestPoints: 1100,
+        closest: false,
+        weak: false,
+        likely: [],
+        groups: [],
+        missing: [],
+        missingTerms: [],
+        results: [
+          makeScoredRow("r0", "Pepper row 0", 1100),
+          makeScoredRow("r1", "Pepper row 1", 1100),
+          makeScoredRow("r2", "Pepper row 2", 1100),
+        ],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        async searchMeaning() {
+          return { cancelled: false, available: true, results: [meaningRow], total: 1 };
+        },
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, searchByMeaning: true, showScores: true }),
+    meaningDelayMs: 10,
+  });
+
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = "pepper salt";
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await new Promise((r) => setTimeout(r, 35));
+
+  const rows = findByClass(handle.dialog, "strata-row");
+  assert.equal(rows.length, 4);
+  scrollCalls.length = 0;
+
+  // 1. Turning detail mode on via Alt+S scrolls selected row into view AFTER detail is attached
+  handle.dialog.dispatchEvent({ type: "keydown", altKey: true, code: "KeyS", key: "ß" });
+  assert.equal(scrollCalls.length, 1, "Alt+S turning detail on must scroll row into view");
+  assert.equal(scrollCalls[0].el, rows[0]);
+  assert.deepEqual(scrollCalls[0].opts, { block: "nearest" });
+  assert.equal(scrollCalls[0].hasDetail, true, "detail must be attached before scrollIntoView");
+
+  // 2. Keyboard ArrowDown with detail mode on scrolls row 1 AFTER detail is attached
+  scrollCalls.length = 0;
+  handle.dialog.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  assert.equal(scrollCalls.length, 1, "keyboard move calls scrollIntoView once");
+  assert.equal(scrollCalls[0].el, rows[1]);
+  assert.deepEqual(scrollCalls[0].opts, { block: "nearest" });
+  assert.equal(scrollCalls[0].hasDetail, true, "detail must be attached to row 1 before scrollIntoView");
+
+  // 3. Mouse hover (mouseenter) moves selection and detail to row 2 WITHOUT scrolling
+  scrollCalls.length = 0;
+  rows[2].dispatchEvent({ type: "mouseenter" });
+  assert.equal(rows[2].classList.contains("strata-row-selected"), true);
+  assert.equal(findByClass(rows[2], "strata-score-detail").length, 1);
+  assert.equal(scrollCalls.length, 0, "mouse hover must never scroll");
+
+  // 4. Turning detail mode off via Alt+S does not scroll
+  scrollCalls.length = 0;
+  handle.dialog.dispatchEvent({ type: "keydown", altKey: true, code: "KeyS", key: "ß" });
+  assert.equal(findByClass(handle.dialog, "strata-score-detail").length, 0);
+  assert.equal(scrollCalls.length, 0, "turning detail off via Alt+S must not scroll");
+
+  // 5. Clicking .strata-score on the already-selected row 2 turns detail ON and scrolls after attach
+  const score2 = findByClass(rows[2], "strata-score")[0];
+  scrollCalls.length = 0;
+  score2.dispatchEvent({ type: "click" });
+  assert.equal(scrollCalls.length, 1, "clicking score to turn detail on must scroll into view");
+  assert.equal(scrollCalls[0].el, rows[2]);
+  assert.deepEqual(scrollCalls[0].opts, { block: "nearest" });
+  assert.equal(scrollCalls[0].hasDetail, true);
+
+  // 6. Clicking .strata-score on another row (row 0) turns detail OFF without scrolling
+  const score0 = findByClass(rows[0], "strata-score")[0];
+  scrollCalls.length = 0;
+  score0.dispatchEvent({ type: "click" });
+  assert.equal(rows[0].classList.contains("strata-row-selected"), true);
+  assert.equal(findByClass(handle.dialog, "strata-score-detail").length, 0);
+  assert.equal(scrollCalls.length, 0, "clicking score to turn detail off must not scroll");
+
+  // 7. Clicking .strata-score on an unselected row (row 1) turns detail ON and scrolls after attach
+  const score1 = findByClass(rows[1], "strata-score")[0];
+  scrollCalls.length = 0;
+  score1.dispatchEvent({ type: "click" });
+  assert.equal(rows[1].classList.contains("strata-row-selected"), true);
+  assert.equal(scrollCalls.length, 1);
+  assert.equal(scrollCalls[0].el, rows[1]);
+  assert.deepEqual(scrollCalls[0].opts, { block: "nearest" });
+  assert.equal(scrollCalls[0].hasDetail, true);
+
+  // 8. Turning detail off and selecting By meaning row, then pressing Alt+S: no detail attached, no scroll
+  handle.dialog.dispatchEvent({ type: "keydown", altKey: true, code: "KeyS", key: "ß" });
+  rows[3].dispatchEvent({ type: "mouseenter" });
+  scrollCalls.length = 0;
+  handle.dialog.dispatchEvent({ type: "keydown", altKey: true, code: "KeyS", key: "ß" });
+  assert.equal(findByClass(handle.dialog, "strata-score-detail").length, 0);
+  assert.equal(scrollCalls.length, 0, "no scroll when selected row has no score detail");
+
+  handle.close();
+});
+
+test("v0.7 §1.7.3: glyph height, band pitch, chip height, band lines variable, and data-band across Levels 2..8", async () => {
+  const expectedByLevel = [
+    { levels: 2, pitch: 4, chipHeight: 3, height: 12 },
+    { levels: 3, pitch: 4, chipHeight: 3, height: 16 },
+    { levels: 4, pitch: 4, chipHeight: 3, height: 20 },
+    { levels: 5, pitch: 4, chipHeight: 3, height: 24 },
+    { levels: 6, pitch: 3, chipHeight: 2, height: 21 },
+    { levels: 7, pitch: 3, chipHeight: 2, height: 24 },
+    { levels: 8, pitch: 2, chipHeight: 2, height: 18 },
+  ];
+
+  for (const spec of expectedByLevel) {
+    const { doc, win } = createStubDom();
+    const labels = ["alpha", "beta"];
+    const row = {
+      uid: `r-${spec.levels}`,
+      isPage: false,
+      pageTitle: "P",
+      pageUid: "pg",
+      text: "alpha",
+      path: [],
+      points: 1000,
+      marks: [0, spec.levels],
+      evidence: [],
+      without: null,
+      score: buildScoreModel({
+        points: 1000,
+        marks: [0, spec.levels],
+        qualities: [3, 3],
+        viaRef: [false, false],
+      }, labels),
+    };
+    const searchSession = {
+      cancel() {},
+      clearAllCaches() {},
+      async search() {
+        return {
+          cancelled: false,
+          query: makeQuery({ include: labels }),
+          levels: spec.levels,
+          total: 1,
+          exactTotal: 1,
+          formTotal: 0,
+          linkTotal: 0,
+          bestPoints: 1000,
+          closest: false,
+          weak: false,
+          likely: [],
+          groups: [],
+          missing: [],
+          missingTerms: [],
+          results: [row],
+          hasMore: false,
+          loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+          searchMeaning: async () => ({ cancelled: false, available: true, results: [], total: 0 }),
+        };
+      },
+    };
+
+    const handle = createSearchWindow({
+      doc,
+      win,
+      roamApi: { ui: {} },
+      searchSession,
+      getSettings: () => ({ levels: spec.levels, searchCode: false, preview: false, searchByMeaning: false, showScores: true }),
+    });
+    const input = findByClass(handle.dialog, "strata-input")[0];
+    input.value = "alpha beta";
+    input.dispatchEvent({ type: "input" });
+    handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+    await flush();
+
+    const glyph = findByClass(handle.dialog, "strata-score-glyph")[0];
+    assert.equal(glyph.style.props.get("height"), `${spec.height}px`, `Levels ${spec.levels} height`);
+    assert.ok(spec.height <= 24, `Levels ${spec.levels} height <= 24`);
+    assert.equal(glyph.style.props.get("--strata-band-pitch"), `${spec.pitch}px`, `Levels ${spec.levels} band pitch`);
+    assert.equal(glyph.style.props.get("--strata-chip-height"), `${spec.chipHeight}px`, `Levels ${spec.levels} chip height var`);
+
+    const chips = findByClass(glyph, "strata-score-chip");
+    assert.equal(chips.length, 2);
+    assert.equal(chips[0].getAttribute("data-band"), "0");
+    assert.equal(chips[0].style.props.get("top"), "0px");
+    assert.equal(chips[0].style.props.get("height"), `${spec.chipHeight}px`);
+    assert.equal(chips[1].getAttribute("data-band"), String(spec.levels));
+    assert.equal(chips[1].style.props.get("top"), `${spec.levels * spec.pitch}px`);
+    assert.equal(chips[1].style.props.get("height"), `${spec.chipHeight}px`);
+
+    handle.close();
+  }
+});
+
+test("v0.7 §1.7.4: score detail labels carry full label in title attribute", async () => {
+  const { doc, win } = createStubDom();
+  const longLabel = "[[A Very Long Roam Page Title That Exceeds Fourteen Characters]]";
+  const labels = [longLabel, "salt"];
+  const row = {
+    uid: "r-long",
+    isPage: false,
+    pageTitle: "Kitchen",
+    pageUid: "pg1",
+    text: "Pepper Steak",
+    path: [],
+    points: 2000,
+    marks: [0, 0],
+    evidence: [],
+    without: null,
+    score: buildScoreModel({
+      points: 2000,
+      marks: [0, 0],
+      qualities: [3, 3],
+      viaRef: [false, false],
+    }, labels),
+  };
+  const searchSession = {
+    cancel() {},
+    clearAllCaches() {},
+    async search() {
+      return {
+        cancelled: false,
+        query: makeQuery({ include: labels }),
+        levels: 4,
+        total: 1,
+        exactTotal: 1,
+        formTotal: 0,
+        linkTotal: 0,
+        bestPoints: 2000,
+        closest: false,
+        weak: false,
+        likely: [],
+        groups: [],
+        missing: [],
+        missingTerms: [],
+        results: [row],
+        hasMore: false,
+        loadMore: async () => ({ cancelled: false, results: [], hasMore: false }),
+        searchMeaning: async () => ({ cancelled: false, available: true, results: [], total: 0 }),
+      };
+    },
+  };
+
+  const handle = createSearchWindow({
+    doc,
+    win,
+    roamApi: { ui: {} },
+    searchSession,
+    getSettings: () => ({ levels: 4, searchCode: false, preview: false, searchByMeaning: false, showScores: true }),
+  });
+  const input = findByClass(handle.dialog, "strata-input")[0];
+  input.value = `${longLabel} salt`;
+  input.dispatchEvent({ type: "input" });
+  handle.dialog.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  handle.dialog.dispatchEvent({ type: "keydown", altKey: true, code: "KeyS", key: "ß" });
+  const labelEls = findByClass(handle.dialog, "strata-score-detail-label");
+  assert.equal(labelEls.length, 2);
+  assert.equal(labelEls[0].textContent, longLabel);
+  assert.equal(labelEls[0].getAttribute("title"), longLabel);
+  assert.equal(labelEls[1].textContent, "salt");
+  assert.equal(labelEls[1].getAttribute("title"), "salt");
 
   handle.close();
 });

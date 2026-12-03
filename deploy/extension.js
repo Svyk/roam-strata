@@ -1238,6 +1238,20 @@ function formatPoints(points) {
   if (rounded === "0.000") return "<0.001";
   return rounded.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
 }
+function glyphMetrics(levels) {
+  const num = Number(levels);
+  const clamped = Number.isFinite(num) ? Math.max(2, Math.min(8, Math.round(num))) : 4;
+  const bandPitch = clamped <= 5 ? 4 : clamped <= 7 ? 3 : 2;
+  const chipHeight = clamped <= 5 ? 3 : 2;
+  const bands = clamped + 1;
+  return {
+    levels: clamped,
+    bands,
+    bandPitch,
+    chipHeight,
+    height: bands * bandPitch
+  };
+}
 function buildScoreModel(item, labels) {
   if (!item || typeof item.points !== "number" || !Number.isFinite(item.points)) {
     return null;
@@ -6199,6 +6213,7 @@ function createSearchWindow({
       const label = doc.createElement("span");
       label.className = "strata-score-detail-label";
       label.textContent = item.label;
+      label.setAttribute("title", item.label);
       const pts = doc.createElement("span");
       pts.className = "strata-score-detail-pts";
       pts.textContent = item.pointsText;
@@ -6220,7 +6235,7 @@ function createSearchWindow({
     });
     return box;
   }
-  function syncScoreDetail() {
+  function syncScoreDetail({ scroll = false } = {}) {
     if (!scoreDetailOpen || !showScoresEnabled() || mode !== "results") {
       clearScoreDetailEl();
       return;
@@ -6237,6 +6252,9 @@ function createSearchWindow({
     scoreDetailEl = createScoreDetailElement(result);
     scoreDetailRowEl = rowEl;
     rowEl.append(scoreDetailEl);
+    if (scroll && typeof rowEl.scrollIntoView === "function") {
+      rowEl.scrollIntoView({ block: "nearest" });
+    }
   }
   function createScoreElement(result, row) {
     const score = result.score;
@@ -6249,9 +6267,11 @@ function createSearchWindow({
     glyphEl.className = "strata-score-glyph";
     glyphEl.setAttribute("aria-hidden", "true");
     const terms = (score.terms || []).slice(0, 8);
-    const levels = Math.max(1, Number(activeLevels) || 4);
+    const { levels, bandPitch, chipHeight, height } = glyphMetrics(activeLevels);
     glyphEl.style.setProperty("width", `${terms.length * 7}px`);
-    glyphEl.style.setProperty("height", `${(levels + 1) * 4}px`);
+    glyphEl.style.setProperty("height", `${height}px`);
+    glyphEl.style.setProperty("--strata-band-pitch", `${bandPitch}px`);
+    glyphEl.style.setProperty("--strata-chip-height", `${chipHeight}px`);
     for (let col = 0; col < terms.length; col += 1) {
       const term = terms[col];
       if (term.mark === null || term.mark === void 0) continue;
@@ -6261,7 +6281,8 @@ function createSearchWindow({
       chip.setAttribute("data-band", String(band));
       chip.setAttribute("data-term", String(term.index));
       chip.style.setProperty("left", `${col * 7 + 1}px`);
-      chip.style.setProperty("top", `${band * 4}px`);
+      chip.style.setProperty("top", `${band * bandPitch}px`);
+      chip.style.setProperty("height", `${chipHeight}px`);
       glyphEl.append(chip);
     }
     const ptsEl = doc.createElement("span");
@@ -6274,9 +6295,9 @@ function createSearchWindow({
       scoreDetailOpen = !scoreDetailOpen;
       const entry = selectableByEl.get(row);
       if (entry && entry.index !== selectedIndex) {
-        updateSelection(entry.index, { scroll: false });
+        updateSelection(entry.index, { scroll: scoreDetailOpen });
       } else {
-        syncScoreDetail();
+        syncScoreDetail({ scroll: scoreDetailOpen });
       }
     });
     return scoreEl;
@@ -6302,11 +6323,11 @@ function createSearchWindow({
     if (next?.el) {
       next.el.classList.add("strata-row-selected");
       next.el.setAttribute("aria-selected", "true");
-      if (scroll && typeof next.el.scrollIntoView === "function") {
-        next.el.scrollIntoView({ block: "nearest" });
-      }
     }
     syncScoreDetail();
+    if (scroll && next?.el && typeof next.el.scrollIntoView === "function") {
+      next.el.scrollIntoView({ block: "nearest" });
+    }
     if (next?.kind === "result") {
       preview?.show(next.result, next.result.terms || activeTerms);
     } else {
@@ -7274,7 +7295,7 @@ function createSearchWindow({
       if (!showScoresEnabled()) return;
       event.preventDefault();
       scoreDetailOpen = !scoreDetailOpen;
-      syncScoreDetail();
+      syncScoreDetail({ scroll: scoreDetailOpen });
       return;
     }
     if (event.key === "Tab" && event.shiftKey && autoApplied) {

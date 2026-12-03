@@ -300,22 +300,24 @@
     var(--strata-border) 1px,
     var(--strata-border) 2px,
     transparent 2px,
-    transparent 4px
+    transparent var(--strata-band-pitch, 4px)
   );
 }
 
 .strata-score-chip {
   position: absolute;
   width: 5px;
-  height: 3px;
+  height: var(--strata-chip-height, 3px);
   border-radius: 1px;
 }
 
 .strata-score-points {
+  min-width: 4ch;
   font-size: 11px;
   line-height: 1.2;
   color: var(--strata-muted);
   font-variant-numeric: tabular-nums;
+  text-align: right;
   white-space: nowrap;
 }
 
@@ -336,7 +338,7 @@
 
 .strata-score-detail-terms {
   display: grid;
-  grid-template-columns: auto minmax(0, auto) auto minmax(0, 1fr);
+  grid-template-columns: auto fit-content(14ch) auto minmax(0, 1fr);
   gap: 2px 8px;
   align-items: center;
 }
@@ -353,6 +355,7 @@
 }
 
 .strata-score-detail-label {
+  max-width: 14ch;
   color: var(--strata-fg, #182026);
   white-space: nowrap;
   overflow: hidden;
