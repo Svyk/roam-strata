@@ -637,12 +637,13 @@ test("v0.7 §3: README structure, images, links, docs split, and CHANGELOG [0.7.
       && readme.indexOf(scoreImg) < readme.indexOf("## Install"),
     "score.png belongs in What it does",
   );
-  await assert.rejects(() => access(new URL("docs/img/search.png", root)));
-  await assert.rejects(() => access(new URL("docs/img/score.png", root)));
+  await access(new URL("docs/img/search.png", root));
+  await access(new URL("docs/img/score.png", root));
 
   // Links to docs/how-it-works.md and docs/testing.md
   assert.ok(readme.includes("docs/how-it-works.md"));
   assert.ok(readme.includes("docs/testing.md"));
+  assert.doesNotMatch(readme, /\]\((?!https?:\/\/|#)/, "README links must be absolute: Roam Depot renders it inside Roam");
 
   // Keys table lists Alt+S; Settings table lists Show scores
   assert.match(readme, /\|\s*`Alt\+S`\s*\|/);
