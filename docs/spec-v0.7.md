@@ -149,11 +149,11 @@ Change in mean reciprocal rank against 0.6.1, 95 % interval, searches that moved
 | after match quality | +0.002 [0.000, 0.005] 6/1 | −0.002 [−0.006, 0.000] 4/7 | −0.001 [−0.004, 0.001] 3/9 | −0.002 [−0.006, 0.001] 13/13 | −0.001 [−0.005, 0.003] 6/19 |
 | after rarity (whole part) | 0.000 2/1 | 0.000 2/2 | −0.001 3/5 | 0.000 5/6 | +0.001 [−0.001, 0.005] 4/9 |
 
-The log-bucketed span gave the same numbers within 0.001. The windowed-rarity variant was worse on every set
+The log-bucketed span gave the same numbers within about 0.001. The windowed-rarity variant was worse on every set
 (−0.002 to −0.007).
 
-Reading: where the rule can act it moves 2 to 10 % of searches, and at least as many down as up. The one gain
-(adjacent rare words, 6 searches of 300) is paid for on the usual test. Placed after rarity it changes almost
+Reading: where the rule can act it moves 2 to 13 % of searches, and as many or more down as up on every set
+but one. That one gain (adjacent rare words, 6 searches of 300) is paid for on the usual test. Placed after rarity it changes almost
 nothing. The cause is the outline itself: most parents have few children. Words picked from children as far
 apart as possible were 2.9 positions apart on average, against 1.9 for adjacent picks, so the signal has almost
 no range. Cost was 1 to 5 ms per search.
