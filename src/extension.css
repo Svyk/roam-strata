@@ -312,7 +312,7 @@
 }
 
 .strata-score-points {
-  min-width: 4ch;
+  min-width: 5ch;
   font-size: 11px;
   line-height: 1.2;
   color: var(--strata-muted);

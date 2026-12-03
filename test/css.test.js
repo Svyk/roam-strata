@@ -187,13 +187,13 @@ test("every CSS selector starts with .strata- and uses flat class selectors only
   );
 });
 
-test("v0.7 §1.7.1: .strata-score-points right-aligns tabular numbers with min-width 4ch", async () => {
+test("v0.7 §1.7.1: .strata-score-points right-aligns tabular numbers with min-width 5ch", async () => {
   const css = stripComments(await readFile(cssUrl, "utf8"));
   const rule = css.match(/\.strata-score-points\s*\{([^}]*)\}/)?.[1] || "";
   assert.ok(rule, "expected .strata-score-points rule");
   assert.match(rule, /text-align:\s*right\s*;/);
   assert.match(rule, /font-variant-numeric:\s*tabular-nums\s*;/);
-  assert.match(rule, /min-width:\s*4ch\s*;/);
+  assert.match(rule, /min-width:\s*5ch\s*;/);
 });
 
 test("v0.7 §1.7.3: glyph band lines follow --strata-band-pitch and chips follow --strata-chip-height", async () => {

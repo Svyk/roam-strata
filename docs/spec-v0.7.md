@@ -119,7 +119,8 @@ No change. It already returns `points` and `levels_down`.
 
 ### 1.7 Fixes from the host's review of work order 1 (work order 2)
 
-1. **Glyphs line up.** `.strata-score-points` is right-aligned, uses tabular numbers and has `min-width: 4ch`,
+1. **Glyphs line up.** `.strata-score-points` is right-aligned, uses tabular numbers and has `min-width: 5ch`
+   (four tabular digits measured 1.1 px wider than `4ch` in Roam's font),
    so the glyph of a `210` row sits in the same column as the glyph of a `3000` row.
 2. **The open detail stays in view.** When the detail is attached because the selection moved by keyboard or
    because detail mode was just turned on, and the row's bottom is below the visible part of the list, the list
