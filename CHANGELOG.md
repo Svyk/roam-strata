@@ -8,15 +8,15 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ### Added
 
-- Score model (`src/score.js`, `buildScoreModel`, `formatPoints`, `formatScoreSummary`, `formatScoreDetail`) wired into `buildViewModels` (`src/search.js`): every scored row carries `score` with `points`, per-term `{ index, label, mark, points, quality, via }` aligned to full query order (including dropped-term lead-group, closest, and weak-group rows where the dropped term has `mark: null`), tie-break counts/values (`ties`), and `wordForm`; By meaning rows carry `score: null`. Ranking, sections, and `strata_search` output are unchanged from 0.6.1.
-- Score glyph and points (`.strata-score`, `.strata-score-glyph`, `.strata-score-points`) at the top right of every scored row, showing solid term-colored chips (`--strata-t0` … `--strata-t7`) by query column and outline depth band, formatted points, and matching `title` / `aria-label` summary text.
-- Expandable score breakdown (`.strata-score-detail`) inside the selected row after its evidence lines, toggled by `Alt+S` (`code === "KeyS"` with `altKey`) or by clicking `.strata-score` (which selects the row and toggles detail without opening the result). Shows per-term points, depth, reference/page-link path, match quality, word-form note, and applicable tie-breaks in ranking order.
+- Score model (`src/score.js`, `buildScoreModel`, `formatPoints`, `formatScoreSummary`, `formatScoreDetail`, `glyphMetrics`) wired into `buildViewModels` (`src/search.js`): every scored row carries `score` with `points`, per-term `{ index, label, mark, points, quality, via }` aligned to full query order (including dropped-term lead-group, closest, and weak-group rows where the dropped term has `mark: null`), tie-break counts/values (`ties`), and `wordForm`; By meaning rows carry `score: null`. Ranking, sections, and `strata_search` output are unchanged from 0.6.1.
+- Score glyph and points (`.strata-score`, `.strata-score-glyph`, `.strata-score-points`) at the top right of every scored row, showing solid term-colored chips (`--strata-t0` … `--strata-t7`) by query column and outline depth band, right-aligned tabular points (`min-width: 4ch`) so glyphs line up across rows, adaptive band pitch and chip height (4/3 px for Levels 2–5, 3/2 px for Levels 6–7, 2/2 px for Levels 8, keeping glyph height ≤ 24 px with aligned band lines and `data-band`), and matching `title` / `aria-label` summary text.
+- Expandable score breakdown (`.strata-score-detail`) inside the selected row after its evidence lines, toggled by `Alt+S` (`code === "KeyS"` with `altKey`) or by clicking `.strata-score` (which selects the row and toggles detail without opening the result). Scrolls the row into view (`block: "nearest"`) after attaching the detail on keyboard selection or when detail mode is turned on (leaving mouse hover non-scrolling). Shows per-term points, depth, reference/page-link path, match quality, word-form note, capped `14ch` ellipsis labels with full `title`, and applicable tie-breaks in ranking order.
 - Setting **Show scores** (`show-scores`, switch, default on). Turning it off hides `.strata-score`, suppresses `.strata-score-detail`, and disables `Alt+S`.
 - Detailed rules and benchmark history split into `docs/how-it-works.md` and `docs/testing.md`.
 
 ### Changed
 
-- Rewrote `README.md` for Roam Depot readers with clear onboarding sections, absolute GitHub raw image URLs, Roam Depot + developer install instructions, `Alt+S` and **Show scores** documentation, a Privacy section, concise testing highlights, and Credit to Alexander Rink.
+- Rewrote `README.md` for Roam Depot readers with clear onboarding sections, absolute GitHub raw image URLs, Roam Depot + developer install instructions, `Alt+S` and **Show scores** documentation, a Privacy section, concise testing highlights, Credit to Alexander Rink, and a **Not yet** note on Roam's phone layout lacking a Command Palette.
 
 ## [0.6.1] - 2026-12-01
 

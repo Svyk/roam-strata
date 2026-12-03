@@ -670,6 +670,20 @@ test("v0.7 §3: README structure, images, links, docs split, and CHANGELOG [0.7.
   assert.ok(changelog.includes("## [0.7.0]"));
 });
 
+test("v0.7 §4.1: README Not yet lists phones limitation without adding a phone section", async () => {
+  const root = new URL("../", import.meta.url);
+  const readme = await readFile(new URL("README.md", root), "utf8");
+  const notYetStart = readme.indexOf("## Not yet");
+  const licenseStart = readme.indexOf("## License");
+  assert.ok(notYetStart !== -1 && licenseStart > notYetStart, "expected ## Not yet before ## License");
+  const notYetSection = readme.slice(notYetStart, licenseStart);
+  assert.ok(
+    notYetSection.includes("- Phones: Roam's phone layout has no Command Palette, so there is no way to open Strata there yet"),
+    "expected §4.1 phones line under ## Not yet",
+  );
+  assert.doesNotMatch(readme, /^#{2,3}\s+Phone/im, "README must not add a phone section");
+});
+
 const EXPECTED_061 = {
   "pepper salt steak": {
     "total": 3,
